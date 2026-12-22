@@ -67,7 +67,6 @@ char *workspace_write(void *, size_t, const char *, EditorView *, bool, bool);
 char *workspace_rename(void *, size_t, const char *);
 Preferences workspace_preferences(void *, const char *, bool);
 size_t workspace_cycle(const void *, size_t, bool);
-bool workspace_confirm_close(const void *, size_t, bool);
 size_t grapheme_count(const void *, size_t, size_t);
 int workspace_poll(void *);
 bool workspace_persist(void *, int, EditorView *, size_t, bool, int, bool);

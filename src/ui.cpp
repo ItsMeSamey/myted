@@ -472,8 +472,7 @@ class Window : public QMainWindow {
     }
     void closeDoc(int testAnswer = 0) {
         bool keep = false;
-        if (workspace_confirm_close(model.get(), stack->currentIndex(),
-                                    current().editor->document()->isModified())) {
+        if (current().editor->document()->isModified()) {
             auto answer = confirmClose(false, testAnswer);
             if (answer != Keep && answer != QMessageBox::Save && answer != QMessageBox::Discard)
                 return;

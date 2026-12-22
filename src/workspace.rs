@@ -310,7 +310,7 @@ impl Workspace {
         if let Some((i, keep)) = close {
             let tab = self.tabs.get(i).ok_or(io::ErrorKind::InvalidInput)?;
             let snapshot = docs.remove(i);
-            archive = tab.path.is_empty() || keep;
+            archive = keep || (tab.path.is_empty() && !views[i].dirty);
             if archive {
                 self.session.archived.push(snapshot)
             }
@@ -513,10 +513,6 @@ extern "C" fn workspace_cycle(w: &Workspace, index: usize, back: bool) -> usize 
         return 0;
     }
     (index % n + if back { n - 1 } else { 1 }) % n
-}
-#[unsafe(no_mangle)]
-extern "C" fn workspace_confirm_close(w: &Workspace, index: usize, dirty: bool) -> bool {
-    dirty && w.tabs.get(index).is_some_and(|t| !t.path.is_empty())
 }
 #[cfg(test)]
 mod tests {

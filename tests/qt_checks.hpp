@@ -290,11 +290,28 @@ public:
         add({}, "scratch contents", "Scratch", true);
         if (!renameScratch(stack->currentIndex(), "Named notes"))
             return false;
-        closeDoc();
-        if (archived().isEmpty())
+        const auto before = archived().size();
+        auto *draft = current().editor;
+        closeDoc(QMessageBox::Cancel);
+        if (current().editor != draft || draft->toPlainText() != "scratch contents" ||
+            archived().size() != before)
+            return false;
+        closeDoc(Keep);
+        if (archived().size() != before + 1)
             return false;
         reopenArchived(archived().size() - 1);
         if (current().editor->toPlainText() != "scratch contents" || current().name != "Named notes")
+            return false;
+        add();
+        auto *untitled = current().editor;
+        untitled->insertPlainText("unsaved");
+        closeDoc(QMessageBox::Cancel);
+        if (current().editor != untitled || untitled->toPlainText() != "unsaved")
+            return false;
+        closeDoc(QMessageBox::Discard);
+        if (current().name != "Named notes")
+            return false;
+        if (archived().size() != before)
             return false;
         QTemporaryFile f;
         if (!f.open())
