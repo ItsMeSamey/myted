@@ -99,7 +99,7 @@ class Editor : public QPlainTextEdit {
         QList<int> path;while(index>=0&&revisions[index].offset>=0){path.append(index);index=revisions[index].parent;}
         if(index<0)return {};
         auto text=QString::fromUtf8(qUncompress(revisions[index].text));
-        for(auto it=path.crbegin();it!=path.crend();++it){const auto &r=revisions[*it];text.replace(r.offset,r.removed,QString::fromUtf8(qUncompress(r.text)));}return text;
+        for(auto it=path.crbegin();it!=path.crend();++it){const auto &r=revisions[*it];if(r.offset>text.size()||r.removed<0||r.removed>text.size()-r.offset)return {};text.replace(r.offset,r.removed,QString::fromUtf8(qUncompress(r.text)));}return text;
     }
     QString historyText;
     QByteArray packedText() const {return qCompress(rawText().toUtf8(),1);}
@@ -157,8 +157,8 @@ protected:
     }
 public:
     void setPlainText(const QString &text){switching=true;clearCursors();QPlainTextEdit::setPlainText(text);resetRope();revisions.clear();revision=-1;savedRevision=-1;switching=false;recordRevision();savedRevision=revision;}
-    QJsonObject historyJson() const {QJsonArray nodes;for(auto r:revisions){QJsonArray cursors;for(auto c:r.cursors)cursors.append(QJsonArray{c.first,c.second});nodes.append(QJsonObject{{"parent",r.parent},{"preferred",r.preferred},{"text",QString::fromLatin1(r.text.toBase64())},{"time",r.time.toString(Qt::ISODateWithMs)},{"cursors",cursors},{"offset",r.offset},{"removed",r.removed}});}return {{"nodes",nodes},{"current",revision},{"saved",savedRevision}};}
-    void loadHistory(const QJsonObject &o){auto nodes=o["nodes"].toArray();int active=o["current"].toInt(-1);if(active<0||active>=nodes.size())return;QList<Revision> loaded;for(int i=0;i<nodes.size();++i){auto n=nodes[i].toObject();int parent=n["parent"].toInt(-1),preferred=n["preferred"].toInt(-1);if(parent>=i||parent< -1||preferred>=nodes.size()||preferred< -1)return;QList<QPair<int,int>> cursors;for(auto v:n["cursors"].toArray()){auto a=v.toArray();if(a.size()==2)cursors.append({a[0].toInt(),a[1].toInt()});}loaded.append({parent,preferred,QByteArray::fromBase64(n["text"].toString().toLatin1()),QDateTime::fromString(n["time"].toString(),Qt::ISODateWithMs),cursors,n["offset"].toInt(-1),n["removed"].toInt()});}auto old=revisions;revisions=loaded;if(revisionText(active)!=rawText()){revisions=old;return;}revision=active;historyText=rawText();savedRevision=o["saved"].toInt(-1);}
+    QJsonObject historyJson() const {QJsonArray nodes;for(int i=0;i<revisions.size();++i){auto r=revisions[i];if(i==revision)r.cursors=cursorState();QJsonArray cursors;for(auto c:r.cursors)cursors.append(QJsonArray{c.first,c.second});nodes.append(QJsonObject{{"parent",r.parent},{"preferred",r.preferred},{"text",QString::fromLatin1(r.text.toBase64())},{"time",r.time.toString(Qt::ISODateWithMs)},{"cursors",cursors},{"offset",r.offset},{"removed",r.removed}});}return {{"nodes",nodes},{"current",revision},{"saved",savedRevision}};}
+    void loadHistory(const QJsonObject &o){auto nodes=o["nodes"].toArray();int active=o["current"].toInt(-1);if(active<0||active>=nodes.size())return;QList<Revision> loaded;for(int i=0;i<nodes.size();++i){auto n=nodes[i].toObject();int parent=n["parent"].toInt(-1),preferred=n["preferred"].toInt(-1);if(parent>=i||parent< -1||preferred>=nodes.size()||preferred< -1)return;QList<QPair<int,int>> cursors;for(auto v:n["cursors"].toArray()){auto a=v.toArray();if(a.size()==2)cursors.append({a[0].toInt(),a[1].toInt()});}loaded.append({parent,preferred,QByteArray::fromBase64(n["text"].toString().toLatin1()),QDateTime::fromString(n["time"].toString(),Qt::ISODateWithMs),cursors,n["offset"].toInt(-1),n["removed"].toInt()});}auto old=revisions;revisions=loaded;if(revisionText(active)!=rawText()){revisions=old;return;}revision=active;historyText=rawText();savedRevision=qBound(-1,o["saved"].toInt(-1),int(revisions.size())-1);}
     void showHistory(QWidget *panel,QGraphicsView *view){
         auto *scene=view->scene();scene->clear();QList<int> lanes;QHash<int,int> children;int nextLane=0;
         for(int i=0;i<revisions.size();++i){int p=revisions[i].parent;int lane=p<0?nextLane++:children[p]++==0?lanes[p]:nextLane++;lanes.append(lane);}
@@ -168,7 +168,7 @@ public:
         scene->setSceneRect(scene->itemsBoundingRect().adjusted(-8,-8,8,8));if(revision>=0)view->ensureVisible(QRectF(point(revision),QSizeF(10,10)));panel->show();
     }
     QString historySignature() const {return QString::number(revision)+":"+QString::number(revisions.size());}
-    void jumpHistory(int i){restoreRevision(i);}
+    void jumpHistory(int i){if(!isReadOnly())restoreRevision(i);}
     QString toPlainText() const {size_t len=0;auto *data=rope_text(rope,&len);auto text=QString::fromUtf16(reinterpret_cast<const char16_t*>(data),len);rope_text_free(data,len);return text;}
     ~Editor() override {QObject::disconnect(ropeConnection);rope_free(rope);}
     void showNumbers(bool enabled){numbers=enabled;updateGutter();}
@@ -229,8 +229,8 @@ public:
         if(all.isEmpty()) return;
         extra=all; auto first=extra.takeFirst();setTextCursor(first);paintCursors();
     }
-    void undo(){if(revision>=0)restoreRevision(revisions[revision].parent);}
-    void redo(){if(revision>=0)restoreRevision(revisions[revision].preferred);}
+    void undo(){if(!isReadOnly()&&revision>=0)restoreRevision(revisions[revision].parent);}
+    void redo(){if(!isReadOnly()&&revision>=0)restoreRevision(revisions[revision].preferred);}
     void markSaved(){savedRevision=revision;document()->setModified(false);}
     void addVertical(bool down){
         auto all=extra;all.prepend(textCursor());auto edge=all.first();
@@ -461,7 +461,7 @@ class Window : public QMainWindow {
     QStringList closedPaths;
     QJsonArray archived;
     static constexpr int Keep=1001;
-    QJsonObject snapshot(const Doc &d){if(d.largeSize)return {{"path",d.path},{"name",d.name},{"large",true},{"offset",QString::number(d.offset)},{"dirty",d.editor->document()->isModified()},{"text",d.editor->document()->isModified()?d.editor->toPlainText():QString()},{"original",QString::fromLatin1(d.pageOriginal.toBase64())}};return {{"path",d.path},{"name",d.name},{"text",d.editor->toPlainText()},{"dirty",d.editor->document()->isModified()},{"cursor",d.editor->textCursor().position()},{"encoding",d.encoding},{"newline",d.newline},{"baseline",QString::fromLatin1(d.baseline.toHex())},{"history",d.editor->historyJson()}};}
+    QJsonObject snapshot(const Doc &d){if(d.largeSize)return {{"path",d.path},{"name",d.name},{"large",true},{"offset",QString::number(d.offset)},{"dirty",d.editor->document()->isModified()},{"text",d.editor->document()->isModified()?d.editor->toPlainText():QString()},{"original",QString::fromLatin1(d.pageOriginal.toBase64())},{"history",d.editor->historyJson()}};return {{"path",d.path},{"name",d.name},{"text",d.editor->toPlainText()},{"dirty",d.editor->document()->isModified()},{"cursor",d.editor->textCursor().position()},{"encoding",d.encoding},{"newline",d.newline},{"baseline",QString::fromLatin1(d.baseline.toHex())},{"history",d.editor->historyJson()}};}
     void reopenArchived(int i){auto o=archived.at(i).toObject();archived.removeAt(i);if(o["large"].toBool()){restoreMapped(o);persist();return;}add(o["path"].toString(),o["text"].toString(),o["name"].toString(),o["dirty"].toBool(),o["cursor"].toInt(),o["encoding"].toString("UTF-8"),o["newline"].toString("LF"),QByteArray::fromHex(o["baseline"].toString().toLatin1()));current().editor->loadHistory(o["history"].toObject());persist();}
     Doc &current() { return docs[stack->currentIndex()]; }
     void updateUi() {
@@ -549,8 +549,8 @@ class Window : public QMainWindow {
         auto path=o["path"].toString();
         if(QFileInfo(path).isFile()){
             openLarge(path,o["offset"].toString().toLongLong());auto &d=current();
-            if(!o["dirty"].toBool())return;
-            if(d.pageOriginal==QByteArray::fromBase64(o["original"].toString().toLatin1())&&enablePageEdit(d)){d.editor->setPlainText(o["text"].toString());d.editor->document()->setModified(true);return;}
+            if(!o["dirty"].toBool()){if(d.pageOriginal==QByteArray::fromBase64(o["original"].toString().toLatin1()))d.editor->loadHistory(o["history"].toObject());return;}
+            if(d.pageOriginal==QByteArray::fromBase64(o["original"].toString().toLatin1())&&enablePageEdit(d)){d.editor->setPlainText(o["text"].toString());d.editor->loadHistory(o["history"].toObject());d.editor->document()->setModified(true);return;}
         }
         if(o["dirty"].toBool())add({},o["text"].toString(),o["name"].toString()+" (recovered page)",true);
     }
