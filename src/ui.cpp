@@ -205,19 +205,30 @@ public:
     void redo(){clearCursors();if(document()->isRedoAvailable()){switching=true;QPlainTextEdit::redo();switching=false;}else swapHistory(next,previous);}
     void markSaved(){for(auto h:previous)h.doc->setModified(true);for(auto h:next)h.doc->setModified(true);document()->setModified(false);}
     void addVertical(bool down){
-        auto c=extra.isEmpty()?textCursor():extra.last();
-        if(c.movePosition(down?QTextCursor::Down:QTextCursor::Up)&&c.position()!=textCursor().position()&&!extra.contains(c)){extra.append(c);paintCursors();}
+        auto all=extra;all.prepend(textCursor());auto edge=all.first();
+        for(auto c:all)if(down?c.position()>edge.position():c.position()<edge.position())edge=c;
+        auto c=edge;if(c.movePosition(down?QTextCursor::Down:QTextCursor::Up)&&!all.contains(c)){extra.append(c);paintCursors();}
     }
     void splitLines(){
-        auto c=textCursor();if(!c.hasSelection())return;
-        QList<QTextCursor> all;int start=c.selectionStart(),end=c.selectionEnd();
-        for(auto b=document()->findBlock(start);b.isValid()&&b.position()<end;b=b.next()){
-            QTextCursor line(b);line.setPosition(qMax(start,b.position()));line.setPosition(qMin(end,b.position()+b.length()-1),QTextCursor::KeepAnchor);all.append(line);
+        auto cursors=extra;cursors.prepend(textCursor());QList<QTextCursor> all;
+        for(auto c:cursors){if(!c.hasSelection()){all.append(c);continue;}int start=c.selectionStart(),end=c.selectionEnd();
+            for(auto b=document()->findBlock(start);b.isValid()&&b.position()<end;b=b.next()){
+                QTextCursor line(b);line.setPosition(qMax(start,b.position()));line.setPosition(qMin(end,b.position()+b.length()-1),QTextCursor::KeepAnchor);if(!all.contains(line))all.append(line);
+            }
         }
         selectMatches(all);
     }
-    void selectLine(){clearCursors();auto c=textCursor();c.movePosition(QTextCursor::StartOfBlock);c.movePosition(QTextCursor::NextBlock,QTextCursor::KeepAnchor);if(!c.hasSelection())c.movePosition(QTextCursor::EndOfBlock,QTextCursor::KeepAnchor);setTextCursor(c);}
-    void duplicate(){if(isReadOnly())return;clearCursors();auto c=textCursor();if(c.hasSelection()){auto text=c.selectedText().replace(QChar::ParagraphSeparator,'\n');c.setPosition(c.selectionEnd());c.insertText(text);}else{auto text=c.block().text();c.movePosition(QTextCursor::EndOfBlock);c.insertText("\n"+text);}setTextCursor(c);}
+    void selectLine(){each([](QTextCursor &c){int start=c.selectionStart(),end=c.selectionEnd();auto doc=c.document();auto first=doc->findBlock(start),last=doc->findBlock(end);if(c.hasSelection()&&end==last.position()&&last!=first)last=last.previous();c.setPosition(first.position());c.setPosition(last.next().isValid()?last.next().position():last.position()+last.length()-1,QTextCursor::KeepAnchor);});}
+    void duplicate(){if(isReadOnly())return;each([](QTextCursor &c){if(c.hasSelection()){auto text=c.selectedText().replace(QChar::ParagraphSeparator,'\n');c.setPosition(c.selectionEnd());c.insertText(text);}else{auto text=c.block().text();c.movePosition(QTextCursor::EndOfBlock);c.insertText("\n"+text);}});}
+    void pasteAll(){
+        if(isReadOnly())return;
+        auto text=QApplication::clipboard()->text();auto parts=text.split('\n');if(parts.size()>1&&parts.last().isEmpty())parts.removeLast();
+        if(parts.size()!=extra.size()+1){insertAll(text);return;}
+        auto all=extra;all.append(textCursor());std::sort(all.begin(),all.end(),[](auto a,auto b){return a.selectionStart()<b.selectionStart();});
+        // Overlapping selections use the normal merged replacement path.
+        for(int i=1;i<all.size();++i)if(all[i].selectionStart()<all[i-1].selectionEnd()){insertAll(text);return;}
+        auto primary=textCursor();int index=all.indexOf(primary);primary.beginEditBlock();for(int i=all.size()-1;i>=0;--i)all[i].insertText(parts[i]);primary.endEditBlock();primary=all.takeAt(index);extra=all;setTextCursor(primary);paintCursors();
+    }
     void selectOccurrences() {
         auto c=textCursor();if(!c.hasSelection())c.select(QTextCursor::WordUnderCursor);
         if(c.hasSelection())selectMatches(matches(QRegularExpression(QRegularExpression::escape(c.selectedText()))));
@@ -312,17 +323,19 @@ protected:
     void dragEnterEvent(QDragEnterEvent *e) override {if(e->mimeData()->hasUrls()){e->acceptProposedAction();return;}QPlainTextEdit::dragEnterEvent(e);}
     void dragMoveEvent(QDragMoveEvent *e) override {if(e->mimeData()->hasUrls()){e->acceptProposedAction();return;}QPlainTextEdit::dragMoveEvent(e);}
     void dropEvent(QDropEvent *e) override {if(e->mimeData()->hasUrls()&&fileDrop){fileDrop(e->mimeData()->urls());e->acceptProposedAction();return;}QPlainTextEdit::dropEvent(e);}
+    bool multiDrag=false;int dragAnchor=0;
     void mousePressEvent(QMouseEvent *e) override {
         if (e->button()==Qt::LeftButton && (e->modifiers() & (Qt::AltModifier|Qt::ControlModifier))) {
-            auto c=cursorForPosition(e->position().toPoint());
-            if(c.position()!=textCursor().position()) {
-                auto it=std::find_if(extra.begin(),extra.end(),[&](auto x){return x.position()==c.position();});
-                if(it==extra.end())extra.append(c);else extra.erase(it);
-            }
+            auto c=cursorForPosition(e->position().toPoint());dragAnchor=c.position();multiDrag=true;
+            auto hit=[&](QTextCursor x){return c.position()>=x.selectionStart()&&c.position()<=x.selectionEnd();};
+            if(hit(textCursor())&&!extra.isEmpty()){setTextCursor(extra.takeFirst());multiDrag=false;}
+            else {auto it=std::find_if(extra.begin(),extra.end(),hit);if(it==extra.end()){if(!hit(textCursor()))extra.append(c);else multiDrag=false;}else{extra.erase(it);multiDrag=false;}}
             paintCursors(); return;
         }
         extra.clear(); paintCursors(); QPlainTextEdit::mousePressEvent(e);
     }
+    void mouseMoveEvent(QMouseEvent *e) override {if(multiDrag&&!extra.isEmpty()){auto c=cursorForPosition(e->position().toPoint());int end=c.position();c.setPosition(dragAnchor);c.setPosition(end,QTextCursor::KeepAnchor);extra.last()=c;paintCursors();return;}QPlainTextEdit::mouseMoveEvent(e);}
+    void mouseReleaseEvent(QMouseEvent *e) override {if(multiDrag){multiDrag=false;return;}QPlainTextEdit::mouseReleaseEvent(e);}
     void inputMethodEvent(QInputMethodEvent *e) override {
         if(!extra.isEmpty()&&!e->commitString().isEmpty()&&e->replacementLength()==0&&e->replacementStart()==0){insertAll(e->commitString());e->accept();return;}
         QPlainTextEdit::inputMethodEvent(e);
@@ -356,13 +369,14 @@ protected:
             QApplication::clipboard()->setText(parts.join('\n'));if(cut)insertAll("");return;
         }
         if(!extra.isEmpty()) {
-            if(e->matches(QKeySequence::Paste)){auto t=QApplication::clipboard()->text();insertAll(t);return;}
+            if(e->matches(QKeySequence::Paste)){pasteAll();return;}
             auto k=e->key();bool ctrl=e->modifiers()&Qt::ControlModifier;auto mode=e->modifiers()&Qt::ShiftModifier?QTextCursor::KeepAnchor:QTextCursor::MoveAnchor;
             QTextCursor::MoveOperation move=QTextCursor::NoMove;
             if(k==Qt::Key_Left)move=ctrl?QTextCursor::PreviousWord:QTextCursor::Left;
             if(k==Qt::Key_Right)move=ctrl?QTextCursor::NextWord:QTextCursor::Right;
             if(k==Qt::Key_Up)move=QTextCursor::Up;
             if(k==Qt::Key_Down)move=QTextCursor::Down;
+            if(k==Qt::Key_PageUp||k==Qt::Key_PageDown){int lines=qMax(1,viewport()->height()/fontMetrics().height());each([&](auto &c){c.movePosition(k==Qt::Key_PageUp?QTextCursor::Up:QTextCursor::Down,mode,lines);});return;}
             if(k==Qt::Key_Home)move=ctrl?QTextCursor::Start:QTextCursor::StartOfLine;
             if(k==Qt::Key_End)move=ctrl?QTextCursor::End:QTextCursor::EndOfLine;
             if(move!=QTextCursor::NoMove){each([&](auto &c){if(c.hasSelection()&&mode==QTextCursor::MoveAnchor&&(k==Qt::Key_Left||k==Qt::Key_Right))c.setPosition(k==Qt::Key_Left?c.selectionStart():c.selectionEnd());else c.movePosition(move,mode);});return;}
@@ -370,7 +384,10 @@ protected:
                 if(k!=Qt::Key_Backspace&&k!=Qt::Key_Delete){insertAll(k==Qt::Key_Return||k==Qt::Key_Enter?QString("\n"):e->text());return;}
                 deleteAll(k==Qt::Key_Backspace,ctrl);return;
             }
-            clearCursors();
+            if(k==Qt::Key_Control||k==Qt::Key_Shift||k==Qt::Key_Alt||k==Qt::Key_Meta)return;
+            if(k==Qt::Key_Tab){insertAll("\t");return;}
+            if(k==Qt::Key_Backtab){if(!isReadOnly())each([](auto &c){auto b=c.block();c.setPosition(b.position());if(b.text().startsWith('\t'))c.deleteChar();else for(int i=0;i<4&&c.block().text().startsWith(' ');++i)c.deleteChar();});return;}
+            e->ignore();return;
         }
         QPlainTextEdit::keyPressEvent(e);
     }
@@ -847,6 +864,13 @@ static int smoke() {
     e.clearCursors();e.moveCursor(QTextCursor::End);QApplication::sendEvent(&e,&cutLine);if(e.toPlainText()!="one\ntwo"||QApplication::clipboard()->text()!="three\n")return 104;
     e.clearCursors();e.setPlainText("one\ntwo\nthree");e.moveCursor(QTextCursor::Start);e.addVertical(true);QApplication::sendEvent(&e,&copyLine);if(QApplication::clipboard()->text()!="one\ntwo\n")return 105;
     QApplication::sendEvent(&e,&cutLine);if(e.toPlainText()!="three")return 106;
+    e.clearCursors();
+    e.setPlainText("abc\ndef");e.moveCursor(QTextCursor::Start);e.addVertical(true);
+    QKeyEvent shiftOnly(QEvent::KeyPress,Qt::Key_Shift,Qt::ShiftModifier);QApplication::sendEvent(&e,&shiftOnly);if(e.extra.size()!=1)return 107;
+    QKeyEvent selectRight(QEvent::KeyPress,Qt::Key_Right,Qt::ShiftModifier);QApplication::sendEvent(&e,&selectRight);if(e.textCursor().selectedText()!="a"||e.extra.first().selectedText()!="d")return 108;
+    QApplication::clipboard()->setText("X\nY");e.pasteAll();if(e.toPlainText()!="Xbc\nYef")return 109;
+    e.selectLine();if(!e.textCursor().hasSelection()||!e.extra.first().hasSelection())return 110;
+    e.clearCursors();e.setPlainText("a\nb");e.moveCursor(QTextCursor::Start);e.addVertical(true);e.duplicate();if(e.toPlainText()!="a\na\nb\nb")return 111;
     e.clearCursors();
     e.setPlainText("hello hello");
     auto c=e.textCursor();c.setPosition(0);e.setTextCursor(c);e.addNext();
