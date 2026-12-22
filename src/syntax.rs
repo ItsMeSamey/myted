@@ -209,6 +209,110 @@ fn grammar(name: &str) -> Option<tree_sitter::Language> {
         _ => return None,
     })
 }
+fn query_source(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "Rust" => tree_sitter_rust::HIGHLIGHTS_QUERY,
+        "JSON" => tree_sitter_json::HIGHLIGHTS_QUERY,
+        "Python" => tree_sitter_python::HIGHLIGHTS_QUERY,
+        "JavaScript" => tree_sitter_javascript::HIGHLIGHT_QUERY,
+        "HTML" => tree_sitter_html::HIGHLIGHTS_QUERY,
+        "CSS" => tree_sitter_css::HIGHLIGHTS_QUERY,
+        "Bash" => tree_sitter_bash::HIGHLIGHT_QUERY,
+        "TypeScript" | "TSX" => tree_sitter_typescript::HIGHLIGHTS_QUERY,
+        "C" => tree_sitter_c::HIGHLIGHT_QUERY,
+        "C++" => tree_sitter_cpp::HIGHLIGHT_QUERY,
+        "Go" => tree_sitter_go::HIGHLIGHTS_QUERY,
+        "Java" => tree_sitter_java::HIGHLIGHTS_QUERY,
+        "Lua" => tree_sitter_lua::HIGHLIGHTS_QUERY,
+        "Zig" => tree_sitter_zig::HIGHLIGHTS_QUERY,
+        "TOML" => tree_sitter_toml_ng::HIGHLIGHTS_QUERY,
+        "YAML" => tree_sitter_yaml::HIGHLIGHTS_QUERY,
+        _ => return None,
+    })
+}
+static QUERIES: LazyLock<std::collections::HashMap<&'static str, tree_sitter::Query>> =
+    LazyLock::new(|| {
+        language_names()
+            .into_iter()
+            .filter_map(|name| {
+                Some((
+                    name,
+                    tree_sitter::Query::new(&grammar(name)?, query_source(name)?).ok()?,
+                ))
+            })
+            .collect()
+    });
+fn capture_color(name: &str, dark: bool) -> Option<&'static str> {
+    let key = name.split('.').next()?;
+    let pair = match key {
+        "comment" => ("#858b98", "#777777"),
+        "string" | "character" => ("#a6da95", "#39733a"),
+        "number" | "float" | "constant" | "boolean" => ("#e5b987", "#985b20"),
+        "keyword" | "conditional" | "repeat" | "exception" | "include" => ("#c6a0f6", "#7746a8"),
+        "function" | "method" | "constructor" => ("#91b9df", "#2459a6"),
+        "type" | "namespace" | "module" => ("#8bd5ca", "#16736c"),
+        "property" | "field" | "attribute" | "tag" | "label" => ("#ed8796", "#a02020"),
+        "operator" | "punctuation" => ("#a9b9c9", "#606a76"),
+        "variable" if name.contains("builtin") || name.contains("parameter") => {
+            ("#f5bde6", "#925280")
+        }
+        "escape" => ("#f5bde6", "#925280"),
+        _ => return None,
+    };
+    Some(if dark { pair.0 } else { pair.1 })
+}
+fn query_spans(
+    name: &str,
+    tree: &tree_sitter::Tree,
+    text: &str,
+    offsets: &[usize],
+    dark: bool,
+) -> Vec<serde_json::Value> {
+    use tree_sitter::StreamingIterator;
+    let Some(query) = QUERIES.get(name) else {
+        return vec![];
+    };
+    let mut cursor = tree_sitter::QueryCursor::new();
+    let mut matches = cursor.matches(query, tree.root_node(), text.as_bytes());
+    let mut ranges = Vec::new();
+    while let Some(m) = matches.next() {
+        for c in m.captures() {
+            if let Some(color) = capture_color(query.capture_names()[c.index as usize], dark) {
+                let a = offsets[c.node.start_byte()];
+                let b = offsets[c.node.end_byte()];
+                if b > a {
+                    ranges.push((a, b, color));
+                }
+            }
+        }
+    }
+    // Flatten overlapping captures into disjoint spans; the narrowest capture wins.
+    let mut events = Vec::with_capacity(ranges.len() * 2);
+    for (i, &(a, b, _)) in ranges.iter().enumerate() {
+        events.push((a, true, i));
+        events.push((b, false, i));
+    }
+    events.sort_unstable();
+    let mut active = std::collections::BTreeSet::new();
+    let mut out = Vec::new();
+    let mut last = 0;
+    for (pos, begin, i) in events {
+        if pos > last {
+            if let Some(&(_, j)) = active.first() {
+                let (_, _, color) = ranges[j];
+                out.push(serde_json::json!([last, pos - last, color]));
+            }
+        }
+        let (a, b, _) = ranges[i];
+        if begin {
+            active.insert((b - a, i));
+        } else {
+            active.remove(&(b - a, i));
+        }
+        last = pos;
+    }
+    out
+}
 pub fn language_names() -> Vec<&'static str> {
     let mut names: Vec<_> = SYNTAX.syntaxes().iter().map(|s| s.name.as_str()).collect();
     names.extend([
@@ -416,6 +520,10 @@ pub fn highlight_cached(
                     pos += c.len_utf16();
                 }
                 offsets[text.len()] = pos;
+                let queried = query_spans(name, &tree, text, &offsets, dark);
+                if !queried.is_empty() {
+                    return serde_json::json!({"language":name,"spans":queried,"engine":"tree-sitter"});
+                }
                 while let Some(n) = stack.pop() {
                     let k = n.kind();
                     let color = if k.contains("comment") {
@@ -511,6 +619,25 @@ pub fn highlight_cached(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn queries() {
+        assert!(QUERIES.contains_key("Rust"));
+        assert!(QUERIES.contains_key("JSON"));
+        assert!(QUERIES.contains_key("Python"));
+        let result = highlight(
+            "a.rs",
+            "fn main() { let x: i32 = 42; println!(\"hi\"); }",
+            true,
+        );
+        let spans = result["spans"].as_array().unwrap();
+        assert!(spans.len() > 5);
+        let mut end = 0;
+        for s in spans {
+            let a = s[0].as_u64().unwrap();
+            assert!(a >= end);
+            end = a + s[1].as_u64().unwrap();
+        }
+    }
     #[test]
     fn incremental() {
         let mut cache = ParseCache::default();

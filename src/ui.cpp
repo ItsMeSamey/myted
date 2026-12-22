@@ -61,24 +61,37 @@ extern "C" char *syntax_highlight(const char *,const char *,bool);
 class Highlight : public QSyntaxHighlighter {
     struct Span {int start,length;QColor color;};
     std::shared_ptr<void> cache{syntax_cache_new(),syntax_cache_free};
-    QList<Span> spans;QTimer timer;QFutureWatcher<QByteArray> worker;quint64 generation=0,running=0;bool pending=false;
-    void applyResult(const QByteArray &bytes){auto result=QJsonDocument::fromJson(bytes).object();spans.clear();language=result["language"].toString("Plain Text");for(auto v:result["spans"].toArray()){auto a=v.toArray();spans.append({a[0].toInt(),a[1].toInt(),QColor(a[2].toString())});}std::sort(spans.begin(),spans.end(),[](auto a,auto b){return a.start<b.start;});rehighlight();if(changed)changed();}
+    QList<Span> spans;int appliedStart=0,appliedEnd=0;QTimer timer;QFutureWatcher<QByteArray> worker;quint64 generation=0,running=0;bool pending=false;int requestedStart=0,runningStart=0,coveredStart=-1,coveredEnd=-1;
+    void applyResult(const QByteArray &bytes){auto result=QJsonDocument::fromJson(bytes).object();spans.clear();language=result["language"].toString("Plain Text");for(auto v:result["spans"].toArray()){auto a=v.toArray();spans.append({runningStart+a[0].toInt(),a[1].toInt(),QColor(a[2].toString())});}std::sort(spans.begin(),spans.end(),[](auto a,auto b){return a.start<b.start;});if(document()->characterCount()>8*1024*1024){auto update=[this](int a,int b){for(auto block=document()->findBlock(a);block.isValid()&&block.position()<b;block=block.next())rehighlightBlock(block);};update(appliedStart,appliedEnd);update(coveredStart,coveredEnd);appliedStart=coveredStart;appliedEnd=coveredEnd;}else rehighlight();if(changed)changed();}
 public:
     QString path,overrideLanguage,language="Plain Text";std::function<void()> changed;
     bool dark=true;
     Highlight(QTextDocument *d):QSyntaxHighlighter(d){
         timer.setSingleShot(true);timer.setInterval(180);
         connect(&timer,&QTimer::timeout,this,[this]{refresh();});
-        connect(d,&QTextDocument::contentsChange,this,[this](int,int removed,int added){if(removed||added){++generation;spans.clear();timer.start();}});
+        connect(d,&QTextDocument::contentsChange,this,[this](int,int removed,int added){if(removed||added){++generation;spans.clear();coveredStart=coveredEnd=-1;timer.start();}});
         connect(&worker,&QFutureWatcher<QByteArray>::finished,this,[this]{pending=false;if(running==generation)applyResult(worker.result());else if(!timer.isActive())timer.start(0);});
         timer.start();
+    }
+    void viewportAt(int position){
+        if(!document()||document()->characterCount()<=8*1024*1024)return;
+        if(position>=coveredStart&&position<coveredEnd-65536)return;
+        requestedStart=qMax(0,position-65536);++generation;timer.start(80);
     }
     void refresh(){
         if(!document())return;
         ++generation;if(pending)return;
-        auto text=document()->toPlainText();auto source=(overrideLanguage.isEmpty()?path:"syntax:"+overrideLanguage).toUtf8();bool theme=dark;
-        // Bound work for exceptionally large buffers; mapped pages are always below this limit.
-        if(text.size()>8*1024*1024){text.truncate(8*1024*1024);if(!text.isEmpty()&&text.back().isHighSurrogate())text.chop(1);}
+        auto source=(overrideLanguage.isEmpty()?path:"syntax:"+overrideLanguage).toUtf8();bool theme=dark;
+        QString text;runningStart=0;
+        if(document()->characterCount()>8*1024*1024){
+            auto block=document()->findBlock(qBound(0,requestedStart,document()->characterCount()-1));runningStart=block.position();
+            // Use a bounded window with leading context, even for very long lines.
+            if(requestedStart-runningStart>65536)runningStart=requestedStart;
+            QTextCursor c(document());c.setPosition(runningStart);c.setPosition(qMin(document()->characterCount()-1,runningStart+512*1024),QTextCursor::KeepAnchor);text=c.selectedText().replace(QChar::ParagraphSeparator,'\n');
+            if(!text.isEmpty()&&text.front().isLowSurrogate()){text.remove(0,1);++runningStart;}
+            if(!text.isEmpty()&&text.back().isHighSurrogate())text.chop(1);
+        }else text=document()->toPlainText();
+        coveredStart=runningStart;coveredEnd=runningStart+text.size();
         auto bytes=text.toUtf8();running=generation;pending=true;
         worker.setFuture(QtConcurrent::run([source,bytes,theme,cache=cache]{return take(syntax_cached(cache.get(),source.constData(),bytes.constData(),theme));}));
     }
@@ -196,7 +209,7 @@ public:
         document()->setParent(documentOwner);bindRope();highlight = new Highlight(document());highlight->setParent(this);
         gutter=new QWidget(this);gutter->installEventFilter(this);
         connect(this,&QPlainTextEdit::blockCountChanged,this,[this]{updateGutter();});
-        connect(this,&QPlainTextEdit::updateRequest,this,[this](const QRect &,int){gutter->update();});
+        connect(this,&QPlainTextEdit::updateRequest,this,[this](const QRect &,int dy){gutter->update();if(dy)highlight->viewportAt(firstVisibleBlock().position());});
         connect(this,&QPlainTextEdit::cursorPositionChanged,this,[this]{gutter->update();});
         updateGutter();
         connect(this,&QPlainTextEdit::textChanged,this,[this]{recordRevision();});
