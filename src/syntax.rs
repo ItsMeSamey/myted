@@ -9,13 +9,64 @@ static SYNTAX: LazyLock<SyntaxSet> = LazyLock::new(|| {
         .unwrap_or_else(SyntaxSet::new)
 });
 static THEMES: LazyLock<ThemeSet> = LazyLock::new(ThemeSet::load_defaults);
+// Count separators in logical records, ignoring quoted delimiters and newlines.
+// Escaped double quotes toggle twice, leaving the quote state unchanged.
+fn delimiter(text: &str) -> Option<char> {
+    let mut quoted = false;
+    let mut counts = [0usize; 3];
+    let mut first = None;
+    let mut rows = 0;
+    let mut content = false;
+    for c in text.chars().chain(std::iter::once('\n')) {
+        if c == '"' {
+            quoted = !quoted;
+        }
+        if c == '\n' && !quoted {
+            if !content {
+                continue;
+            }
+            let expected = first.get_or_insert(counts);
+            for (n, current) in expected.iter_mut().zip(counts) {
+                if *n != current {
+                    *n = 0;
+                }
+            }
+            rows += 1;
+            if rows == 6 {
+                break;
+            }
+            counts = [0; 3];
+            content = false;
+        } else {
+            content |= !c.is_whitespace();
+            if !quoted {
+                match c {
+                    '\t' => counts[0] += 1,
+                    ',' => counts[1] += 1,
+                    ';' => counts[2] += 1,
+                    _ => {}
+                }
+            }
+        }
+    }
+    let counts = first?;
+    let i = counts.iter().position(|&n| n > 0)?;
+    if rows < 2
+        || (i == 2 && counts[i] == 1 && text.lines().take(6).all(|l| l.trim_end().ends_with(';')))
+    {
+        return None;
+    }
+    Some(['\t', ',', ';'][i])
+}
+
 fn detect(path: &str, text: &str) -> &'static str {
     let name = path.rsplit('/').next().unwrap_or(path);
     let ext = name
         .rsplit_once('.')
         .map(|(_, e)| e.to_ascii_lowercase())
         .unwrap_or_default();
-    let t = text.trim_start();
+    let text = &text[..text.floor_char_boundary(32 * 1024)];
+    let t = text.trim_start_matches('\u{feff}').trim_start();
     let explicit = match ext.as_str() {
         "json" | "json5" | "jsonl" | "ndjson" => "JSON",
         "rs" => "Rust",
@@ -162,13 +213,7 @@ fn detect(path: &str, text: &str) -> &'static str {
     if t.starts_with('[') && t.contains('=') {
         return "TOML";
     }
-    let rows: Vec<_> = t.lines().take(6).collect();
-    if rows.len() >= 2
-        && [',', '\t'].iter().any(|&sep| {
-            let n = rows[0].matches(sep).count();
-            n > 0 && rows.iter().all(|r| r.matches(sep).count() == n)
-        })
-    {
+    if delimiter(t).is_some() {
         return "CSV";
     }
     if t.starts_with("const ")
@@ -455,13 +500,21 @@ pub fn highlight_cached(
         } else {
             ["#2459a6", "#39733a", "#985b20", "#7746a8"]
         };
+        let mut quoted = false;
+        let mut col = 0;
+        let sep = if name != "CSV" || path.to_ascii_lowercase().ends_with(".tsv") {
+            '\t'
+        } else {
+            delimiter(&text[..text.floor_char_boundary(32 * 1024)]).unwrap_or(',')
+        };
         for line in text.split_inclusive('\n') {
             let len = line.encode_utf16().count();
             if name == "CSV" {
-                let sep = if line.contains('\t') { '\t' } else { ',' };
-                let mut quoted = false;
+                if !quoted {
+                    col = 0;
+                }
                 let mut start = 0;
-                let mut col = 0;
+
                 let mut off = 0;
                 for c in line.chars() {
                     if c == '"' {
@@ -705,6 +758,23 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn delimited_scratch() {
+        let csv = "id,name,end\r\n1,\"😀,a\nb,c\",z\r\n";
+        assert_eq!(detect("", csv), "CSV");
+        assert_eq!(detect("", "a;b;c\n1;2;3"), "CSV");
+        assert_eq!(detect("", "\u{feff}{\"a\":42}"), "JSON");
+        assert_eq!(delimiter("\"hello, friend\"\n\"goodbye, friend\""), None);
+        let result = highlight("", csv, true);
+        let spans = result["spans"].as_array().unwrap();
+        assert_eq!(spans.len(), 7);
+        assert_eq!(spans[4][2], spans[5][2]);
+        assert_eq!(
+            spans[6][0],
+            csv.split_once('z').unwrap().0.encode_utf16().count()
+        );
+    }
+
     #[test]
     fn scratch() {
         assert_eq!(detect("", "{\"a\":1}"), "JSON");
