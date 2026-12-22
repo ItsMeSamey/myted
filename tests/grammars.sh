@@ -5,6 +5,7 @@ cd "$(dirname "$0")/.."
 mkdir -p .tmp
 export XDG_DATA_HOME="$(mktemp -d "$PWD/.tmp/grammar.XXXXXX")"
 trap 'rm -rf "$XDG_DATA_HOME"' EXIT
+export XDG_STATE_HOME="$XDG_DATA_HOME/state" TMPDIR="$XDG_DATA_HOME"
 dir="$XDG_DATA_HOME/myted/grammars"
 ./myted-grammars json
 sha256sum "$dir/json.so" "$dir/json.scm" > "$XDG_DATA_HOME/before"

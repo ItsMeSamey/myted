@@ -1,1 +1,1 @@
-<RCC><qresource prefix="/"><file alias="myted.svg">myted.svg</file></qresource></RCC>
+<RCC><qresource prefix="/"><file alias="myted.svg">myted.svg</file><file>myted.qss</file></qresource></RCC>

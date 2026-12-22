@@ -1,15 +1,14 @@
-use crate::{encoding, input, output};
+use crate::encoding;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    ffi::c_char,
     fs::{self, File},
     io::{self, Read, Write},
     path::Path,
 };
 
 const LIMIT: u64 = 32 * 1024 * 1024;
-fn read(path: &Path) -> io::Result<Value> {
+pub fn read(path: &Path) -> io::Result<Value> {
     let f = File::open(path)?;
     let meta = f.metadata()?;
     if !meta.is_file() {
@@ -57,7 +56,7 @@ fn fingerprint(path: &Path) -> io::Result<String> {
     io::copy(&mut file, &mut hash)?;
     Ok(format!("{:x}", hash.finalize()))
 }
-fn save(path: &Path, bytes: &[u8], expected: Option<&str>) -> io::Result<Value> {
+pub fn save(path: &Path, bytes: &[u8], expected: Option<&str>) -> io::Result<Value> {
     let parent = path
         .parent()
         .ok_or_else(|| io::Error::other("Missing parent directory"))?;
@@ -79,33 +78,6 @@ fn save(path: &Path, bytes: &[u8], expected: Option<&str>) -> io::Result<Value> 
     fs::File::open(parent)?.sync_all()?;
     Ok(json!({"baseline":format!("{:x}",Sha256::digest(bytes))}))
 }
-fn result(r: io::Result<Value>) -> *mut c_char {
-    output(
-        r.unwrap_or_else(|e| json!({"error":e.to_string()}))
-            .to_string(),
-    )
-}
-#[unsafe(no_mangle)]
-unsafe extern "C" fn document_open(path: *const c_char) -> *mut c_char {
-    result(read(Path::new(unsafe { input(path) })))
-}
-#[unsafe(no_mangle)]
-unsafe extern "C" fn document_save(
-    path: *const c_char,
-    h: &crate::history::History,
-    encoding: *const c_char,
-    newline: *const c_char,
-    baseline: *const c_char,
-) -> *mut c_char {
-    let text = String::from_utf16_lossy(&h.text);
-    let bytes = encoding::encode(&text, unsafe { input(encoding) }, unsafe { input(newline) });
-    result(save(
-        Path::new(unsafe { input(path) }),
-        &bytes,
-        (!baseline.is_null()).then(|| unsafe { input(baseline) }),
-    ))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

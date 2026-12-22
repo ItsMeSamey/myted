@@ -66,7 +66,123 @@ fn add_next(t: &[u16], cursors: &[[usize; 2]]) -> Option<Value> {
     }
     Some(json!({"ranges":ranges}))
 }
+// Coalesce adjacent selected lines before swapping blocks. A selection ending
+// at column zero belongs to the preceding line, just like Ctrl+L.
+fn line_edits(t: &[u16], cursors: &[[usize; 2]], op: &str) -> Option<Value> {
+    let mut blocks = Vec::with_capacity(cursors.len());
+    for &[a, b] in cursors {
+        if a.max(b) > t.len() {
+            return None;
+        }
+        let lo = start(t, a.min(b));
+        let last = a.max(b);
+        let hi = if a != b && t[last - 1] == 10 {
+            last - 1
+        } else {
+            end(t, last)
+        };
+        blocks.push((lo, hi));
+    }
+    let mut order: Vec<_> = (0..blocks.len()).collect();
+    order.sort_unstable_by_key(|&i| blocks[i]);
+    let mut groups = Vec::<(usize, usize, Vec<usize>)>::new();
+    for i in order {
+        let (lo, hi) = blocks[i];
+        if let Some((_, last, members)) = groups.last_mut()
+            && lo <= *last + 1
+        {
+            *last = hi.max(*last);
+            members.push(i);
+        } else {
+            groups.push((lo, hi, vec![i]))
+        }
+    }
+    let mut ranges = cursors.to_vec();
+    let mut edits = vec![];
+    let mut changes = vec![];
+    let mut shift = 0isize;
+    for (lo, hi, members) in groups {
+        if op == "moveUp" || op == "moveDown" {
+            let mut replacement = Vec::new();
+            let (from, to, delta) = if op == "moveUp" {
+                if lo == 0 {
+                    continue;
+                }
+                let prev = start(t, lo - 1);
+                replacement.extend_from_slice(&t[lo..hi]);
+                replacement.push(10);
+                replacement.extend_from_slice(&t[prev..lo - 1]);
+                (prev, hi, -((lo - prev) as isize))
+            } else {
+                if hi == t.len() {
+                    continue;
+                }
+                let next = end(t, hi + 1);
+                replacement.extend_from_slice(&t[hi + 1..next]);
+                replacement.push(10);
+                replacement.extend_from_slice(&t[lo..hi]);
+                (lo, next, (next - hi) as isize)
+            };
+            edits.push((from, to, String::from_utf16(&replacement).ok()?));
+            for i in members {
+                for p in &mut ranges[i] {
+                    *p = p.saturating_add_signed(delta).min(t.len())
+                }
+            }
+            continue;
+        }
+        if op == "deleteLine" {
+            let (from, to) = if hi < t.len() {
+                (lo, hi + 1)
+            } else {
+                (lo.saturating_sub(1), hi)
+            };
+            edits.push((from, to, String::new()));
+            let caret = from.saturating_add_signed(shift);
+            for i in members {
+                ranges[i] = [caret, caret]
+            }
+            shift -= (to - from) as isize;
+            continue;
+        }
+        let mut at = lo;
+        while at <= hi {
+            let remove = if op == "indent" {
+                0
+            } else if t.get(at) == Some(&9) {
+                1
+            } else {
+                t[at..].iter().take(4).take_while(|&&c| c == 32).count()
+            };
+            let value = if op == "indent" { "\t" } else { "" };
+            if remove > 0 || !value.is_empty() {
+                edits.push((at, at + remove, value.to_owned()));
+                shift += value.len() as isize - remove as isize;
+                changes.push((at, at + remove, shift));
+            }
+            at = end(t, at) + 1;
+        }
+    }
+    if !changes.is_empty() {
+        for p in ranges.iter_mut().flatten() {
+            let idx = changes.partition_point(|&(at, _, _)| at <= *p);
+            if idx > 0 {
+                let (_, after, delta) = changes[idx - 1];
+                *p = after.max(*p).saturating_add_signed(delta)
+            }
+        }
+    }
+    let mut seen = BTreeSet::new();
+    ranges.retain(|r| seen.insert(*r));
+    Some(json!({"edits":edits,"ranges":ranges}))
+}
 fn command(t: &[u16], cursors: &[[usize; 2]], op: &str) -> Option<Value> {
+    if matches!(
+        op,
+        "moveUp" | "moveDown" | "deleteLine" | "indent" | "unindent"
+    ) {
+        return line_edits(t, cursors, op);
+    }
     if op == "next" {
         return add_next(t, cursors);
     }
@@ -144,17 +260,6 @@ fn command(t: &[u16], cursors: &[[usize; 2]], op: &str) -> Option<Value> {
                     ranges.push([a, b]);
                 }
             }
-            "unindent" => {
-                let p = start(t, a);
-                let n = if t.get(p) == Some(&9) {
-                    1
-                } else {
-                    t[p..].iter().take(4).take_while(|&&c| c == 32).count()
-                };
-                if seen.insert([p, p + n]) {
-                    ranges.push([p, p + n]);
-                }
-            }
             "backspace" | "delete" => {
                 if a != b {
                     ranges.push([a, b]);
@@ -198,7 +303,8 @@ fn command(t: &[u16], cursors: &[[usize; 2]], op: &str) -> Option<Value> {
     }
     parts.sort_by_key(|p| p.0);
     if op == "duplicate" {
-        return Some(json!({"insert":parts}));
+        let edits: Vec<_> = parts.into_iter().map(|(pos, s)| (pos, pos, s)).collect();
+        return Some(json!({"edits":edits}));
     }
     let text = parts
         .into_iter()
@@ -227,6 +333,19 @@ unsafe extern "C" fn editor_command(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn grouped_line_commands() {
+        let text: Vec<_> = "a\nb\nc\nd".encode_utf16().collect();
+        let result = command(&text, &[[2, 2], [4, 4]], "moveUp").unwrap();
+        assert_eq!(result["edits"], json!([[0, 5, "b\nc\na"]]));
+        assert_eq!(result["ranges"], json!([[0, 0], [2, 2]]));
+        let result = command(&text, &[[4, 0], [3, 3]], "indent").unwrap();
+        assert_eq!(result["edits"], json!([[0, 0, "\t"], [2, 2, "\t"]]));
+        assert_eq!(result["ranges"], json!([[6, 1], [5, 5]]));
+        let result = command(&text, &[[6, 6], [2, 2]], "deleteLine").unwrap();
+        assert_eq!(result["edits"], json!([[2, 4, ""], [5, 7, ""]]));
+        assert_eq!(result["ranges"], json!([[3, 3], [2, 2]]));
+    }
     #[test]
     fn graphemes() {
         for g in ["e\u{301}", "👩🏽‍💻", "🇦🇺"] {
@@ -263,4 +382,15 @@ mod navigation_tests {
             json!([[4, 0]])
         );
     }
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn grapheme_count(h: &crate::history::History, start: usize, end: usize) -> usize {
+    let Some(text) = h.text.get(start..end) else {
+        return 0;
+    };
+    if text.iter().all(|&c| c < 128) {
+        return text.len();
+    }
+    String::from_utf16_lossy(text).graphemes(true).count()
 }

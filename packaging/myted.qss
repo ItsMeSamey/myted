@@ -1,0 +1,55 @@
+QPlainTextEdit {
+    background: palette(base);
+    color: palette(text);
+    selection-background-color: palette(highlight);
+    padding: 0;
+}
+#tabStrip, QTabBar { background: palette(alternate-base); }
+QTabBar::tab {
+    background: palette(alternate-base);
+    color: palette(window-text);
+    padding: 4px 12px;
+    min-width: 90px;
+    max-width: 220px;
+    height: 18px;
+}
+QTabBar::tab:hover { background: palette(midlight); }
+QTabBar::tab:selected { background: palette(base); color: palette(text); }
+QToolButton {
+    border: none;
+    background: transparent;
+    color: palette(text);
+    border-radius: 3px;
+}
+QToolButton:hover, QPushButton:hover { background: palette(midlight); }
+QToolButton#closeWindow:hover { background: #b54246; color: white; }
+QMenuBar, QStatusBar { background: palette(shadow); }
+QMenuBar::item { padding: 4px 9px; }
+QMenuBar::item:selected, QMenu::item:selected { background: palette(highlight); }
+QMenu { border: 1px solid palette(mid); }
+QMenu::item { padding: 5px 22px; }
+QStatusBar, QStatusBar QLabel { color: palette(window-text); font-size: 11px; }
+QStatusBar::item { border: none; }
+QLineEdit {
+    background: palette(base);
+    border: 1px solid palette(mid);
+    border-radius: 3px;
+    padding: 4px;
+}
+QLineEdit:focus { border-color: palette(link); }
+QPushButton {
+    background: palette(button);
+    color: palette(button-text);
+    padding: 3px 8px;
+    border-radius: 3px;
+}
+QPushButton:default, QPushButton:pressed { background: palette(highlight); color: palette(highlighted-text); }
+QScrollBar { background: palette(base); border: none; margin: 0; }
+QScrollBar:vertical { width: 10px; }
+QScrollBar:horizontal { height: 10px; }
+QScrollBar::handle { background: palette(mid); border-radius: 3px; margin: 2px; }
+QScrollBar::handle:hover { background: palette(window-text); }
+QScrollBar::handle:vertical { min-height: 26px; }
+QScrollBar::handle:horizontal { min-width: 26px; }
+QScrollBar::add-line, QScrollBar::sub-line { width: 0; height: 0; }
+QScrollBar::add-page, QScrollBar::sub-page { background: transparent; }

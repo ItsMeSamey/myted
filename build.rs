@@ -28,7 +28,7 @@ fn main() {
         .file("src/ui.cpp")
         .file(resource)
         .include(&headers);
-    for module in ["QtCore", "QtGui", "QtWidgets", "QtNetwork", "QtConcurrent"] {
+    for module in ["QtCore", "QtGui", "QtWidgets", "QtConcurrent"] {
         build.include(format!("{headers}/{module}"));
     }
     build.compile("myted_ui");
@@ -36,16 +36,19 @@ fn main() {
         "cargo:rustc-link-search=native={}",
         query("QT_INSTALL_LIBS")
     );
-    for lib in [
-        "Qt6Widgets",
-        "Qt6Gui",
-        "Qt6Core",
-        "Qt6Network",
-        "Qt6Concurrent",
-    ] {
+    for lib in ["Qt6Widgets", "Qt6Gui", "Qt6Core", "Qt6Concurrent"] {
         println!("cargo:rustc-link-lib={lib}");
     }
-    println!("cargo:rerun-if-changed=src/ui.cpp");
+    for source in [
+        "src/ui.cpp",
+        "src/editor.hpp",
+        "src/highlight.hpp",
+        "src/qt_bridge.hpp",
+        "tests/qt_checks.hpp",
+        "packaging/myted.qss",
+    ] {
+        println!("cargo:rerun-if-changed={source}");
+    }
     println!("cargo:rerun-if-changed=packaging/myted.svg");
     println!("cargo:rerun-if-changed=packaging/myted.qrc");
 }

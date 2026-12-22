@@ -1,0 +1,809 @@
+#pragma once
+// Compiled into the same binary as the desktop application. Tests are only
+// entered via explicit MYTED_* switches in an isolated state directory.
+class QtChecks final : public Window {
+public:
+    bool dialogSmoke() {
+        show();
+        return confirmClose(true) == 1;
+    }
+    void crashFixture() {
+        add({}, "unsaved recovery", "Crash draft", true);
+        persist();
+        current().editor->moveCursor(QTextCursor::End);
+        current().editor->insertPlainText(" fixture");
+        show();
+    }
+    bool refreshFixture() {
+        for (auto &d : docs)
+            if (d.name == "refresh.txt" && d.editor->toPlainText() == "new disk text" &&
+                !d.editor->document()->isModified())
+                return true;
+        return false;
+    }
+    bool recoveryFixture() {
+        for (auto &d : docs)
+            if (d.name == "Crash draft" && d.editor->toPlainText() == "unsaved recovery fixture" &&
+                d.editor->document()->isModified())
+                return true;
+        return false;
+    }
+    bool sparseEditSmoke() {
+        QTemporaryFile f;
+        if (!f.open() || !f.resize(3LL * 1024 * 1024 * 1024))
+            return false;
+        qint64 at = 2LL * 1024 * 1024 * 1024;
+        f.seek(at);
+        QByteArray text(pageBytes, 'a');
+        if (f.write(text) != text.size())
+            return false;
+        f.flush();
+        openPath(f.fileName());
+        auto &d = current();
+        if (!loadPage(d, at) || !enablePageEdit(d))
+            return false;
+        d.editor->moveCursor(QTextCursor::Start);
+        d.editor->insertPlainText("XYZ");
+        if (!saveMapped(d))
+            return false;
+        QFile check(d.path);
+        return check.open(QIODevice::ReadOnly) && check.size() == 3LL * 1024 * 1024 * 1024 + 3 &&
+               check.seek(at) && check.read(5) == "XYZaa";
+    }
+    bool manyLinesSmoke() {
+        QElapsedTimer elapsed;
+        elapsed.start();
+        add({}, QString("let value = 123; // sample text\n").repeated(300000), "large.rs");
+        fprintf(stderr, "300k lines load: %lld ms\n", (long long)elapsed.elapsed());
+        auto *e = current().editor;
+        if (e->document()->blockCount() != 300001 || !e->toPlainText().endsWith("sample text\n"))
+            return false;
+        show();
+        QApplication::processEvents();
+        fprintf(stderr, "300k shown: %lld ms\n", (long long)elapsed.elapsed());
+        e->highlight->overrideLanguage = "Rust";
+        auto block = e->document()->findBlockByNumber(290000);
+        e->highlight->viewportAt(block.position());
+        e->highlight->refresh();
+        e->highlight->waitForHighlight();
+        fprintf(stderr, "300k highlighted: %lld ms\n", (long long)elapsed.elapsed());
+        return !block.layout()->formats().isEmpty();
+    }
+    bool viewportSyntaxSmoke() {
+        show();
+        add({}, (QString("let value = 123; // ") + QString(1000, 'a') + "\n").repeated(9000), "large.rs");
+        auto *e = current().editor;
+        e->highlight->overrideLanguage = "Rust";
+        e->highlight->refresh();
+        e->highlight->waitForHighlight();
+        if (e->document()->characterCount() <= 8 * 1024 * 1024)
+            return false;
+        auto block = e->document()->findBlockByNumber(8800);
+        e->highlight->viewportAt(block.position());
+        e->highlight->refresh();
+        e->highlight->waitForHighlight();
+        if (block.layout()->formats().isEmpty())
+            return false;
+        e->highlight->overrideLanguage = "Plain Text";
+        e->highlight->refresh();
+        e->highlight->waitForHighlight();
+        return block.layout()->formats().isEmpty() && e->highlight->language == "Plain Text";
+    }
+    bool syntaxSmoke() {
+        show();
+        add({}, "{\n  \"name\": \"value\",\n  \"count\": 42\n}", "Scratch");
+        auto *e = current().editor;
+        e->highlight->refresh();
+        e->highlight->waitForHighlight();
+        QApplication::processEvents();
+        if (e->highlight->language != "JSON" ||
+            e->document()->findBlockByNumber(1).layout()->formats().isEmpty())
+            return false;
+        if (qEnvironmentVariableIsSet("MYTED_SYNTAX_SCREENSHOT"))
+            grab().save(qEnvironmentVariable("MYTED_SYNTAX_SCREENSHOT"));
+        return true;
+    }
+    bool historyGraphSmoke() {
+        show();
+        add({}, "Initial text", "History test");
+        auto *e = current().editor;
+        e->moveCursor(QTextCursor::End);
+        e->insertPlainText(" A");
+        e->undo();
+        e->moveCursor(QTextCursor::End);
+        e->insertPlainText(" B");
+        auto *dock = qobject_cast<QDockWidget *>(historyGraph->parentWidget());
+        if (!dock)
+            return false;
+        e->showHistory(dock, historyGraph);
+        QApplication::processEvents();
+        if (qEnvironmentVariableIsSet("MYTED_HISTORY_SCREENSHOT"))
+            grab().save(qEnvironmentVariable("MYTED_HISTORY_SCREENSHOT"));
+        return historyGraph->scene()->items().size() == 8;
+    }
+    bool searchPanelSmoke() {
+        show();
+        add({}, "cat dog cat", "Search test");
+        findReplace(true);
+        if (!searchPanel->isVisible() || !replaceRow->isVisible() || QApplication::activeModalWidget())
+            return false;
+        findField->setText("cat");
+        replaceField->setText("fox");
+        countSearch();
+        if (qEnvironmentVariableIsSet("MYTED_SEARCH_SCREENSHOT")) {
+            QApplication::processEvents();
+            grab().save(qEnvironmentVariable("MYTED_SEARCH_SCREENSHOT"));
+        }
+        for (auto *b : replaceRow->findChildren<QPushButton *>())
+            if (b->text() == "Replace all")
+                b->click();
+        if (current().editor->toPlainText() != "fox dog fox")
+            return false;
+        findField->setText("fox");
+        selectButton->click();
+        if (searchPanel->isVisible() || current().editor->extra.size() != 1)
+            return false;
+        findReplace(false);
+        if (replaceRow->isVisible())
+            return false;
+        closeSearch();
+        return !searchPanel->isVisible();
+    }
+    bool pageHistorySmoke() {
+        QTemporaryFile f;
+        if (!f.open())
+            return false;
+        QByteArray chunk(1024 * 1024, 'a');
+        for (int i = 0; i < 33; ++i)
+            if (f.write(chunk) != chunk.size())
+                return false;
+        f.flush();
+        openPath(f.fileName());
+        auto &d = current();
+        if (!enablePageEdit(d))
+            return false;
+        auto c = d.editor->textCursor();
+        c.setPosition(0);
+        c.setPosition(1, QTextCursor::KeepAnchor);
+        c.insertText("X");
+        if (!saveMapped(d) || !loadPage(d, pageBytes) || !loadPage(d, 0) || !enablePageEdit(d))
+            return false;
+        d.editor->undo();
+        if (!d.editor->toPlainText().startsWith("aa"))
+            return false;
+        d.editor->redo();
+        if (!d.editor->toPlainText().startsWith("Xa"))
+            return false;
+        if (!loadPage(d, pageBytes))
+            return false;
+        auto view = d.editor->view();
+        auto state = object(workspace_snapshot(model.get(), stack->currentIndex(), &view));
+        restoreMapped(state);
+        auto &restored = current();
+        if (!loadPage(restored, 0) || !enablePageEdit(restored))
+            return false;
+        restored.editor->undo();
+        return restored.editor->toPlainText().startsWith("aa");
+    }
+    bool mappedEditSmoke() {
+        QTemporaryFile f;
+        if (!f.open())
+            return false;
+        QByteArray chunk(1024 * 1024, 'a');
+        for (int i = 0; i < 33; ++i)
+            if (f.write(chunk) != chunk.size())
+                return false;
+        f.flush();
+        openPath(f.fileName());
+        auto &d = current();
+        if (!enablePageEdit(d))
+            return false;
+        d.editor->moveCursor(QTextCursor::Start);
+        d.editor->insertPlainText("XYZ");
+        if (loadPage(d, pageBytes))
+            return false;
+        if (!saveMapped(d))
+            return false;
+        QFile check(d.path);
+        if (!check.open(QIODevice::ReadOnly))
+            return false;
+        return check.size() == 33LL * 1024 * 1024 + 3 && check.read(5) == "XYZaa" &&
+               check.seek(check.size() - 3) && check.readAll() == "aaa";
+    }
+    bool largeSmoke() {
+        QTemporaryFile f;
+        if (!f.open() || !f.resize(qint64(3) * 1024 * 1024 * 1024))
+            return false;
+        f.seek(8 * 1024 * 1024 - 3);
+        f.write("boundary fixture");
+        f.seek(qint64(2) * 1024 * 1024 * 1024);
+        f.write("large fixture");
+        f.flush();
+        openPath(f.fileName());
+        auto &d = current();
+        if (!d.largeSize || !d.editor->isReadOnly())
+            return false;
+        if (!findLarge("boundary fixture", true) || d.offset != 8 * 1024 * 1024 - 3)
+            return false;
+        if (!loadPage(d, qint64(2) * 1024 * 1024 * 1024) ||
+            !d.editor->toPlainText().startsWith("large fixture") ||
+            d.editor->toPlainText().size() > pageBytes)
+            return false;
+        return findLarge("boundary fixture", true, true) && current().offset == 8 * 1024 * 1024 - 3;
+    }
+    bool archiveSmoke() {
+        add({}, "scratch contents", "Scratch", true);
+        if (!renameScratch(stack->currentIndex(), "Named notes"))
+            return false;
+        closeDoc();
+        if (archived().isEmpty())
+            return false;
+        reopenArchived(archived().size() - 1);
+        if (current().editor->toPlainText() != "scratch contents" || current().name != "Named notes")
+            return false;
+        QTemporaryFile f;
+        if (!f.open())
+            return false;
+        f.write("disk");
+        f.flush();
+        openPath(f.fileName());
+        current().editor->insertPlainText("draft");
+        closeDoc(Keep);
+        openPath(f.fileName());
+        if (current().editor->toPlainText() != "draftdisk")
+            return false;
+        f.seek(0);
+        return f.readAll() == "disk";
+    }
+    bool fileSmoke() {
+        QTemporaryDir dir;
+        if (!dir.isValid())
+            return false;
+        auto path = dir.filePath("文書.txt");
+        QFile file(path);
+        if (!file.open(QIODevice::WriteOnly) || file.write("first\r\nlast") != 11)
+            return false;
+        file.close();
+        openPath(path);
+        auto *e = current().editor;
+        if (e->toPlainText() != "first\nlast")
+            return false;
+        e->moveCursor(QTextCursor::End);
+        e->insertAll(QStringLiteral(" 🦀"));
+        if (!save() || e->document()->isModified())
+            return false;
+        if (!file.open(QIODevice::ReadOnly) ||
+            file.readAll() != QStringLiteral("first\r\nlast 🦀").toUtf8())
+            return false;
+        file.close();
+        e->undo();
+        if (!e->document()->isModified() || e->toPlainText() != "first\nlast")
+            return false;
+        e->redo();
+        if (e->document()->isModified())
+            return false;
+        e->insertAll(" draft");
+        closeDoc(QMessageBox::Cancel);
+        if (current().editor != e)
+            return false;
+        closeDoc(Keep);
+        openPath(path);
+        if (!current().editor->toPlainText().endsWith(" draft"))
+            return false;
+        closeDoc(QMessageBox::Discard);
+        openPath(path);
+        return current().editor->toPlainText() == QStringLiteral("first\nlast 🦀");
+    }
+    bool activateForInput() {
+        show();
+        QApplication::processEvents();
+        windowHandle()->requestActivate();
+        QDeadlineTimer timeout(1000);
+        while (!isActiveWindow() && !timeout.hasExpired()) {
+            QApplication::processEvents(QEventLoop::AllEvents, 10);
+            if (!isActiveWindow())
+                QThread::msleep(1);
+        }
+        return isActiveWindow();
+    }
+    bool interactionSmoke() {
+        if (!activateForInput())
+            return false;
+        add({}, "abc\nabc\nabc", "Cursor test", false);
+        auto *ed = current().editor;
+        ed->moveCursor(QTextCursor::Start);
+        QKeyEvent down(QEvent::KeyPress, Qt::Key_Down, Qt::ControlModifier | Qt::AltModifier);
+        QApplication::sendEvent(ed, &down);
+        if (ed->extra.size() != 1)
+            return false;
+        QKeyEvent key(QEvent::KeyPress, Qt::Key_X, Qt::NoModifier, "x");
+        QApplication::sendEvent(ed, &key);
+        if (ed->toPlainText() != "xabc\nxabc\nabc")
+            return false;
+        add({}, "draft", "Test draft", true);
+        if (confirmClose(false, QMessageBox::Cancel) != QMessageBox::Cancel)
+            return false;
+        if (confirmClose(false, QMessageBox::Discard) != QMessageBox::Discard)
+            return false;
+        add();
+        int before = tabs->count();
+        auto point = tabs->tabRect(tabs->currentIndex()).center();
+        QMouseEvent middle(QEvent::MouseButtonPress, point, tabs->mapToGlobal(point), Qt::MiddleButton,
+                           Qt::MiddleButton, Qt::NoModifier);
+        QApplication::sendEvent(tabs, &middle);
+        if (tabs->count() != before - 1)
+            return false;
+        QTemporaryFile file;
+        if (!file.open())
+            return false;
+        file.write("drop fixture");
+        file.flush();
+        QMimeData mime;
+        mime.setUrls({QUrl::fromLocalFile(file.fileName())});
+        auto *viewport = current().editor->viewport();
+        QDragEnterEvent enter(QPointF(5, 5), Qt::CopyAction, &mime, Qt::LeftButton, Qt::NoModifier);
+        QApplication::sendEvent(viewport, &enter);
+        QDropEvent drop(QPointF(5, 5), Qt::CopyAction, &mime, Qt::LeftButton, Qt::NoModifier);
+        QApplication::sendEvent(viewport, &drop);
+        return drop.isAccepted() && current().editor->toPlainText() == "drop fixture";
+    }
+    bool layoutSmoke() {
+        if (!activateForInput())
+            return false;
+        if (menuBar()->isVisible() || !tabs->isVisible())
+            return false;
+        auto *editor = current().editor;
+        QKeyEvent press(QEvent::KeyPress, Qt::Key_Alt, Qt::AltModifier);
+        QKeyEvent release(QEvent::KeyRelease, Qt::Key_Alt, Qt::NoModifier);
+        QApplication::sendEvent(editor, &press);
+        QApplication::sendEvent(editor, &release);
+        if (!menuBar()->isVisible() || !tabs->isVisible())
+            return false;
+        QApplication::sendEvent(editor, &press);
+        QApplication::sendEvent(editor, &release);
+        if (menuBar()->isVisible() || !tabs->isVisible())
+            return false;
+        int before = tabs->count();
+        QKeyEvent newKey(QEvent::KeyPress, Qt::Key_N, Qt::ControlModifier);
+        QApplication::sendEvent(current().editor, &newKey);
+        QApplication::processEvents();
+        if (tabs->count() != before + 1)
+            return false;
+        tabs->setCurrentIndex(0);
+        if (stack->currentIndex() != 0)
+            return false;
+        auto *first = current().editor;
+        tabs->moveTab(0, tabs->count() - 1);
+        if (docs.last().editor != first || stack->widget(stack->count() - 1) != first)
+            return false;
+        numbersAction->setChecked(false);
+        if (current().editor->visibleGutterWidth() != 0)
+            return false;
+        numbersAction->setChecked(true);
+        if (current().editor->visibleGutterWidth() == 0)
+            return false;
+        titleAction->setChecked(true);
+        if (windowFlags() & Qt::FramelessWindowHint)
+            return false;
+        titleAction->setChecked(false);
+        return bool(windowFlags() & Qt::FramelessWindowHint);
+    }
+};
+static int benchmark() {
+    Editor e;
+    QString text;
+    for (int i = 0; i < 100000; ++i)
+        text += "A line of plain text with a matching word.\n";
+    QElapsedTimer timer;
+    timer.start();
+    e.setPlainText(text);
+    fprintf(stderr, "load ms %lld bytes %lld\n", (long long)timer.elapsed(),
+            (long long)text.toUtf8().size());
+    timer.restart();
+    for (int i = 0; i < 100; ++i) {
+        e.moveCursor(QTextCursor::End);
+        e.insertPlainText("x");
+    }
+    fprintf(stderr, "100 single edits ms %lld\n", (long long)timer.elapsed());
+    e.setPlainText(text);
+    timer.restart();
+    auto matches = e.matches(Search("matching"));
+    fprintf(stderr, "search ms %lld matches %lld\n", (long long)timer.elapsed(), (long long)matches.size());
+    if (matches.size() != 100000)
+        return 31;
+    timer.restart();
+    e.selectMatches(matches.mid(0, 1000));
+    matches.clear();
+    QKeyEvent key(QEvent::KeyPress, Qt::Key_X, Qt::NoModifier, "x");
+    QApplication::sendEvent(&e, &key);
+    fprintf(stderr, "1000 edits ms %lld\n", (long long)timer.elapsed());
+    if (e.toPlainText().count("matching") != 99000)
+        return 32;
+    timer.restart();
+    e.deleteAll(true, false);
+    fprintf(stderr, "1000 deletions ms %lld\n", (long long)timer.elapsed());
+    timer.restart();
+    int n = e.replaceAll(Search("(matching)"), "$1!", true);
+    fprintf(stderr, "99000 regex replacements ms %lld\n", (long long)timer.elapsed());
+    return n == 99000 ? 0 : 34;
+}
+static int smoke() {
+    Editor e;
+    e.setPlainText("a\nb\nc\nd");
+    e.selectMatches({{2, 2}, {4, 4}});
+    e.lineCommand("moveUp");
+    if (e.toPlainText() != "b\nc\na\nd" || e.extra.size() != 1)
+        return 130;
+    e.lineCommand("indent");
+    if (e.toPlainText() != "\tb\n\tc\na\nd")
+        return 131;
+    e.lineCommand("unindent");
+    e.lineCommand("deleteLine");
+    if (e.toPlainText() != "a\nd")
+        return 132;
+    e.undo();
+    if (e.toPlainText() != "b\nc\na\nd" || e.extra.size() != 1)
+        return 133;
+    e.setPlainText(QStringLiteral("Expired\n\u2028\u2028DC"));
+    if (e.blockCount() != 4 || e.toPlainText() != "Expired\n\n\nDC")
+        return 129;
+    e.setPlainText("");
+    QApplication::clipboard()->setText(QStringLiteral("A\u2028\u2028DC\u2029B\n"));
+    e.paste();
+    if (e.blockCount() != 5 || e.toPlainText() != "A\n\nDC\nB\n")
+        return 127;
+    QKeyEvent newline(QEvent::KeyPress, Qt::Key_Return, Qt::ShiftModifier);
+    QApplication::sendEvent(&e, &newline);
+    if (e.blockCount() != 6)
+        return 128;
+    e.setPlainText("one\ntwo\nthree");
+    e.moveCursor(QTextCursor::Start);
+    e.moveCursor(QTextCursor::Down);
+    QKeyEvent copyLine(QEvent::KeyPress, Qt::Key_C, Qt::ControlModifier);
+    QKeyEvent cutLine(QEvent::KeyPress, Qt::Key_X, Qt::ControlModifier);
+    QApplication::sendEvent(&e, &copyLine);
+    if (QApplication::clipboard()->text() != "two\n" || e.toPlainText() != "one\ntwo\nthree")
+        return 101;
+    QApplication::sendEvent(&e, &cutLine);
+    if (e.toPlainText() != "one\nthree" || QApplication::clipboard()->text() != "two\n")
+        return 102;
+    e.undo();
+    if (e.toPlainText() != "one\ntwo\nthree")
+        return 103;
+    e.clearCursors();
+    e.moveCursor(QTextCursor::End);
+    QApplication::sendEvent(&e, &cutLine);
+    if (e.toPlainText() != "one\ntwo" || QApplication::clipboard()->text() != "three\n")
+        return 104;
+    e.clearCursors();
+    e.setPlainText("one\ntwo\nthree");
+    e.moveCursor(QTextCursor::Start);
+    e.addVertical(true);
+    QApplication::sendEvent(&e, &copyLine);
+    if (QApplication::clipboard()->text() != "one\ntwo\n")
+        return 105;
+    QApplication::sendEvent(&e, &cutLine);
+    if (e.toPlainText() != "three")
+        return 106;
+    e.clearCursors();
+    e.setPlainText("abc\ndef");
+    e.moveCursor(QTextCursor::Start);
+    e.addVertical(true);
+    QKeyEvent shiftOnly(QEvent::KeyPress, Qt::Key_Shift, Qt::ShiftModifier);
+    QApplication::sendEvent(&e, &shiftOnly);
+    if (e.extra.size() != 1)
+        return 107;
+    QKeyEvent selectRight(QEvent::KeyPress, Qt::Key_Right, Qt::ShiftModifier);
+    QApplication::sendEvent(&e, &selectRight);
+    if (e.textCursor().selectedText() != "a" || e.cursor(e.extra.first()).selectedText() != "d")
+        return 108;
+    QApplication::clipboard()->setText("X\nY");
+    e.pasteAll();
+    if (e.toPlainText() != "Xbc\nYef")
+        return 109;
+    e.selectLine();
+    if (!e.textCursor().hasSelection() || !e.extra.first().hasSelection())
+        return 110;
+    e.clearCursors();
+    e.setPlainText("a\nb");
+    e.moveCursor(QTextCursor::Start);
+    e.addVertical(true);
+    e.duplicate();
+    if (e.toPlainText() != "a\na\nb\nb")
+        return 111;
+    e.clearCursors();
+    e.setPlainText("root");
+    e.moveCursor(QTextCursor::End);
+    e.insertPlainText(" A");
+    e.undo();
+    e.moveCursor(QTextCursor::End);
+    e.insertPlainText(" B");
+    auto tree = e.historyJson();
+    if (tree["nodes"].toArray().size() != 3)
+        return 112;
+    e.jumpHistory(1);
+    if (e.toPlainText() != "root A")
+        return 113;
+    e.jumpHistory(2);
+    if (e.toPlainText() != "root B")
+        return 114;
+    {
+        Editor restored;
+        restored.setPlainText("root B");
+        restored.loadHistory(tree);
+        restored.jumpHistory(1);
+        if (restored.toPlainText() != "root A")
+            return 115;
+    }
+    if (tree["nodes"].toArray()[1].toObject()["offset"].toInt(-1) != 4)
+        return 116;
+    e.jumpHistory(1);
+    e.undo();
+    e.redo();
+    if (e.toPlainText() != "root A")
+        return 123;
+    auto cached = e.historyJson();
+    if (cached["nodes"].toArray()[0].toObject()["preferred"].toInt() != 1)
+        return 124;
+    if (e.historyJson() != cached)
+        return 125;
+    {
+        Editor random;
+        random.setPlainText("");
+        QStringList versions{QString()};
+        quint32 seed = 42;
+        auto next = [&] {
+            seed = seed * 1664525u + 1013904223u;
+            return seed;
+        };
+        for (int i = 0; i < 300; ++i) {
+            auto old = random.toPlainText();
+            auto c = random.textCursor();
+            int pos = int(next() % quint32(old.size() + 1));
+            if (pos < old.size() && old[pos].isLowSurrogate())
+                --pos;
+            c.setPosition(pos);
+            random.setTextCursor(c);
+            if (i % 3 == 0 && pos < old.size()) {
+                c.movePosition(QTextCursor::NextCharacter, QTextCursor::KeepAnchor);
+                c.removeSelectedText();
+            } else
+                c.insertText(i % 2 ? QString("x") : QString::fromUtf8(QByteArray::fromHex("f09f9880")));
+            versions.append(random.toPlainText());
+            if (random.toPlainText() !=
+                random.document()->toRawText().replace(QChar::ParagraphSeparator, '\n'))
+                return 118;
+        }
+        for (int i = 0; i < versions.size(); ++i) {
+            random.jumpHistory(i);
+            if (random.toPlainText() != versions[i])
+                return 119;
+        }
+    }
+    e.setPlainText("hello hello");
+    auto c = e.textCursor();
+    c.setPosition(0);
+    e.setTextCursor(c);
+    e.addNext();
+    QKeyEvent key(QEvent::KeyPress, Qt::Key_X, Qt::NoModifier, "x");
+    QApplication::sendEvent(&e, &key);
+    if (e.toPlainText() != "x x")
+        return 11;
+    e.undo();
+    if (e.toPlainText() != "hello hello")
+        return 12;
+    e.clearCursors();
+    e.setPlainText("cat12 dog34 cat56");
+    auto matches = e.matches(Search("cat[0-9]+"));
+    if (matches.size() != 2)
+        return 13;
+    e.selectMatches(matches);
+    QApplication::sendEvent(&e, &key);
+    if (e.toPlainText() != "x dog34 x")
+        return 14;
+    QKeyEvent paste(QEvent::KeyPress, Qt::Key_V, Qt::ControlModifier);
+    QApplication::clipboard()->setText("!");
+    QApplication::sendEvent(&e, &paste);
+    if (e.toPlainText() != "x! dog34 x!")
+        return 15;
+    e.clearCursors();
+    e.setPlainText(QString("cat dog ").repeated(100));
+    e.selectMatches(e.matches(Search("cat")));
+    e.insertAll("X");
+    if (e.toPlainText() != QString("X dog ").repeated(100) || e.extra.size() != 99)
+        return 41;
+    e.insertAll("!");
+    if (e.toPlainText() != QString("X! dog ").repeated(100))
+        return 42;
+    e.clearCursors();
+    e.undo();
+    if (e.toPlainText() != QString("X dog ").repeated(100))
+        return 43;
+    e.undo();
+    if (e.toPlainText() != QString("cat dog ").repeated(100))
+        return 44;
+    e.clearCursors();
+    e.setPlainText(QString("cat dog ").repeated(100));
+    e.selectMatches(e.matches(Search("cat")));
+    e.deleteAll(false, false);
+    if (e.toPlainText() != QString(" dog ").repeated(100))
+        return 45;
+    e.clearCursors();
+    e.undo();
+    if (e.toPlainText() != QString("cat dog ").repeated(100))
+        return 46;
+    e.setPlainText("a12 b34");
+    if (e.replaceAll(Search("([a-z])([0-9]+)"), "$2-$1", true) != 2 || e.toPlainText() != "12-a 34-b")
+        return 47;
+    e.undo();
+    if (e.toPlainText() != "a12 b34")
+        return 48;
+    e.setPlainText("a\nb");
+    if (e.replaceAll(Search("^"), ">", false) != 2 || e.toPlainText() != ">a\n>b")
+        return 49;
+    e.clearCursors();
+    e.setPlainText("first\nsecond");
+    e.moveCursor(QTextCursor::Start);
+    e.selectLine();
+    if (e.textCursor().selectedText() != QString("first") + QChar::ParagraphSeparator)
+        return 51;
+    e.clearCursors();
+    e.moveCursor(QTextCursor::Start);
+    e.duplicate();
+    if (e.toPlainText() != "first\nfirst\nsecond")
+        return 52;
+    e.clearCursors();
+    e.setPlainText(QString("cat dog ").repeated(40000));
+    e.moveCursor(QTextCursor::End);
+    e.insertPlainText("tail");
+    if (e.replaceAll(Search("cat"), "X", false) != 40000)
+        return 61;
+    if (!e.toPlainText().startsWith("X dog "))
+        return 62;
+    e.undo();
+    if (!e.toPlainText().startsWith("cat dog ") || !e.toPlainText().endsWith("tail"))
+        return 63;
+    e.redo();
+    if (!e.toPlainText().startsWith("X dog "))
+        return 64;
+    e.undo();
+    e.undo();
+    if (e.toPlainText().endsWith("tail"))
+        return 65;
+    e.redo();
+    e.redo();
+    if (!e.toPlainText().startsWith("X dog ") || !e.toPlainText().endsWith("tail"))
+        return 66;
+    e.undo();
+    e.insertPlainText("new");
+    QApplication::processEvents();
+    e.redo();
+    if (e.toPlainText().startsWith("X dog "))
+        return 67;
+    e.clearCursors();
+    e.setPlainText("abcdef");
+    QTextCursor a(e.document()), b(e.document());
+    a.setPosition(1);
+    a.setPosition(4, QTextCursor::KeepAnchor);
+    b.setPosition(3);
+    b.setPosition(5, QTextCursor::KeepAnchor);
+    e.selectMatches({a, b});
+    e.insertAll("X");
+    if (e.toPlainText() != "aXf")
+        return 71;
+    e.clearCursors();
+    e.setPlainText("a a");
+    e.selectMatches(e.matches(Search("a")));
+    QInputMethodEvent ime;
+    ime.setCommitString(QString::fromUtf8(QByteArray::fromHex("e697a5")));
+    QApplication::sendEvent(&e, &ime);
+    if (e.toPlainText() != QString::fromUtf8(QByteArray::fromHex("e697a520e697a5")))
+        return 72;
+    e.clearCursors();
+    e.setPlainText("a\nb");
+    e.selectMatches(e.matches(Search("^")));
+    e.insertAll(">");
+    if (e.toPlainText() != ">a\n>b")
+        return 73;
+    e.clearCursors();
+    e.setPlainText("a\nb");
+    e.selectAll();
+    e.splitLines();
+    e.insertAll("X");
+    if (e.toPlainText() != "X\nX")
+        return 74;
+    e.clearCursors();
+    auto nbsp = QString::fromUtf8(QByteArray::fromHex("61c2a062"));
+    e.setPlainText(nbsp);
+    if (e.toPlainText() != nbsp)
+        return 81;
+    e.clearCursors();
+    auto emoji = QString::fromUtf8(QByteArray::fromHex("f09f9880"));
+    e.setPlainText((emoji + " cat ").repeated(200));
+    e.selectMatches(e.matches(Search("cat")));
+    e.insertAll(emoji);
+    if (e.toPlainText() != (emoji + " " + emoji + " ").repeated(200))
+        return 91;
+    e.clearCursors();
+    e.setPlainText(QString("cat " + QString(300, 'a') + "\n").repeated(1000));
+    auto original = e.toPlainText();
+    e.selectMatches(e.matches(Search("cat")));
+    e.insertAll("X");
+    if (e.toPlainText().count("X") != 1000)
+        return 92;
+    e.undo();
+    if (e.toPlainText() != original)
+        return 93;
+    e.clearCursors();
+    e.setPlainText("a\nb");
+    e.moveCursor(QTextCursor::End);
+    e.insertPlainText(emoji);
+    if (e.toPlainText() != e.document()->toRawText().replace(QChar::ParagraphSeparator, '\n'))
+        return 94;
+    e.undo();
+    if (e.toPlainText() != "a\nb")
+        return 95;
+    e.redo();
+    if (e.toPlainText() != "a\nb" + emoji)
+        return 96;
+    auto unicode = QString::fromUtf8(
+        QByteArray::fromHex("65cc8120e697a5e69cace8aa9e20d8a7d984d8b9d8b1d8a8d98ad8a920f09f98800a"));
+    for (QString encoding : {"UTF-8", "UTF-8 BOM", "UTF-16LE", "UTF-16BE", "UTF-32LE", "UTF-32BE"}) {
+        for (QString newline : {"LF", "CRLF", "CR"}) {
+            auto bytes = encodeText(unicode, encoding, newline);
+            QString text, enc, nl;
+            if (!decodeText(bytes, text, enc, nl) || enc != encoding || nl != newline)
+                return 16;
+            text.replace("\r\n", "\n");
+            text.replace('\r', '\n');
+            if (text != unicode)
+                return 17;
+            if (encodeText(text, enc, nl) != bytes)
+                return 18;
+        }
+    }
+    QString t, enc, nl;
+    if (decodeText(QByteArray::fromHex("ff"), t, enc, nl))
+        return 19;
+    return 0;
+}
+static std::optional<int> runWindowChecks(QApplication &app) {
+    if (qEnvironmentVariableIsSet("MYTED_PAGE_HISTORY_SMOKE"))
+        return QtChecks().pageHistorySmoke() ? 0 : 126;
+    if (qEnvironmentVariableIsSet("MYTED_MANY_LINES_SMOKE"))
+        return QtChecks().manyLinesSmoke() ? 0 : 122;
+    if (qEnvironmentVariableIsSet("MYTED_VIEWPORT_SYNTAX_SMOKE"))
+        return QtChecks().viewportSyntaxSmoke() ? 0 : 121;
+    if (qEnvironmentVariableIsSet("MYTED_SYNTAX_SMOKE"))
+        return QtChecks().syntaxSmoke() ? 0 : 120;
+    if (qEnvironmentVariableIsSet("MYTED_HISTORY_SMOKE"))
+        return QtChecks().historyGraphSmoke() ? 0 : 117;
+    if (qEnvironmentVariableIsSet("MYTED_SEARCH_SMOKE"))
+        return QtChecks().searchPanelSmoke() ? 0 : 99;
+    if (qEnvironmentVariableIsSet("MYTED_SPARSE_EDIT_SMOKE"))
+        return QtChecks().sparseEditSmoke() ? 0 : 98;
+    if (qEnvironmentVariableIsSet("MYTED_MAPPED_EDIT_SMOKE"))
+        return QtChecks().mappedEditSmoke() ? 0 : 97;
+    if (qEnvironmentVariableIsSet("MYTED_LARGE_SMOKE"))
+        return QtChecks().largeSmoke() ? 0 : 85;
+    if (qEnvironmentVariableIsSet("MYTED_FILE_SMOKE"))
+        return QtChecks().fileSmoke() ? 0 : 134;
+    if (qEnvironmentVariableIsSet("MYTED_ARCHIVE_SMOKE"))
+        return QtChecks().archiveSmoke() ? 0 : 84;
+    if (qEnvironmentVariableIsSet("MYTED_INTERACTION_SMOKE"))
+        return QtChecks().interactionSmoke() ? 0 : 83;
+    if (qEnvironmentVariableIsSet("MYTED_REFRESH_CHECK"))
+        return QtChecks().refreshFixture() ? 0 : 82;
+    if (qEnvironmentVariableIsSet("MYTED_DIALOG_SCREENSHOT"))
+        return QtChecks().dialogSmoke() ? 0 : 55;
+    if (qEnvironmentVariableIsSet("MYTED_RECOVERY_CHECK"))
+        return QtChecks().recoveryFixture() ? 0 : 33;
+    if (qEnvironmentVariableIsSet("MYTED_CRASH_FIXTURE")) {
+        QtChecks w;
+        w.crashFixture();
+        return app.exec();
+    }
+    if (qEnvironmentVariableIsSet("MYTED_LAYOUT_SMOKE"))
+        return QtChecks().layoutSmoke() ? 0 : 21;
+    return std::nullopt;
+}

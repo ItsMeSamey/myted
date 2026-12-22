@@ -5,7 +5,7 @@ use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, ffi::c_char, io, path::Path, time::SystemTime};
 
 #[derive(Default)]
-struct Pager {
+pub struct Pager {
     offset: u64,
     size: u64,
     original: Vec<u8>,
@@ -124,9 +124,10 @@ unsafe extern "C" fn pager_run(
             .to_string(),
     )
 }
-#[unsafe(no_mangle)]
-extern "C" fn pager_snapshot(p: &Pager) -> *mut c_char {
-    output(json!({"original":BASE64_STANDARD.encode(&p.original),"pages":p.pages,"offset":p.offset.to_string(),"large":true}).to_string())
+impl Pager {
+    pub fn snapshot(&self) -> Value {
+        json!({"original":BASE64_STANDARD.encode(&self.original),"pages":self.pages,"offset":self.offset.to_string(),"large":true})
+    }
 }
 #[unsafe(no_mangle)]
 unsafe extern "C" fn pager_restore(p: &mut Pager, data: *const c_char) -> bool {

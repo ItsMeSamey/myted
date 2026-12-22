@@ -169,7 +169,7 @@ impl History {
     pub fn len(&self) -> usize {
         self.nodes.len()
     }
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             nodes: vec![],
             checkpoint: 0,
@@ -438,30 +438,47 @@ pub fn recovered_text(tree: &serde_json::Value) -> Option<String> {
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn history_checkpoint(h: &mut History) {
-    h.checkpoint = h.nodes.len();
-    h.changed.clear();
-}
-
-// Changes are cumulative relative to the last durable session snapshot.
-// Old revisions only change their cursor and preferred-child metadata.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn history_patch(h: &mut History, c: *const [i32; 2], n: usize) -> *mut c_char {
-    if h.checkpoint == 0 || h.nodes.len() - h.checkpoint >= 128 || h.changed.len() > 256 {
-        return std::ptr::null_mut();
-    }
+unsafe extern "C" fn history_sync(h: &mut History, c: *const [i32; 2], n: usize) {
+    let cursors = unsafe { std::slice::from_raw_parts(c, n) };
     let i = h.current as usize;
-    h.nodes[i].cursors = unsafe { std::slice::from_raw_parts(c, n) }.to_vec();
-    h.changed.insert(i);
-    let updates: Vec<_> = h
-        .changed
-        .range(..h.checkpoint)
-        .map(|&i| {
-            let node = &h.nodes[i];
-            (i, node.preferred, &node.cursors)
-        })
-        .collect();
-    super::output(serde_json::json!({"updates":updates,"current":h.current,"saved":h.saved,"append":&h.nodes[h.checkpoint..]}).to_string())
+    if let Some(node) = h.nodes.get_mut(i)
+        && node.cursors != cursors
+    {
+        node.cursors = cursors.to_vec();
+        h.changed.insert(i);
+    }
+}
+impl History {
+    pub fn checkpoint(&mut self) {
+        self.checkpoint = self.nodes.len();
+        self.changed.clear();
+    }
+    pub fn position(&self) -> i32 {
+        self.nodes
+            .get(self.current as usize)
+            .and_then(|node| node.cursors.first())
+            .map_or(0, |c| c[1])
+    }
+    // A cumulative patch can be replaced atomically without a journal replay chain.
+    pub fn patch(&self) -> Option<serde_json::Value> {
+        if self.checkpoint == 0
+            || self.nodes.len() - self.checkpoint >= 128
+            || self.changed.len() > 256
+        {
+            return None;
+        }
+        let updates: Vec<_> = self
+            .changed
+            .range(..self.checkpoint)
+            .map(|&i| {
+                let node = &self.nodes[i];
+                (i, node.preferred, &node.cursors)
+            })
+            .collect();
+        Some(
+            serde_json::json!({"updates":updates,"current":self.current,"saved":self.saved,"append":&self.nodes[self.checkpoint..]}),
+        )
+    }
 }
 
 #[cfg(test)]

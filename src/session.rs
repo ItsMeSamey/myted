@@ -1,22 +1,47 @@
-use super::{RECOVERY_BLOCKED, history, input, load_at, output, save_at, session_path};
+use super::history;
 use serde_json::{Value, json};
-use std::{
-    ffi::c_char,
-    fs, io,
-    path::Path,
-    sync::{Mutex, atomic::Ordering},
-};
+use std::{fs, io, path::Path};
+
+// Stream directly to a private file in the same directory. There is no
+// second session-sized JSON string in memory during a checkpoint.
+fn save_at(path: &Path, root: &Value) -> io::Result<()> {
+    use io::Write;
+    let dir = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    fs::create_dir_all(dir)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+    {
+        let mut writer = io::BufWriter::with_capacity(65536, tmp.as_file_mut());
+        serde_json::to_writer(&mut writer, root)?;
+        writer.flush()?;
+    }
+    tmp.as_file().sync_all()?;
+    tmp.persist(path)?;
+    fs::File::open(dir)?.sync_all()
+}
+fn load_at(path: &Path) -> io::Result<Option<Value>> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    if let Ok(root) = serde_json::from_slice::<Value>(&bytes)
+        && root["documents"].is_array()
+    {
+        return Ok(Some(root));
+    }
+    let suffix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    fs::rename(path, path.with_extension(format!("corrupt-{suffix}")))?;
+    Ok(None)
+}
 
 #[derive(Default)]
-struct Session {
+pub struct Session {
     generation: String,
-    archived: Vec<Value>,
+    pub archived: Vec<Value>,
 }
-static SESSION: Mutex<Session> = Mutex::new(Session {
-    generation: String::new(),
-    archived: vec![],
-});
-
 fn replay(root: &mut Value, patch: Value) -> Option<()> {
     if root["generation"].as_str()? != patch["generation"].as_str()? {
         return Some(());
@@ -54,12 +79,10 @@ fn replay(root: &mut Value, patch: Value) -> Option<()> {
     Some(())
 }
 impl Session {
-    fn load(&mut self, path: &Path) -> io::Result<Value> {
-        let data = load_at(path)?;
-        if data.is_empty() {
+    pub fn load(&mut self, path: &Path) -> io::Result<Value> {
+        let Some(mut root) = load_at(path)? else {
             return Ok(json!({}));
-        }
-        let mut root: Value = serde_json::from_str(&data)?;
+        };
         if root["generation"].is_string() {
             match fs::read(path.with_extension("patch")) {
                 Ok(bytes) => {
@@ -73,9 +96,11 @@ impl Session {
                             .prefix("recovery-")
                             .tempdir_in(path.parent().unwrap())?
                             .keep();
-                        save_at(&backup.join("session.json"), &data)?;
+                        let copy = backup.join("session.json");
+                        fs::copy(path, &copy)?;
+                        fs::File::open(&copy)?.sync_all()?;
+                        root = load_at(&copy)?.ok_or(io::ErrorKind::InvalidData)?;
                         fs::rename(path.with_extension("patch"), backup.join("session.patch"))?;
-                        root = serde_json::from_str(&data)?;
                         root["recoveryBackup"] = json!(backup);
                     }
                 }
@@ -99,13 +124,13 @@ impl Session {
         self.generation.clear();
         Ok(root)
     }
-    fn save(&mut self, path: &Path, mut root: Value, patch: bool) -> io::Result<()> {
+    pub fn save(&mut self, path: &Path, mut root: Value, patch: bool) -> io::Result<()> {
         if patch {
             if self.generation.is_empty() || !path.is_file() {
                 return Err(io::ErrorKind::NotFound.into());
             }
             root["generation"] = json!(self.generation);
-            return save_at(&path.with_extension("patch"), &root.to_string());
+            return save_at(&path.with_extension("patch"), &root);
         }
         let generation = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -113,72 +138,48 @@ impl Session {
             .as_nanos()
             .to_string();
         root["generation"] = json!(generation);
-        root["archived"] = json!(self.archived);
-        save_at(path, &root.to_string())?;
+        root["archived"] = Value::Array(std::mem::take(&mut self.archived));
+        let result = save_at(path, &root);
+        if let Value::Array(items) = root["archived"].take() {
+            self.archived = items
+        }
+        result?;
         self.generation = generation;
         // A crash before unlink is harmless because replay checks the generation.
         let _ = fs::remove_file(path.with_extension("patch"));
         Ok(())
     }
 }
-#[unsafe(no_mangle)]
-extern "C" fn session_load() -> *mut c_char {
-    match SESSION.lock().unwrap().load(&session_path()) {
-        Ok(data) => output(data.to_string()),
-        Err(_) => {
-            RECOVERY_BLOCKED.store(true, Ordering::Relaxed);
-            output(String::new())
-        }
-    }
-}
-#[unsafe(no_mangle)]
-unsafe extern "C" fn session_save(p: *const c_char, patch: bool) -> bool {
-    if RECOVERY_BLOCKED.load(Ordering::Relaxed) {
-        return false;
-    }
-    let Ok(data) = serde_json::from_str(unsafe { input(p) }) else {
-        return false;
-    };
-    SESSION
-        .lock()
-        .unwrap()
-        .save(&session_path(), data, patch)
-        .is_ok()
-}
-#[unsafe(no_mangle)]
-unsafe extern "C" fn archive_push(data: *const c_char) -> bool {
-    let Ok(doc) = serde_json::from_str(unsafe { input(data) }) else {
-        return false;
-    };
-    SESSION.lock().unwrap().archived.push(doc);
-    true
-}
-#[unsafe(no_mangle)]
-extern "C" fn archive_take(index: usize) -> *mut c_char {
-    let mut session = SESSION.lock().unwrap();
-    if index >= session.archived.len() {
-        return output("{}".into());
-    }
-    output(session.archived.remove(index).to_string())
-}
-#[unsafe(no_mangle)]
-extern "C" fn archive_list() -> *mut c_char {
-    let session = SESSION.lock().unwrap();
-    output(
-        Value::Array(
-            session
-                .archived
-                .iter()
-                .map(|v| json!({"name":v["name"],"path":v["path"]}))
-                .collect(),
-        )
-        .to_string(),
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn corrupt_recovery() {
+        let dir = std::env::temp_dir().join(format!("myted-corrupt-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("session.json");
+        for bytes in [&b"\xffinvalid"[..], &b"{broken"[..], &b"[]"[..]] {
+            fs::write(&path, bytes).unwrap();
+            assert!(load_at(&path).unwrap().is_none());
+            assert!(!path.exists());
+            assert!(
+                fs::read_dir(&dir)
+                    .unwrap()
+                    .any(|e| fs::read(e.unwrap().path()).unwrap() == bytes)
+            );
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn recovery() {
+        let p =
+            std::env::temp_dir().join(format!("myted-test-{}/session.json", std::process::id()));
+        save_at(&p, &json!("first")).unwrap();
+        save_at(&p, &json!("unsaved")).unwrap();
+        assert_eq!(fs::read_to_string(&p).unwrap(), r#""unsaved""#);
+        fs::remove_dir_all(p.parent().unwrap()).unwrap();
+    }
+
     #[test]
     fn invalid_patch_keeps_the_checkpoint_and_the_failed_edit() {
         let dir = tempfile::tempdir().unwrap();

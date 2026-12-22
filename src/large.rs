@@ -4,17 +4,63 @@ use std::{
     path::Path,
 };
 pub const PAGE: usize = 256 * 1024;
+
+// Files can be truncated by another application. Never construct a Rust slice
+// over a mutable file mapping: ordinary loads could also deliver SIGBUS.
+// Linux can fault in this process's own pages with an error return instead.
+#[cfg(target_os = "linux")]
+fn copy_mapping(mapping: &memmap2::MmapRaw, dst: &mut [u8]) -> io::Result<()> {
+    if mapping.len() != dst.len() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let to = libc::iovec {
+        iov_base: dst.as_mut_ptr().cast(),
+        iov_len: dst.len(),
+    };
+    let from = libc::iovec {
+        iov_base: mapping.as_ptr().cast_mut().cast(),
+        iov_len: mapping.len(),
+    };
+    // SAFETY: both iovecs remain live, are disjoint, and cover the lengths
+    // above. The destination is exclusively borrowed and the source is raw.
+    let n = unsafe { libc::process_vm_readv(libc::getpid(), &to, 1, &from, 1, 0) };
+    if n < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if n as usize != dst.len() {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
+    Ok(())
+}
+
+fn read_window(f: &File, offset: u64, out: &mut [u8]) -> io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    #[cfg(target_os = "linux")]
+    if let Ok(mapping) = memmap2::MmapOptions::new()
+        .offset(offset)
+        .len(out.len())
+        .map_raw_read_only(f)
+        && copy_mapping(&mapping, out).is_ok()
+    {
+        return Ok(());
+    }
+    // Sandboxes and some filesystems disallow memory mapping or the copy.
+    f.read_exact_at(out, offset)
+}
+
 pub fn page(path: &Path, offset: u64) -> io::Result<(u64, u64, Vec<u8>)> {
-    let mut f = File::open(path)?;
+    let f = File::open(path)?;
     let size = f.metadata()?.len();
     if size == 0 {
         return Ok((0, 0, vec![]));
     }
     let offset = offset.min(size - 1);
     let start = offset.saturating_sub(3);
-    f.seek(SeekFrom::Start(start))?;
     let mut bytes = vec![0; (size - start).min(PAGE as u64 + 6) as usize];
-    f.read_exact(&mut bytes)?;
+    read_window(&f, start, &mut bytes)?;
+    if f.metadata()?.len() != size {
+        return Err(io::Error::other("File changed while reading page"));
+    }
     let mut a = (offset - start) as usize;
     let mut b = (a + PAGE).min(bytes.len());
     while a > 0 && bytes[a] & 0xc0 == 0x80 {
@@ -90,6 +136,31 @@ pub fn search(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn split_crlf_and_utf8() {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        use std::io::Write;
+        file.write_all(&vec![b'a'; PAGE - 1]).unwrap();
+        file.write_all("\r\n😀b".as_bytes()).unwrap();
+        let (_, _, bytes) = page(file.path(), 0).unwrap();
+        assert_eq!(&bytes[PAGE - 1..], b"\r\n");
+        let (at, _, rest) = page(file.path(), PAGE as u64 + 2).unwrap();
+        assert_eq!(at, PAGE as u64 + 1);
+        assert_eq!(rest, "😀b".as_bytes());
+    }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn truncated_mapping_is_a_read_error() {
+        let f = tempfile::tempfile().unwrap();
+        f.set_len(PAGE as u64).unwrap();
+        let map = memmap2::MmapOptions::new()
+            .len(PAGE)
+            .map_raw_read_only(&f)
+            .unwrap();
+        f.set_len(0).unwrap();
+        assert!(copy_mapping(&map, &mut vec![0; PAGE]).is_err());
+        assert!(read_window(&f, 0, &mut [0; 32]).is_err());
+    }
     #[test]
     fn boundary() {
         let p = std::env::temp_dir().join(format!("myted-large-{}", std::process::id()));
