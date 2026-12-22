@@ -190,7 +190,7 @@ fn install(key: &str, dest: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn desktop_entry(exe: &Path, dest: &Path) -> io::Result<()> {
+pub fn desktop_entry(exe: &Path, dest: &Path) -> io::Result<()> {
     let exe = std::path::absolute(exe)?;
     let exe = exe
         .to_str()
@@ -206,33 +206,27 @@ fn desktop_entry(exe: &Path, dest: &Path) -> io::Result<()> {
         .replace('%', "%%");
     fs::write(
         dest,
-        include_str!("../../packaging/myted.desktop")
+        include_str!("../packaging/myted.desktop")
             .replace("Exec=myted %F", &format!("Exec=\"{escaped}\" %F")),
     )
 }
 
-fn main() -> std::process::ExitCode {
-    match execute() {
+pub fn cli(args: Vec<String>) -> std::process::ExitCode {
+    match execute(args) {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("myted-grammars: {e}");
+            eprintln!("myted grammars: {e}");
             std::process::ExitCode::FAILURE
         }
     }
 }
 
-fn execute() -> io::Result<()> {
-    let args: Vec<_> = env::args().skip(1).collect();
-    if let [flag, exe, dest] = args.as_slice() {
-        if flag == "--desktop-entry" {
-            return desktop_entry(Path::new(exe), Path::new(dest));
-        }
-    }
+fn execute(args: Vec<String>) -> io::Result<()> {
     let mut available: Vec<_> = PACKAGES.iter().map(|p| p.0).collect();
     available.push("tsx");
     if args == ["--help"] || args == ["-h"] {
         println!(
-            "Usage: myted-grammars <language IDs | all>\nAvailable: {}",
+            "Usage: myted grammars <language IDs | all>\nAvailable: {}",
             available.join(", ")
         );
         return Ok(());

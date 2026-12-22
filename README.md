@@ -20,12 +20,12 @@ The installer registers the desktop entry and icon under the user data directory
 Install optional syntax definitions and parsers separately. The Rust grammar installer uses curl and tar, verifies pinned SHA-256 checksums and builds native parsers with the system C compiler.
 
 ```sh
-myted-grammars syntect rust python json
+myted grammars syntect rust python json
 # Or install every supported language
-myted-grammars all
+myted grammars all
 ```
 
-Restart MyTed to load the new grammars. Run `myted-grammars --help` for language IDs.
+Restart MyTed to load the new grammars. Run `myted grammars --help` for language IDs.
 
 ## Editing
 

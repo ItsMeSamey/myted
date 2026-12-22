@@ -36,6 +36,7 @@ fn output(s: String) -> *mut c_char {
 unsafe fn input<'a>(p: *const c_char) -> &'a str {
     unsafe { CStr::from_ptr(p) }.to_str().unwrap_or("")
 }
+mod grammars;
 mod session;
 mod workspace;
 #[unsafe(no_mangle)]
@@ -54,6 +55,32 @@ pub unsafe extern "C" fn release_string(p: *mut c_char) {
     }
 }
 fn main() {
+    let mut cli = std::env::args_os().skip(1);
+    match cli.next().as_deref().and_then(|s| s.to_str()) {
+        Some("grammars") => {
+            let args = cli.map(|s| s.into_string().unwrap_or_default()).collect();
+            std::process::exit(if grammars::cli(args) == std::process::ExitCode::SUCCESS {
+                0
+            } else {
+                1
+            });
+        }
+        Some("--desktop-entry") => {
+            let args: Vec<_> = cli.collect();
+            if let [exe, dest] = args.as_slice() {
+                if let Err(e) =
+                    grammars::desktop_entry(std::path::Path::new(exe), std::path::Path::new(dest))
+                {
+                    eprintln!("{e}");
+                    std::process::exit(1);
+                }
+                return;
+            }
+            eprintln!("Usage: myted --desktop-entry <executable> <destination>");
+            std::process::exit(2);
+        }
+        _ => {}
+    }
     use std::os::unix::ffi::OsStrExt;
     let args: Vec<CString> = std::env::args_os()
         .map(|s| CString::new(s.as_os_str().as_bytes()).unwrap())
