@@ -1,77 +1,90 @@
 #pragma once
 #include "qt_bridge.hpp"
-class Highlight : public QSyntaxHighlighter {
+class Highlight : public QObject {
     struct Span {
         int start, length;
         QColor color;
     };
     std::shared_ptr<void> cache{syntax_cache_new(), syntax_cache_free};
+    struct Result {
+        QString language;
+        QList<Span> spans;
+    };
+    QPointer<QTextDocument> doc;
+    QPlainTextEdit *editor;
+    QTextDocument *document() const { return doc; }
     QList<Span> spans;
-    int appliedStart = 0, appliedEnd = 0;
-    QTimer timer;
-    QFutureWatcher<QByteArray> worker;
+    QTimer timer, formatting;
+    QFutureWatcher<Result> worker;
     quint64 generation = 0, running = 0;
     bool pending = false;
     int requestedStart = 0, runningStart = 0, coveredStart = -1, coveredEnd = -1;
-    void applyResult(const QByteArray &bytes) {
-        auto result = QJsonDocument::fromJson(bytes).object();
-        spans.clear();
-        language = result["language"].toString("Plain Text");
-        for (auto v : result["spans"].toArray()) {
-            auto a = v.toArray();
-            spans.append({runningStart + a[0].toInt(), a[1].toInt(), QColor(a[2].toString())});
-        }
-        std::sort(spans.begin(), spans.end(), [](auto a, auto b) { return a.start < b.start; });
-        if (document()->characterCount() > 8 * 1024 * 1024) {
-            auto update = [this](int a, int b) {
-                if (b <= a)
-                    return;
-                for (auto block = document()->findBlock(a); block.isValid() && block.position() < b;
-                     block = block.next()) {
-                    QList<QTextLayout::FormatRange> formats;
-                    int start = block.position(), end = start + block.length() - 1;
-                    auto it = std::lower_bound(spans.begin(), spans.end(), start, [](auto span, int pos) {
-                        return span.start + span.length <= pos;
-                    });
-                    for (; it != spans.end() && it->start < end; ++it) {
-                        int lo = qMax(start, it->start), hi = qMin(end, it->start + it->length);
-                        if (hi > lo) {
-                            QTextCharFormat f;
-                            f.setForeground(it->color);
-                            formats.append({lo - start, hi - lo, f});
-                        }
-                    }
-                    block.layout()->setFormats(formats);
+    int nextBlock = 0;
+    bool windowed() const { return doc->characterCount() > 65536 || doc->blockCount() > 2048; }
+    void formatSlice() {
+        if (!doc || running != generation)
+            return;
+        QElapsedTimer budget;
+        budget.start();
+        auto block = doc->findBlock(nextBlock);
+        while (block.isValid() && block.position() < coveredEnd) {
+            QList<QTextLayout::FormatRange> formats;
+            int start = block.position(), end = start + block.length() - 1;
+            auto it = std::lower_bound(spans.begin(), spans.end(), start,
+                                       [](auto span, int pos) { return span.start + span.length <= pos; });
+            for (; it != spans.end() && it->start < end; ++it) {
+                int lo = qMax(start, it->start), hi = qMin(end, it->start + it->length);
+                if (hi > lo) {
+                    QTextCharFormat f;
+                    f.setForeground(it->color);
+                    formats.append({lo - start, hi - lo, f});
                 }
-                document()->markContentsDirty(a, b - a);
-            };
-            update(appliedStart, appliedEnd);
-            update(coveredStart, coveredEnd);
-            appliedStart = coveredStart;
-            appliedEnd = coveredEnd;
-        } else
-            rehighlight();
-        if (changed)
-            changed();
+            }
+
+            if (block.layout()->formats() != formats)
+                block.layout()->setFormats(formats);
+            block = block.next();
+            if (block.isValid() && budget.nsecsElapsed() > 1500000) {
+                nextBlock = block.position();
+                formatting.start(1);
+                break;
+            }
+        }
+        editor->viewport()->update();
     }
 
 public:
     QString path, overrideLanguage, language = "Plain Text";
-    std::function<void()> changed;
+
     bool dark = true;
-    Highlight(QTextDocument *d) : QSyntaxHighlighter(d) {
+    Highlight(QPlainTextEdit *e) : QObject(e), doc(e->document()), editor(e) {
+        formatting.setSingleShot(true);
+        connect(&formatting, &QTimer::timeout, this, [this] { formatSlice(); });
         timer.setSingleShot(true);
         timer.setInterval(180);
         connect(&timer, &QTimer::timeout, this, [this] { refresh(); });
-        watchDocument(d);
-        connect(&worker, &QFutureWatcher<QByteArray>::finished, this, [this] {
+        watchDocument(doc);
+        connect(&worker, &QFutureWatcher<Result>::finished, this, [this] {
             pending = false;
-            if (running == generation)
-                applyResult(worker.result());
-            else if (!timer.isActive())
+            if (running == generation && doc) {
+                auto result = worker.result();
+                language = result.language;
+                spans = result.spans;
+                nextBlock = coveredStart;
+                formatSlice();
+            } else if (!timer.isActive())
                 timer.start(0);
         });
-        timer.start();
+        timer.start(180);
+    }
+    void setDocument(QTextDocument *d) {
+        if (doc)
+            disconnect(doc, nullptr, this, nullptr);
+        ++generation;
+        doc = d;
+        requestedStart = 0;
+        coveredStart = coveredEnd = -1;
+        spans.clear();
     }
     void watchDocument(QTextDocument *d) {
         connect(d, &QTextDocument::contentsChange, this, [this](int, int removed, int added) {
@@ -79,22 +92,24 @@ public:
                 ++generation;
                 spans.clear();
                 coveredStart = coveredEnd = -1;
-                timer.start();
+                timer.start(180);
             }
         });
     }
     void viewportAt(int position) {
-        if (!document() || document()->characterCount() <= 8 * 1024 * 1024)
+        if (!document() || !windowed())
             return;
-        if (position >= coveredStart && position < coveredEnd - 65536)
+        if (generation == running && position >= coveredStart &&
+            (position < coveredEnd - 8192 || coveredEnd == doc->characterCount() - 1))
             return;
-        if (position >= requestedStart && position < requestedStart + 65536 && timer.isActive())
+        if (position >= requestedStart && position < requestedStart + 16384 && timer.isActive())
             return;
-        requestedStart = qMax(0, position - 65536);
+        requestedStart = qMax(0, position - 8192);
         ++generation;
         timer.start(80);
     }
     void refresh() {
+        timer.stop();
         if (!document())
             return;
         ++generation;
@@ -104,15 +119,15 @@ public:
         bool theme = dark;
         QString text;
         runningStart = 0;
-        if (document()->characterCount() > 8 * 1024 * 1024) {
+        if (windowed()) {
             auto block = document()->findBlock(qBound(0, requestedStart, document()->characterCount() - 1));
             runningStart = block.position();
             // Use a bounded window with leading context, even for very long lines.
-            if (requestedStart - runningStart > 65536)
-                runningStart = requestedStart;
+            if (requestedStart - runningStart > 8192)
+                runningStart = qMin(requestedStart, document()->characterCount() - 1);
             QTextCursor c(document());
             c.setPosition(runningStart);
-            c.setPosition(qMin(document()->characterCount() - 1, runningStart + 512 * 1024),
+            c.setPosition(qMin(document()->characterCount() - 1, runningStart + 32768),
                           QTextCursor::KeepAnchor);
             text = c.selectedText().replace(QChar::ParagraphSeparator, '\n');
             if (!text.isEmpty() && text.front().isLowSurrogate()) {
@@ -127,11 +142,23 @@ public:
         coveredEnd = runningStart + text.size();
         if (runningStart > 0 && overrideLanguage.isEmpty() && language != "Plain Text")
             source = ("syntax:" + language).toUtf8();
-        auto bytes = text.toUtf8();
+
         running = generation;
         pending = true;
-        worker.setFuture(QtConcurrent::run([source, bytes, theme, cache = cache] {
-            return take(syntax_cached(cache.get(), source.constData(), bytes.constData(), theme));
+        worker.setFuture(QtConcurrent::run([source, text, theme, cache = cache, start = runningStart] {
+            auto bytes = text.toUtf8();
+            auto json = QJsonDocument::fromJson(
+                            take(syntax_cached(cache.get(), source.constData(), bytes.constData(), theme)))
+                            .object();
+            Result result;
+            result.language = json["language"].toString("Plain Text");
+            for (auto v : json["spans"].toArray()) {
+                auto a = v.toArray();
+                result.spans.append({start + a[0].toInt(), a[1].toInt(), QColor(a[2].toString())});
+            }
+            std::sort(result.spans.begin(), result.spans.end(),
+                      [](auto a, auto b) { return a.start < b.start; });
+            return result;
         }));
     }
     void waitForHighlight() {
@@ -140,20 +167,15 @@ public:
                 worker.waitForFinished();
                 QApplication::processEvents();
             }
-            if (!pending && running == generation)
+            if (!pending && running == generation) {
+                while (formatting.isActive()) {
+                    formatting.stop();
+                    formatSlice();
+                }
                 return;
+            }
             timer.stop();
             refresh();
-        }
-    }
-    void highlightBlock(const QString &s) override {
-        int start = currentBlock().position(), end = start + s.size();
-        auto it = std::lower_bound(spans.begin(), spans.end(), start,
-                                   [](auto a, int b) { return a.start + a.length <= b; });
-        for (; it != spans.end() && it->start < end; ++it) {
-            int a = qMax(start, it->start), b = qMin(end, it->start + it->length);
-            if (b > a)
-                setFormat(a - start, b - a, it->color);
         }
     }
 };

@@ -33,6 +33,7 @@ Restart MyTed to load the new grammars. Run `myted-grammars --help` for language
 | --- | --- |
 | Alt | Toggle the menu bar |
 | F2 | Name a scratch buffer |
+| Ctrl+I | Document info, including position, word count, syntax and encoding |
 | Ctrl+Shift+O | Recover a closed buffer |
 | Ctrl+Shift+H | Browse branching history. Double-click a revision to restore it |
 | Ctrl+click / Ctrl+Alt+↑ or ↓ | Add a cursor |

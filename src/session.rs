@@ -39,7 +39,7 @@ fn load_at(path: &Path) -> io::Result<Option<Value>> {
 
 #[derive(Default)]
 pub struct Session {
-    generation: String,
+    pub(crate) generation: String,
     pub archived: Vec<Value>,
 }
 fn replay(root: &mut Value, patch: Value) -> Option<()> {

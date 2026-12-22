@@ -23,13 +23,12 @@ QToolButton {
 }
 QToolButton:hover, QPushButton:hover { background: palette(midlight); }
 QToolButton#closeWindow:hover { background: #b54246; color: white; }
-QMenuBar, QStatusBar { background: palette(shadow); }
+QMenuBar { background: palette(shadow); }
 QMenuBar::item { padding: 4px 9px; }
 QMenuBar::item:selected, QMenu::item:selected { background: palette(highlight); }
 QMenu { border: 1px solid palette(mid); }
 QMenu::item { padding: 5px 22px; }
-QStatusBar, QStatusBar QLabel { color: palette(window-text); font-size: 11px; }
-QStatusBar::item { border: none; }
+QLabel#notice { background: palette(shadow); color: palette(window-text); padding: 6px 10px; border-radius: 4px; }
 QLineEdit {
     background: palette(base);
     border: 1px solid palette(mid);

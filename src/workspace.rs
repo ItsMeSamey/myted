@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{ffi::c_char, io, path::Path};
 
-#[derive(Deserialize, Serialize, Default)]
+#[derive(Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 struct Tab {
     path: String,
@@ -23,6 +23,7 @@ struct Tab {
 #[derive(Default)]
 struct Workspace {
     session: Session,
+    writer: Option<std::thread::JoinHandle<io::Result<String>>>,
     prefs: Preferences,
     tabs: Vec<Tab>,
     serial: u64,
@@ -196,6 +197,91 @@ impl Workspace {
         self.structural_change = true;
         Ok(t.label())
     }
+    fn finish_write(&mut self) -> bool {
+        let Some(writer) = self.writer.take() else {
+            return true;
+        };
+        if let Ok(Ok(generation)) = writer.join() {
+            self.session.generation = generation;
+            true
+        } else {
+            self.structural_change = true;
+            false
+        }
+    }
+
+    fn autosave(&mut self, path: &Path, mut settings: Value, views: &mut [Live]) -> io::Result<()> {
+        if self.writer.is_some() {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        let path = path.to_owned();
+        let mut session = Session {
+            generation: self.session.generation.clone(),
+            ..Default::default()
+        };
+        let patches: Option<Vec<_>> = if self.structural_change {
+            None
+        } else {
+            views
+                .iter()
+                .map(|v| {
+                    let mut patch = v.history.patch()?;
+                    patch["dirty"] = json!(v.dirty);
+                    patch["cursor"] = json!(v.history.position());
+                    Some(patch)
+                })
+                .collect()
+        };
+        if let Some(docs) = patches {
+            settings["documents"] = Value::Array(docs);
+            self.writer = Some(std::thread::Builder::new().spawn(move || {
+                session.save(&path, settings, true)?;
+                Ok(session.generation)
+            })?);
+        } else {
+            // Only owned Rust data crosses threads. Convert UTF-16 and build
+            // the full JSON tree away from the event loop.
+            session.archived = self.session.archived.clone();
+            settings["serial"] = json!(self.serial);
+            let snapshots: Vec<_> = self
+                .tabs
+                .iter()
+                .cloned()
+                .zip(views.iter())
+                .map(|(tab, v)| {
+                    (
+                        tab,
+                        v.history.clone(),
+                        v.pager.clone(),
+                        v.syntax.to_owned(),
+                        v.dirty,
+                    )
+                })
+                .collect();
+            self.writer = Some(std::thread::Builder::new().spawn(move || {
+                settings["documents"] = Value::Array(
+                    snapshots
+                        .into_iter()
+                        .map(|(tab, mut history, pager, syntax, dirty)| {
+                            tab.snapshot(&Live {
+                                history: &mut history,
+                                pager: &pager,
+                                syntax: &syntax,
+                                dirty,
+                            })
+                        })
+                        .collect(),
+                );
+                session.save(&path, settings, false)?;
+                Ok(session.generation)
+            })?);
+            for v in views {
+                v.history.checkpoint()
+            }
+            self.structural_change = false;
+        }
+        Ok(())
+    }
     fn persist(
         &mut self,
         path: &Path,
@@ -208,25 +294,12 @@ impl Workspace {
             return Err(io::ErrorKind::InvalidData.into());
         }
         let mut active = settings["active"].as_u64().unwrap_or(0) as usize;
-        if auto && !self.structural_change && close.is_none() {
-            let patches: Option<Vec<_>> = views
-                .iter()
-                .map(|v| {
-                    let mut p = v.history.patch()?;
-                    p["dirty"] = json!(v.dirty);
-                    p["cursor"] = json!(v.history.position());
-                    Some(p)
-                })
-                .collect();
-            if let Some(docs) = patches
-                && self
-                    .session
-                    .save(path, json!({"active":active,"documents":docs}), true)
-                    .is_ok()
-            {
-                return Ok(());
-            }
+        if auto && close.is_none() {
+            return self.autosave(path, settings, views);
         }
+        // Explicit commits must follow any in-flight patch. A full save also
+        // repairs a failed background checkpoint.
+        self.finish_write();
         let mut docs: Vec<_> = self
             .tabs
             .iter()
@@ -296,7 +369,15 @@ extern "C" fn workspace_new() -> *mut Workspace {
 }
 #[unsafe(no_mangle)]
 unsafe extern "C" fn workspace_free(w: *mut Workspace) {
-    drop(unsafe { Box::from_raw(w) })
+    let mut workspace = unsafe { Box::from_raw(w) };
+    workspace.finish_write();
+}
+#[unsafe(no_mangle)]
+extern "C" fn workspace_poll(w: &mut Workspace) -> i32 {
+    if w.writer.as_ref().is_some_and(|h| !h.is_finished()) {
+        return 1;
+    }
+    if w.finish_write() { 0 } else { -1 }
 }
 #[unsafe(no_mangle)]
 extern "C" fn workspace_load(w: &mut Workspace) -> *mut c_char {
@@ -447,6 +528,42 @@ mod tests {
             newline: "LF".into(),
             ..Default::default()
         }
+    }
+    #[test]
+    fn failed_background_checkpoint_retries_with_latest_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.json");
+        std::fs::write(&path, "obstruction").unwrap();
+        let mut w = Workspace::default();
+        w.register(tab(""));
+        let mut history = History::new();
+        let pager = Pager::default();
+        let mut views = [Live {
+            history: &mut history,
+            pager: &pager,
+            syntax: "",
+            dirty: true,
+        }];
+        w.autosave(&path.join("invalid"), json!({}), &mut views)
+            .unwrap();
+        assert!(!w.finish_write());
+        assert!(w.structural_change);
+        views[0].history.text = "最新".encode_utf16().collect();
+        w.autosave(&path, json!({}), &mut views).unwrap();
+        views[0].history.text.clear();
+        assert!(w.finish_write());
+        assert_eq!(
+            Session::default().load(&path).unwrap()["documents"][0]["text"],
+            "最新"
+        );
+        w.autosave(&path, json!({}), &mut views).unwrap();
+        views[0].history.text = "final".encode_utf16().collect();
+        w.persist(&path, json!({}), &mut views, false, None)
+            .unwrap();
+        assert_eq!(
+            Session::default().load(&path).unwrap()["documents"][0]["text"],
+            "final"
+        );
     }
     #[test]
     fn close_is_atomic_and_reopen_keeps_the_disk_untouched() {

@@ -4,7 +4,6 @@
 #include <QLockFile>
 #include <QtWidgets>
 #include <QtConcurrent>
-#include <QSyntaxHighlighter>
 struct Bytes {
     const char *ptr;
     size_t len;
@@ -70,6 +69,7 @@ Preferences workspace_preferences(void *, const char *, bool);
 size_t workspace_cycle(const void *, size_t, bool);
 bool workspace_confirm_close(const void *, size_t, bool);
 size_t grapheme_count(const void *, size_t, size_t);
+int workspace_poll(void *);
 bool workspace_persist(void *, int, EditorView *, size_t, bool, int, bool);
 char *workspace_snapshot(const void *, size_t, EditorView *);
 char *archive_take(void *, int);
@@ -80,6 +80,7 @@ extern "C" char *complete(const char *, const char *);
 extern "C" void release_string(char *);
 extern "C" {
 char *editor_command(const void *, const int *, size_t, const char *);
+const ushort *history_text(const void *, size_t *);
 void *history_new();
 void history_free(void *);
 void history_saved(void *);

@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, ffi::c_char, io, path::Path, time::SystemTime};
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Pager {
     offset: u64,
     size: u64,

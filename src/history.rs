@@ -139,7 +139,7 @@ fn unpack(encoded: &str) -> Option<Vec<u16>> {
 fn absent() -> i32 {
     -1
 }
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Revision {
     parent: i32,
     preferred: i32,
@@ -153,7 +153,7 @@ struct Revision {
     #[serde(skip)]
     depth: usize,
 }
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct History {
     #[serde(skip)]
     checkpoint: usize,
@@ -336,6 +336,13 @@ impl History {
 }
 
 // Qt owns one handle per editor. Input slices live only for the call.
+#[unsafe(no_mangle)]
+extern "C" fn history_text(h: &History, len: &mut usize) -> *const u16 {
+    // Borrowed until the next edit. Qt copies this into an owned QString
+    // before dispatching a search, so workers never borrow live history.
+    *len = h.text.len();
+    h.text.as_ptr()
+}
 #[unsafe(no_mangle)]
 extern "C" fn history_new() -> *mut History {
     Box::into_raw(Box::new(History::new()))

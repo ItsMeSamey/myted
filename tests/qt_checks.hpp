@@ -50,6 +50,51 @@ public:
         return check.open(QIODevice::ReadOnly) && check.size() == 3LL * 1024 * 1024 * 1024 + 3 &&
                check.seek(at) && check.read(5) == "XYZaa";
     }
+    bool scrollSmoke() {
+        show();
+        auto count = qEnvironmentVariableIntValue("MYTED_SCROLL_LINES");
+        if (!count)
+            count = 300000;
+        add({}, QString("let value = 123; // sample text\n").repeated(count), "scroll.rs");
+        auto *e = current().editor;
+        QApplication::processEvents();
+        auto *bar = e->verticalScrollBar();
+        if (!bar->isVisible() || bar->maximum() < 100)
+            return false;
+        int changes = 0;
+        auto connection = connect(bar, &QScrollBar::valueChanged, this, [&] { ++changes; });
+        QList<qint64> frames;
+        QElapsedTimer clock;
+        clock.start();
+        bar->setSliderDown(true);
+        int target = 0;
+        for (int frame = 0; frame < 90; ++frame) {
+            auto start = clock.nsecsElapsed();
+            for (int j = 0; j < 12; ++j) {
+                target = int(qint64(bar->maximum()) * (frame * 12 + j + 1) / 1100);
+                bar->setSliderPosition(target);
+            }
+            QApplication::processEvents();
+            frames.append((clock.nsecsElapsed() - start) / 1000);
+            if (frames.last() < 16000)
+                QThread::usleep(16000 - frames.last());
+        }
+        auto release = clock.nsecsElapsed();
+        bar->setSliderDown(false);
+        QApplication::processEvents();
+        fprintf(stderr, "release %lld us\n", (clock.nsecsElapsed() - release) / 1000);
+        disconnect(connection);
+        std::sort(frames.begin(), frames.end());
+        fprintf(stderr,
+                "drag: %d lines, %d viewport changes, p50=%lld us p95=%lld us max=%lld us, final %d/%d\n",
+                count, changes, frames[45], frames[85], frames.last(), bar->value(), target);
+        if (bar->value() != target || changes < 10 || changes > 92 || !bar->hasTracking())
+            return false;
+        e->highlight->refresh();
+        e->highlight->waitForHighlight();
+        auto visible = e->cursorForPosition(QPoint(1, 1)).block();
+        return !visible.layout()->formats().isEmpty();
+    }
     bool manyLinesSmoke() {
         QElapsedTimer elapsed;
         elapsed.start();
@@ -127,9 +172,19 @@ public:
         findReplace(true);
         if (!searchPanel->isVisible() || !replaceRow->isVisible() || QApplication::activeModalWidget())
             return false;
+        findField->setText("dog");
+        countSearch();
         findField->setText("cat");
         replaceField->setText("fox");
         countSearch();
+        QElapsedTimer wait;
+        wait.start();
+        while (searchMessage->text() != "2 matches" && wait.elapsed() < 2000) {
+            QApplication::processEvents();
+            QThread::msleep(1);
+        }
+        if (searchMessage->text() != "2 matches")
+            return false;
         if (qEnvironmentVariableIsSet("MYTED_SEARCH_SCREENSHOT")) {
             QApplication::processEvents();
             grab().save(qEnvironmentVariable("MYTED_SEARCH_SCREENSHOT"));
@@ -369,6 +424,26 @@ public:
         QApplication::processEvents();
         if (tabs->count() != before + 1)
             return false;
+        if (findChild<QStatusBar *>())
+            return false;
+        auto *draft = current().editor;
+        draft->insertPlainText("hello world");
+        const auto area = draft->viewport()->geometry();
+        QKeyEvent info(QEvent::KeyPress, Qt::Key_I, Qt::ControlModifier);
+        QApplication::sendEvent(draft, &info);
+        QApplication::processEvents();
+        auto *popup = findChild<QMenu *>("documentInfo");
+        if (!popup || !popup->isVisible() || area != draft->viewport()->geometry())
+            return false;
+        QStringList values;
+        for (auto *label : popup->findChildren<QLabel *>())
+            values.append(label->text());
+        if (!values.contains("Ln 1, Col 12") || !values.contains("2") || !values.contains("UTF-8"))
+            return false;
+        if (qEnvironmentVariableIsSet("MYTED_INFO_SCREENSHOT"))
+            popup->grab().save(qEnvironmentVariable("MYTED_INFO_SCREENSHOT"));
+        popup->close();
+        QApplication::processEvents();
         tabs->setCurrentIndex(0);
         if (stack->currentIndex() != 0)
             return false;
@@ -768,6 +843,8 @@ static int smoke() {
     return 0;
 }
 static std::optional<int> runWindowChecks(QApplication &app) {
+    if (qEnvironmentVariableIsSet("MYTED_SCROLL_SMOKE"))
+        return QtChecks().scrollSmoke() ? 0 : 135;
     if (qEnvironmentVariableIsSet("MYTED_PAGE_HISTORY_SMOKE"))
         return QtChecks().pageHistorySmoke() ? 0 : 126;
     if (qEnvironmentVariableIsSet("MYTED_MANY_LINES_SMOKE"))

@@ -128,22 +128,23 @@ class Editor : public QPlainTextEdit {
         gutter->setVisible(numbers);
         gutter->update();
     }
-    void drawGutter() {
+    void drawGutter(const QRect &dirty) {
+        const int activeLine = textCursor().blockNumber(), lineHeight = fontMetrics().height();
         QPainter p(gutter);
-        p.fillRect(gutter->rect(), highlight->dark ? QColor("#303841") : QColor("#f3f4f5"));
+        p.fillRect(dirty, highlight->dark ? QColor("#303841") : QColor("#f3f4f5"));
         auto block = firstVisibleBlock();
         int top = qRound(blockBoundingGeometry(block).translated(contentOffset()).top());
-        while (block.isValid() && top < gutter->height()) {
+        while (block.isValid() && top <= dirty.bottom()) {
             int height = qRound(blockBoundingRect(block).height());
-            if (block.isVisible() && top + height >= 0) {
-                bool active = block.blockNumber() == textCursor().blockNumber();
+            if (block.isVisible() && top + height >= dirty.top()) {
+                bool active = block.blockNumber() == activeLine;
                 if (active)
-                    p.fillRect(0, top, gutter->width(), fontMetrics().height(),
+                    p.fillRect(0, top, gutter->width(), lineHeight,
                                highlight->dark ? QColor("#454f5a") : QColor("#e0e5ea"));
                 p.setPen(active ? (highlight->dark ? QColor("#dce4ed") : QColor("#26323c"))
                                 : (highlight->dark ? QColor("#8996a3") : QColor("#77818b")));
-                p.drawText(0, top, gutter->width() - 6, fontMetrics().height(),
-                           Qt::AlignRight | Qt::AlignVCenter, QString::number(block.blockNumber() + 1));
+                p.drawText(0, top, gutter->width() - 6, lineHeight, Qt::AlignRight | Qt::AlignVCenter,
+                           QString::number(block.blockNumber() + 1));
             }
             top += height;
             block = block.next();
@@ -153,7 +154,7 @@ class Editor : public QPlainTextEdit {
 protected:
     bool eventFilter(QObject *o, QEvent *e) override {
         if (o == gutter && e->type() == QEvent::Paint) {
-            drawGutter();
+            drawGutter(static_cast<QPaintEvent *>(e)->rect());
             return true;
         }
         return QPlainTextEdit::eventFilter(o, e);
@@ -166,10 +167,10 @@ protected:
     }
     void paintEvent(QPaintEvent *e) override {
         QPlainTextEdit::paintEvent(e);
-        QPainter p(viewport());
-        p.setPen(QColor("#e8b675"));
         if (extra.isEmpty())
             return;
+        QPainter p(viewport());
+        p.setPen(QColor("#e8b675"));
         auto [lo, hi] = visibleRange();
         for (auto c : std::as_const(extra))
             if (!c.hasSelection() && c.pos >= lo && c.pos <= hi) {
@@ -272,6 +273,11 @@ public:
     }
     size_t characters(int start, int end) const { return grapheme_count(history, start, end); }
     size_t wordsInBuffer() const { return rope_words(rope); }
+    QString searchSnapshot() const {
+        size_t size = 0;
+        auto *text = history_text(history, &size);
+        return QString(reinterpret_cast<const QChar *>(text), qsizetype(size));
+    }
     QString toPlainText() const {
         size_t len = 0;
         auto *data = rope_text(rope, &len);
@@ -316,18 +322,39 @@ public:
         document()->setParent(documentOwner);
         document()->setUndoRedoEnabled(false);
         bindRope();
-        highlight = new Highlight(document());
-        highlight->setParent(this);
+        highlight = new Highlight(this);
         gutter = new QWidget(this);
+        gutter->setAttribute(Qt::WA_OpaquePaintEvent);
         gutter->installEventFilter(this);
+        // Keep the native thumb tracking input, but lay out only the latest position per frame.
+        for (auto *bar : {verticalScrollBar(), horizontalScrollBar()}) {
+            auto *frame = new QTimer(bar);
+            frame->setTimerType(Qt::PreciseTimer);
+            connect(bar, &QScrollBar::sliderPressed, this, [bar, frame] {
+                bar->setTracking(false);
+                frame->start(int(1000 / qBound(30., bar->screen()->refreshRate(), 240.)));
+            });
+            connect(frame, &QTimer::timeout, this, [bar] {
+                if (bar->value() != bar->sliderPosition())
+                    bar->triggerAction(QAbstractSlider::SliderMove);
+            });
+            connect(bar, &QScrollBar::sliderReleased, this, [bar, frame] {
+                frame->stop();
+                bar->setValue(bar->sliderPosition());
+                bar->setTracking(true);
+            });
+        }
+        connect(verticalScrollBar(), &QScrollBar::valueChanged, this, [this] {
+            highlight->viewportAt(firstVisibleBlock().position());
+            if (!extra.isEmpty())
+                paintCursors();
+        });
         connect(this, &QPlainTextEdit::blockCountChanged, this, [this] { updateGutter(); });
-        connect(this, &QPlainTextEdit::updateRequest, this, [this](const QRect &, int dy) {
-            gutter->update();
-            if (dy) {
-                highlight->viewportAt(firstVisibleBlock().position());
-                if (!extra.isEmpty())
-                    paintCursors();
-            }
+        connect(this, &QPlainTextEdit::updateRequest, this, [this](const QRect &rect, int dy) {
+            if (dy)
+                gutter->scroll(0, dy);
+            else
+                gutter->update(0, rect.y(), gutter->width(), rect.height());
         });
         connect(this, &QPlainTextEdit::cursorPositionChanged, this, [this] { gutter->update(); });
         updateGutter();

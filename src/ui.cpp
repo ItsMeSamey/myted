@@ -42,8 +42,59 @@ class Window : public QMainWindow {
     QWidget *controls = nullptr;
     QAction *titleAction = nullptr;
     QAction *numbersAction = nullptr;
-    QLabel *status = new QLabel;
-    QTimer timer;
+    QLabel *notice = new QLabel(this);
+    QTimer noticeTimer;
+    void notify(QString text, int duration = 6000) {
+        notice->setText(text);
+        noticeTimer.start(duration);
+        QTimer::singleShot(0, this, [this] {
+            notice->setMaximumWidth(qMax(120, qMin(width() - 24, 480)));
+            notice->adjustSize();
+            notice->move(width() - notice->width() - 12, stack->mapTo(this, QPoint(0, 8)).y());
+            notice->show();
+            notice->raise();
+        });
+    }
+    void documentInfo() {
+        auto &d = current();
+        auto *e = d.editor;
+        auto c = e->textCursor();
+        auto *menu = new QMenu(this);
+        menu->setObjectName("documentInfo");
+        connect(menu, &QMenu::aboutToHide, menu, &QObject::deleteLater);
+        auto *panel = new QWidget;
+        auto *grid = new QGridLayout(panel);
+        grid->setContentsMargins(14, 10, 14, 10);
+        grid->setHorizontalSpacing(22);
+        int row = 0;
+        auto addRow = [&](QString label, QString value) {
+            auto *field = new QLabel(value);
+            field->setTextFormat(Qt::PlainText);
+            grid->addWidget(new QLabel(label), row, 0);
+            grid->addWidget(field, row++, 1, Qt::AlignRight);
+        };
+        addRow("Position", QString("Ln %1, Col %2")
+                               .arg(c.blockNumber() + 1)
+                               .arg(e->characters(c.block().position(), c.position()) + 1));
+        if (!e->extra.isEmpty())
+            addRow("Cursors", QString::number(e->extra.size() + 1));
+        else if (c.hasSelection())
+            addRow("Selected",
+                   QString("%1 characters").arg(e->characters(c.selectionStart(), c.selectionEnd())));
+        addRow(d.largeSize ? "Page words" : "Words", QString::number(e->wordsInBuffer()));
+        addRow("Syntax", e->highlight->language);
+        addRow("Encoding", d.encoding);
+        addRow("Line endings", d.newline);
+        if (d.largeSize)
+            addRow(e->isReadOnly() ? "Read-only bytes" : "Editing bytes",
+                   QString("%1–%2 / %3").arg(d.offset).arg(d.pageEnd).arg(d.largeSize));
+        auto *action = new QWidgetAction(menu);
+        action->setDefaultWidget(panel);
+        menu->addAction(action);
+        auto anchor = tabs->tabRect(tabs->currentIndex()).bottomLeft();
+        menu->popup(tabs->mapToGlobal(anchor + QPoint(0, 1)));
+    }
+    QTimer timer, writePoll;
     bool restoring = false;
     std::unique_ptr<void, decltype(&workspace_free)> model{workspace_new(), workspace_free};
     QJsonArray archived() const { return QJsonDocument::fromJson(take(archive_list(model.get()))).array(); }
@@ -77,25 +128,7 @@ class Window : public QMainWindow {
         if (docs.isEmpty())
             return;
         auto &d = current();
-        auto c = d.editor->textCursor();
         setWindowTitle(d.name + (d.editor->document()->isModified() ? " *" : "") + " - MyTed");
-        size_t col = d.editor->characters(c.block().position(), c.position()) + 1;
-        QString selection;
-        if (!d.editor->extra.isEmpty())
-            selection = QString("   |   %1 cursors").arg(d.editor->extra.size() + 1);
-        else if (c.hasSelection())
-            selection = QString("   |   %1 selected")
-                            .arg(d.editor->characters(c.selectionStart(), c.selectionEnd()));
-        status->setText(QString("Ln %1, Col %2   |   %3 words   |   %4%5   |   %6   |   %7")
-                            .arg(c.blockNumber() + 1)
-                            .arg(col)
-                            .arg(d.editor->wordsInBuffer())
-                            .arg(d.encoding, selection, d.newline, d.editor->highlight->language));
-        if (d.largeSize)
-            status->setText(
-                QString(d.editor->isReadOnly() ? "Read-only | Bytes" : "Editing page | Bytes") +
-                QString(" %1–%2 / %3 | Ctrl+PgUp/PgDown").arg(d.offset).arg(d.pageEnd).arg(d.largeSize));
-
         for (int i = 0; i < docs.size(); ++i) {
             auto &doc = docs[i];
             tabs->setTabText(i, doc.name + (doc.editor->document()->isModified() ? "  *" : ""));
@@ -130,10 +163,12 @@ class Window : public QMainWindow {
             views.append(d.editor->view());
         if (!workspace_persist(model.get(), stack->currentIndex(), views.data(), views.size(), automatic,
                                closing, keep)) {
-            statusBar()->showMessage("Recovery save failed", 10000);
+            notify("Recovery save failed", 10000);
             return false;
         }
         timer.stop();
+        if (automatic)
+            writePoll.start(100);
         return true;
     }
     void add(QString path = {}, QString text = {}, QString name = {}, bool dirty = false, int pos = 0,
@@ -154,11 +189,7 @@ class Window : public QMainWindow {
         };
         e->highlight->path = path.isEmpty() ? name : path;
         e->highlight->dark = prefs.dark;
-        e->highlight->changed = [this] { updateUi(); };
-        e->cursorCountChanged = [this] {
-            updateUi();
-            schedule();
-        };
+        e->cursorCountChanged = [this] { schedule(); };
         e->setLineWrapMode(prefs.wrap && text.size() <= 8 * 1024 * 1024 ? QPlainTextEdit::WidgetWidth
                                                                         : QPlainTextEdit::NoWrap);
         e->setPlainText(text);
@@ -179,18 +210,14 @@ class Window : public QMainWindow {
         stack->setCurrentWidget(e);
         connect(e, &QPlainTextEdit::textChanged, this, [this] {
             if (searchPanel->isVisible())
-                searchTimer->start(100);
-            updateUi();
+                scheduleCount();
             schedule();
         });
         connect(e, &QPlainTextEdit::modificationChanged, this, [this] {
             updateUi();
             schedule();
         });
-        connect(e, &QPlainTextEdit::cursorPositionChanged, this, [this] {
-            updateUi();
-            schedule();
-        });
+        connect(e, &QPlainTextEdit::cursorPositionChanged, this, [this] { schedule(); });
         e->setFocus();
         updateUi();
         schedule();
@@ -200,12 +227,12 @@ class Window : public QMainWindow {
     enum PageRequest : qint64 { PreviousPage = -1, NextPage = -2, SavePage = -3 };
     bool updatePage(Doc &d, qint64 request) {
         if (request != SavePage && d.editor->document()->isModified()) {
-            status->setText("Save or discard page edits before navigating");
+            notify("Save or discard page edits before navigating");
             return false;
         }
         auto page = d.editor->page(d.path, request);
         if (page.contains("error")) {
-            status->setText(page["error"].toString());
+            notify(page["error"].toString());
             return false;
         }
         d.largeSize = page["size"].toInteger();
@@ -302,7 +329,7 @@ class Window : public QMainWindow {
         if (!d.largeSize)
             return false;
         if (d.newline.isEmpty()) {
-            status->setText("Page editing requires valid UTF-8 and consistent line endings");
+            notify("Page editing requires valid UTF-8 and consistent line endings");
             return false;
         }
         d.editor->setReadOnly(false);
@@ -313,7 +340,7 @@ class Window : public QMainWindow {
         auto &d = current();
         if (d.largeSize) {
             if (as) {
-                status->setText("Save As is unavailable for mapped files");
+                notify("Save As is unavailable for mapped files");
                 return false;
             }
             return saveMapped(d);
@@ -514,7 +541,7 @@ class Window : public QMainWindow {
         }
         if (current().largeSize) {
             if (!findLarge(lastFind, true, backwards))
-                status->setText("No further match");
+                notify("No further match");
             return;
         }
         auto *e = current().editor;
@@ -536,7 +563,16 @@ class Window : public QMainWindow {
     QCheckBox *regexBox = nullptr, *caseBox = nullptr, *wholeBox = nullptr;
     QTimer *searchTimer = nullptr;
     QPushButton *selectButton = nullptr;
+    QFutureWatcher<SearchResult> counter;
+    quint64 queryVersion = 0, countingVersion = 0;
+    bool counting = false;
+    void scheduleCount() {
+        ++queryVersion;
+        searchTimer->start(100);
+    }
     void closeSearch() {
+        ++queryVersion;
+        searchTimer->stop();
         searchPanel->hide();
         current().editor->setFocus();
     }
@@ -547,6 +583,8 @@ class Window : public QMainWindow {
         lastWhole = wholeBox->isChecked();
     }
     void countSearch() {
+        ++queryVersion;
+        searchTimer->stop();
         if (!searchPanel->isVisible() || docs.isEmpty())
             return;
         bool large = current().largeSize;
@@ -565,8 +603,14 @@ class Window : public QMainWindow {
             return;
         }
         Search re(lastFind, lastRegex, lastCase, lastWhole);
-        auto result = re.run(current().editor->toPlainText(), Search::Count);
-        searchMessage->setText(result.count < 0 ? result.output : QString("%1 matches").arg(result.count));
+        if (counting) {
+            searchTimer->start(100);
+            return;
+        }
+        counting = true;
+        countingVersion = queryVersion;
+        counter.setFuture(QtConcurrent::run(
+            [re, text = current().editor->searchSnapshot()] { return re.run(text, Search::Count); }));
     }
     void setupSearch(QVBoxLayout *layout) {
         searchPanel = new QWidget;
@@ -647,6 +691,7 @@ class Window : public QMainWindow {
                 return;
             Search re(lastFind, lastRegex, lastCase, lastWhole);
             int n = e->replaceAll(re, replaceField->text(), lastRegex);
+            ++queryVersion;
             searchTimer->stop();
             if (n < 0)
                 countSearch();
@@ -657,12 +702,20 @@ class Window : public QMainWindow {
         outer->addWidget(searchMessage);
         layout->addWidget(searchPanel);
         searchPanel->hide();
+        connect(&counter, &QFutureWatcher<SearchResult>::finished, this, [this] {
+            counting = false;
+            if (queryVersion != countingVersion || !searchPanel->isVisible())
+                return;
+            auto result = counter.result();
+            searchMessage->setText(result.count < 0 ? result.output
+                                                    : QString("%1 matches").arg(result.count));
+        });
         searchTimer = new QTimer(searchPanel);
         searchTimer->setSingleShot(true);
         connect(searchTimer, &QTimer::timeout, this, [this] { countSearch(); });
         connect(findField, &QLineEdit::textChanged, this, [this] {
             syncSearch();
-            searchTimer->start(100);
+            scheduleCount();
         });
         for (auto *box : {regexBox, caseBox, wholeBox})
             connect(box, &QCheckBox::toggled, this, [this] {
@@ -824,7 +877,7 @@ public:
         setupSearch(layout);
         connect(stack, &QStackedWidget::currentChanged, this, [this] {
             if (searchPanel->isVisible())
-                searchTimer->start(100);
+                scheduleCount();
         });
         connect(plus, &QToolButton::clicked, this, [this] { add(); });
         connect(tabs, &QTabBar::tabMoved, this, [this](int from, int to) {
@@ -860,9 +913,13 @@ public:
         qApp->installEventFilter(this);
         resize(900, 650);
         setCentralWidget(body);
-        statusBar()->setSizeGripEnabled(true);
-        statusBar()->addPermanentWidget(status);
-        statusBar()->setFixedHeight(20);
+        notice->setObjectName("notice");
+        notice->setTextFormat(Qt::PlainText);
+        notice->setWordWrap(true);
+        notice->setAttribute(Qt::WA_TransparentForMouseEvents);
+        notice->hide();
+        noticeTimer.setSingleShot(true);
+        connect(&noticeTimer, &QTimer::timeout, notice, &QLabel::hide);
         menuBar()->setNativeMenuBar(false);
         auto *file = menuBar()->addMenu("File");
         auto *edit = menuBar()->addMenu("Edit");
@@ -873,6 +930,7 @@ public:
             addAction(a);
             connect(a, &QAction::triggered, this, fn);
         };
+        action(view, "Document info", QKeySequence("Ctrl+I"), [this] { documentInfo(); });
         action(file, "New", QKeySequence::New, [this] { add(); });
         action(file, "Open...", QKeySequence::Open, [this] { open(); });
         action(file, "Save", QKeySequence::Save, [this] { save(); });
@@ -1050,7 +1108,27 @@ public:
         connect(numbersAction, &QAction::toggled, this,
                 [this](bool enabled) { preference("lineNumbers", enabled); });
         timer.setSingleShot(true);
-        connect(&timer, &QTimer::timeout, this, [this] { persist(true); });
+        connect(&writePoll, &QTimer::timeout, this, [this] {
+            int state = workspace_poll(model.get());
+            if (state == 1)
+                return;
+            writePoll.stop();
+            if (state < 0) {
+                notify("Recovery save failed", 10000);
+                timer.start(5000);
+            }
+        });
+        connect(&timer, &QTimer::timeout, this, [this] {
+            if (docs.isEmpty())
+                return;
+            if (writePoll.isActive() || current().editor->verticalScrollBar()->isSliderDown() ||
+                current().editor->horizontalScrollBar()->isSliderDown()) {
+                schedule();
+                return;
+            }
+            if (!persist(true))
+                timer.start(5000);
+        });
         restoring = true;
         auto root = object(workspace_load(model.get()));
         prefs = workspace_preferences(model.get(), nullptr, false);
@@ -1071,10 +1149,9 @@ public:
         updateUi();
         menuBar()->hide();
         if (root["blocked"].toBool())
-            statusBar()->showMessage("Unable to read session. Recovery writes disabled.");
+            notify("Unable to read session. Recovery writes disabled.");
         if (root.contains("recoveryBackup"))
-            statusBar()->showMessage(
-                "Recovered last checkpoint. Backup in " + root["recoveryBackup"].toString(), 15000);
+            notify("Recovered last checkpoint. Backup in " + root["recoveryBackup"].toString(), 15000);
     }
 
 protected:
@@ -1118,6 +1195,15 @@ protected:
             }
         } else if (event->type() == QEvent::MouseButtonPress) {
             altPressed = false;
+            // Keep the frameless resize corner without reserving a status row.
+            auto *press = static_cast<QMouseEvent *>(event);
+            if (!prefs.systemTitle && !isMaximized() && press->button() == Qt::LeftButton &&
+                windowHandle() &&
+                rect()
+                    .adjusted(width() - 10, height() - 10, 0, 0)
+                    .contains(mapFromGlobal(press->globalPosition().toPoint())) &&
+                windowHandle()->startSystemResize(Qt::BottomEdge | Qt::RightEdge))
+                return true;
             if (obj == tabs) {
                 auto *mouse = static_cast<QMouseEvent *>(event);
                 int index = tabs->tabAt(mouse->position().toPoint());
