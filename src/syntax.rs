@@ -2,7 +2,12 @@ use std::sync::LazyLock;
 use syntect::{
     easy::HighlightLines, highlighting::ThemeSet, parsing::SyntaxSet, util::LinesWithEndings,
 };
-static SYNTAX: LazyLock<SyntaxSet> = LazyLock::new(SyntaxSet::load_defaults_newlines);
+static SYNTAX: LazyLock<SyntaxSet> = LazyLock::new(|| {
+    data_dir()
+        .and_then(|d| std::fs::read(d.join("syntax.packdump")).ok())
+        .and_then(|bytes| syntect::dumps::from_uncompressed_data(&bytes).ok())
+        .unwrap_or_else(SyntaxSet::new)
+});
 static THEMES: LazyLock<ThemeSet> = LazyLock::new(ThemeSet::load_defaults);
 fn detect(path: &str, text: &str) -> &'static str {
     let name = path.rsplit('/').next().unwrap_or(path);
@@ -186,62 +191,78 @@ fn detect(path: &str, text: &str) -> &'static str {
     }
     "Plain Text"
 }
-fn grammar(name: &str) -> Option<tree_sitter::Language> {
-    Some(match name {
-        "JSON" => tree_sitter_json::LANGUAGE.into(),
-        "Rust" => tree_sitter_rust::LANGUAGE.into(),
-        "Python" => tree_sitter_python::LANGUAGE.into(),
-        "JavaScript" => tree_sitter_javascript::LANGUAGE.into(),
-        "HTML" => tree_sitter_html::LANGUAGE.into(),
-        "CSS" => tree_sitter_css::LANGUAGE.into(),
-        "Bash" => tree_sitter_bash::LANGUAGE.into(),
-        "TypeScript" => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
-        "TSX" => tree_sitter_typescript::LANGUAGE_TSX.into(),
-        "C" => tree_sitter_c::LANGUAGE.into(),
-        "C++" => tree_sitter_cpp::LANGUAGE.into(),
-        "Go" => tree_sitter_go::LANGUAGE.into(),
-        "Java" => tree_sitter_java::LANGUAGE.into(),
-        "Lua" => tree_sitter_lua::LANGUAGE.into(),
-        "Zig" => tree_sitter_zig::LANGUAGE.into(),
-        "Kotlin" => tree_sitter_kotlin_ng::LANGUAGE.into(),
-        "TOML" => tree_sitter_toml_ng::LANGUAGE.into(),
-        "YAML" => tree_sitter_yaml::LANGUAGE.into(),
-        _ => return None,
+fn data_dir() -> Option<std::path::PathBuf> {
+    use std::{env::var_os, path::PathBuf};
+    let base = var_os("XDG_DATA_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| Some(PathBuf::from(var_os("HOME")?).join(".local/share")))?;
+    base.is_absolute().then(|| base.join("myted/grammars"))
+}
+
+struct Grammar {
+    language: tree_sitter::Language,
+    query: Option<tree_sitter::Query>,
+    _library: libloading::Library,
+}
+
+fn load(id: &str) -> Option<Grammar> {
+    let dir = data_dir()?;
+    // Only fixed IDs in the user's grammar directory. Keep the library alive
+    // for all trees and queries that borrow its static language tables.
+    let library = unsafe { libloading::Library::new(dir.join(format!("{id}.so"))).ok()? };
+    type Entry = unsafe extern "C" fn() -> *const tree_sitter::ffi::TSLanguage;
+    let language = unsafe {
+        let entry = library
+            .get::<Entry>(format!("tree_sitter_{id}").as_bytes())
+            .ok()?;
+        let ptr = entry();
+        if ptr.is_null() {
+            return None;
+        }
+        tree_sitter::Language::from_raw(ptr)
+    };
+    tree_sitter::Parser::new().set_language(&language).ok()?;
+    let query = std::fs::read_to_string(dir.join(format!("{id}.scm")))
+        .ok()
+        .and_then(|q| tree_sitter::Query::new(&language, &q).ok());
+    Some(Grammar {
+        language,
+        query,
+        _library: library,
     })
 }
-fn query_source(name: &str) -> Option<&'static str> {
-    Some(match name {
-        "Rust" => tree_sitter_rust::HIGHLIGHTS_QUERY,
-        "JSON" => tree_sitter_json::HIGHLIGHTS_QUERY,
-        "Python" => tree_sitter_python::HIGHLIGHTS_QUERY,
-        "JavaScript" => tree_sitter_javascript::HIGHLIGHT_QUERY,
-        "HTML" => tree_sitter_html::HIGHLIGHTS_QUERY,
-        "CSS" => tree_sitter_css::HIGHLIGHTS_QUERY,
-        "Bash" => tree_sitter_bash::HIGHLIGHT_QUERY,
-        "TypeScript" | "TSX" => tree_sitter_typescript::HIGHLIGHTS_QUERY,
-        "C" => tree_sitter_c::HIGHLIGHT_QUERY,
-        "C++" => tree_sitter_cpp::HIGHLIGHT_QUERY,
-        "Go" => tree_sitter_go::HIGHLIGHTS_QUERY,
-        "Java" => tree_sitter_java::HIGHLIGHTS_QUERY,
-        "Lua" => tree_sitter_lua::HIGHLIGHTS_QUERY,
-        "Zig" => tree_sitter_zig::HIGHLIGHTS_QUERY,
-        "TOML" => tree_sitter_toml_ng::HIGHLIGHTS_QUERY,
-        "YAML" => tree_sitter_yaml::HIGHLIGHTS_QUERY,
-        _ => return None,
-    })
+
+fn grammar(name: &str) -> Option<&'static Grammar> {
+    use std::sync::OnceLock;
+    macro_rules! parser {
+        ($id:literal) => {{
+            static SLOT: OnceLock<Option<Grammar>> = OnceLock::new();
+            SLOT.get_or_init(|| load($id)).as_ref()
+        }};
+    }
+    match name {
+        "JSON" => parser!("json"),
+        "Rust" => parser!("rust"),
+        "Python" => parser!("python"),
+        "JavaScript" => parser!("javascript"),
+        "HTML" => parser!("html"),
+        "CSS" => parser!("css"),
+        "Bash" => parser!("bash"),
+        "TypeScript" => parser!("typescript"),
+        "TSX" => parser!("tsx"),
+        "C" => parser!("c"),
+        "C++" => parser!("cpp"),
+        "Go" => parser!("go"),
+        "Java" => parser!("java"),
+        "Lua" => parser!("lua"),
+        "Zig" => parser!("zig"),
+        "Kotlin" => parser!("kotlin"),
+        "TOML" => parser!("toml"),
+        "YAML" => parser!("yaml"),
+        _ => None,
+    }
 }
-static QUERIES: LazyLock<std::collections::HashMap<&'static str, tree_sitter::Query>> =
-    LazyLock::new(|| {
-        language_names()
-            .into_iter()
-            .filter_map(|name| {
-                Some((
-                    name,
-                    tree_sitter::Query::new(&grammar(name)?, query_source(name)?).ok()?,
-                ))
-            })
-            .collect()
-    });
 fn capture_color(name: &str, dark: bool) -> Option<&'static str> {
     let key = name.split('.').next()?;
     let pair = match key {
@@ -269,7 +290,7 @@ fn query_spans(
     dark: bool,
 ) -> Vec<serde_json::Value> {
     use tree_sitter::StreamingIterator;
-    let Some(query) = QUERIES.get(name) else {
+    let Some(query) = grammar(name).and_then(|g| g.query.as_ref()) else {
         return vec![];
     };
     let mut cursor = tree_sitter::QueryCursor::new();
@@ -316,6 +337,11 @@ fn query_spans(
 pub fn language_names() -> Vec<&'static str> {
     let mut names: Vec<_> = SYNTAX.syntaxes().iter().map(|s| s.name.as_str()).collect();
     names.extend([
+        "Plain Text",
+        "Markdown",
+        "Diff",
+        "SQL",
+        "XML",
         "JSON",
         "Rust",
         "Python",
@@ -410,6 +436,7 @@ impl ParseCache {
         Some(tree)
     }
 }
+
 pub fn highlight(path: &str, text: &str, dark: bool) -> serde_json::Value {
     highlight_cached(path, text, dark, &mut ParseCache::default())
 }
@@ -417,7 +444,7 @@ pub fn highlight_cached(
     path: &str,
     text: &str,
     dark: bool,
-    cache: &mut ParseCache,
+    _cache: &mut ParseCache,
 ) -> serde_json::Value {
     let name = detect(path, text);
     if matches!(name, "CSV" | "Log" | "Subtitles" | "INI" | "Dockerfile") {
@@ -508,7 +535,7 @@ pub fn highlight_cached(
     let mut spans = Vec::new();
     if let Some(language) = grammar(name) {
         {
-            if let Some(tree) = cache.parse(name, text, &language) {
+            if let Some(tree) = _cache.parse(name, text, &language.language) {
                 let mut stack = vec![tree.root_node()];
                 // Convert byte offsets once, including supplementary Unicode characters.
                 let mut offsets = vec![0; text.len() + 1];
@@ -577,20 +604,41 @@ pub fn highlight_cached(
             }
         }
     }
-    let syntax = SYNTAX
-        .find_syntax_by_name(name)
-        .or_else(|| {
-            SYNTAX.find_syntax_by_token(match name {
-                "INI" => "ini",
-                "Dockerfile" => "Dockerfile",
-                "Markdown" => "md",
-                "Diff" => "diff",
-                "SQL" => "sql",
-                "XML" => "xml",
-                _ => name,
-            })
+    let Some(syntax) = SYNTAX.find_syntax_by_name(name).or_else(|| {
+        SYNTAX.find_syntax_by_token(match name {
+            "Zig" => "rs",
+            "Kotlin" => "java",
+            "TypeScript" | "TSX" => "js",
+            "TOML" => "ini",
+            "Bash" => "sh",
+            "INI" => "ini",
+            "Dockerfile" => "Dockerfile",
+            "Markdown" => "md",
+            "Diff" => "diff",
+            "SQL" => "sql",
+            "XML" => "xml",
+            _ => name,
         })
-        .unwrap_or_else(|| SYNTAX.find_syntax_plain_text());
+    }) else {
+        static TOKENS: LazyLock<regex::Regex> = LazyLock::new(|| {
+            regex::Regex::new(r#""(?:\\.|[^"\\\n])*"|\b(?:true|false|null|let|fn|return|class|def|const|[0-9]+)\b"#).unwrap()
+        });
+        let (mut byte, mut offset) = (0, 0);
+        for token in TOKENS.find_iter(text) {
+            offset += text[byte..token.start()].encode_utf16().count();
+            let len = token.as_str().encode_utf16().count();
+            let color = match (token.as_str().starts_with('"'), dark) {
+                (true, true) => "#a6da95",
+                (true, false) => "#39733a",
+                (false, true) => "#91b9df",
+                (false, false) => "#2459a6",
+            };
+            spans.push(serde_json::json!([offset, len, color]));
+            offset += len;
+            byte = token.end();
+        }
+        return serde_json::json!({"language":name,"spans":spans,"engine":"basic"});
+    };
     let theme = &THEMES.themes[if dark {
         "base16-ocean.dark"
     } else {
@@ -621,9 +669,12 @@ mod tests {
     use super::*;
     #[test]
     fn queries() {
-        assert!(QUERIES.contains_key("Rust"));
-        assert!(QUERIES.contains_key("JSON"));
-        assert!(QUERIES.contains_key("Python"));
+        if std::env::var_os("MYTED_TEST_GRAMMARS").is_none() {
+            return;
+        }
+        assert!(grammar("Rust").unwrap().query.is_some());
+        assert!(grammar("JSON").unwrap().query.is_some());
+        assert!(grammar("Python").unwrap().query.is_some());
         let result = highlight(
             "a.rs",
             "fn main() { let x: i32 = 42; println!(\"hi\"); }",
@@ -658,7 +709,12 @@ mod tests {
     fn scratch() {
         assert_eq!(detect("", "{\"a\":1}"), "JSON");
         assert_eq!(detect("", "fn main() {}"), "Rust");
-        assert_eq!(highlight("", "{\"a\":1}", true)["engine"], "tree-sitter");
+        assert!(
+            !highlight("", "{\"a\":1}", true)["spans"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
         assert_eq!(detect("x.py", ""), "Python");
         for (path, text, name) in [
             ("", "package main\nfunc main() {}", "Go"),
@@ -675,6 +731,13 @@ mod tests {
             assert_eq!(detect(path, text), name);
         }
         for name in [
+            "Rust",
+            "Python",
+            "JavaScript",
+            "HTML",
+            "CSS",
+            "JSON",
+            "Bash",
             "TypeScript",
             "TSX",
             "C",
@@ -687,11 +750,15 @@ mod tests {
             "TOML",
             "YAML",
         ] {
-            assert_eq!(
-                highlight(&format!("syntax:{name}"), "x = 1", true)["engine"],
-                "tree-sitter",
-                "{name}"
-            );
+            let result = highlight(&format!("syntax:{name}"), "x = 1", true);
+            if std::env::var_os("MYTED_TEST_GRAMMARS").is_some() || grammar(name).is_some() {
+                assert_eq!(result["engine"], "tree-sitter", "{name}");
+            } else {
+                assert!(matches!(
+                    result["engine"].as_str(),
+                    Some("basic" | "syntect")
+                ));
+            }
         }
     }
 }
