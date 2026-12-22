@@ -1,0 +1,866 @@
+#include <QtWidgets>
+#include <QSyntaxHighlighter>
+#include <QRegularExpression>
+#include <algorithm>
+#include <QStringDecoder>
+#include <QStringEncoder>
+#include <QTextBoundaryFinder>
+#include <QLockFile>
+#include <QLocalServer>
+#include <QLocalSocket>
+#include <QCryptographicHash>
+extern "C" char *session_load();
+extern "C" bool session_save(const char *);
+extern "C" char *complete(const char *, const char *);
+extern "C" void release_string(char *);
+extern "C" void *rope_new();
+extern "C" void rope_free(void *);
+extern "C" void rope_reset(void *,const ushort *,size_t);
+extern "C" bool rope_edit(void *,size_t,size_t,const ushort *,size_t);
+extern "C" ushort *rope_text(const void *,size_t *);
+extern "C" void rope_text_free(ushort *,size_t);
+extern "C" char *rope_replace_batch(const char *,const int *,size_t,const char *);
+static QByteArray take(char *p) { QByteArray s(p); release_string(p); return s; }
+
+static bool decodeText(QByteArray bytes,QString &text,QString &encoding,QString &newline){
+        encoding="UTF-8";auto format=QStringConverter::Utf8;
+        if(bytes.startsWith(QByteArray::fromHex("0000feff"))){format=QStringConverter::Utf32BE;encoding="UTF-32BE";bytes.remove(0,4);}
+        else if(bytes.startsWith(QByteArray::fromHex("fffe0000"))){format=QStringConverter::Utf32LE;encoding="UTF-32LE";bytes.remove(0,4);}
+        else if(bytes.startsWith(QByteArray::fromHex("efbbbf"))){encoding="UTF-8 BOM";bytes.remove(0,3);}
+        else if(bytes.startsWith(QByteArray::fromHex("fffe"))){format=QStringConverter::Utf16LE;encoding="UTF-16LE";bytes.remove(0,2);}
+        else if(bytes.startsWith(QByteArray::fromHex("feff"))){format=QStringConverter::Utf16BE;encoding="UTF-16BE";bytes.remove(0,2);}
+        QStringDecoder decoder(format,QStringConverter::Flag::Stateless);text=decoder(bytes);
+        if(decoder.hasError()||text.contains(QChar(0))||text.contains(QChar::ParagraphSeparator)||text.contains(QChar::LineSeparator))return false;
+        auto rest=text;bool crlf=rest.contains("\r\n");rest.remove("\r\n");bool cr=rest.contains('\r'),lf=rest.contains('\n');
+        newline=(int(crlf)+int(cr)+int(lf)>1)?"Mixed":crlf?"CRLF":cr?"CR":"LF";
+    return true;
+}
+static QByteArray encodeText(QString text,const QString &encoding,const QString &newline){
+if(newline=="CRLF")text.replace("\n","\r\n");else if(newline=="CR")text.replace("\n","\r");
+        QByteArray bytes;
+        if(encoding=="UTF-8 BOM")bytes=QByteArray::fromHex("efbbbf")+text.toUtf8();
+        else if(encoding.startsWith("UTF-16")||encoding.startsWith("UTF-32")){
+            auto format=encoding=="UTF-16LE"?QStringConverter::Utf16LE:encoding=="UTF-16BE"?QStringConverter::Utf16BE:encoding=="UTF-32LE"?QStringConverter::Utf32LE:QStringConverter::Utf32BE;
+            QStringEncoder encoder(format,QStringConverter::Flag::WriteBom);bytes=encoder(text);
+        }else bytes=text.toUtf8();
+    return bytes;
+}
+static QByteArray fingerprint(const QString &path){
+    QFile f(path);if(!f.open(QIODevice::ReadOnly))return {};
+    QCryptographicHash hash(QCryptographicHash::Sha256);if(!hash.addData(&f))return {};return hash.result();
+}
+class Highlight : public QSyntaxHighlighter {
+public:
+    QString path;
+    bool dark = true;
+    Highlight(QTextDocument *d): QSyntaxHighlighter(d) {}
+    static bool isCode(const QString &path){static const QRegularExpression re(R"(\.(rs|py|js|ts|cpp|c|h|java|kt|go|zig|json|toml|yaml|yml|sh|html|css)$)",QRegularExpression::CaseInsensitiveOption);return re.match(path).hasMatch();}
+    void highlightBlock(const QString &s) override {
+        if(s.size()>16384)return;
+        auto rule = [&](const QString &pattern, const QColor &color) {
+            static QHash<QString,QRegularExpression> cache; if(!cache.contains(pattern))cache.insert(pattern,QRegularExpression(pattern));auto it=cache.value(pattern).globalMatch(s);
+            while (it.hasNext()) { auto m = it.next(); setFormat(m.capturedStart(), m.capturedLength(), color); }
+        };
+        if (path.isEmpty() || path.endsWith(".txt", Qt::CaseInsensitive) || path.endsWith(".md", Qt::CaseInsensitive)) {
+            rule("^#{1,6} .*$", dark ? QColor("#8ab4f8") : QColor("#2459a6"));
+            rule(R"(https?://[^\s]+)", dark ? QColor("#8ab4f8") : QColor("#2459a6"));
+            rule(R"(`[^`]+`|\*\*[^*]+\*\*)", dark ? QColor("#e5b987") : QColor("#985b20"));
+        } else if (isCode(path)) {
+            rule(R"(\b(fn|let|mut|const|struct|enum|impl|pub|use|return|if|else|for|while|class|def|import|from|true|false|null|void|int|function|var|async|await|match|self|package)\b)", dark ? QColor("#c6a0f6") : QColor("#7746a8"));
+            rule(R"(\b\d+(\.\d+)?\b)", dark ? QColor("#e5b987") : QColor("#985b20"));
+            rule(R"("[^"]*"|'[^']*')", dark ? QColor("#a6da95") : QColor("#39733a"));
+            rule(R"((//|#).*$)", dark ? QColor("#858b98") : QColor("#777777"));
+        }
+    }
+};
+
+class Editor : public QPlainTextEdit {
+    QWidget *gutter;
+    void *rope=rope_new();
+    QMetaObject::Connection ropeConnection;
+    QString rawText() const {auto text=document()->toRawText();text.replace(QChar::ParagraphSeparator,'\n');return text;}
+    void resetRope(){auto text=rawText();rope_reset(rope,text.utf16(),text.size());}
+    void bindRope(){
+        QObject::disconnect(ropeConnection);resetRope();
+        ropeConnection=connect(document(),&QTextDocument::contentsChange,this,[this](int pos,int removed,int added){
+            // Qt includes an implicit final paragraph marker in some change notifications.
+            int end=document()->characterCount()-1;
+            if(pos>end||pos+added>end){resetRope();return;}
+            QTextCursor c(document());c.setPosition(pos);c.setPosition(pos+added,QTextCursor::KeepAnchor);
+            auto text=c.selectedText();text.replace(QChar::ParagraphSeparator,'\n');
+            if(!rope_edit(rope,pos,removed,text.utf16(),text.size()))resetRope();
+        });
+    }
+    struct History {QTextDocument *doc;int cursor;};
+    QList<History> previous,next;
+    bool switching=false;
+    static constexpr qsizetype historyBudget=64*1024*1024;
+    void trimHistory(){
+        qsizetype bytes=0;for(auto h:previous)bytes+=qsizetype(h.doc->characterCount())*2;
+        while(previous.size()>8||(previous.size()>1&&bytes>historyBudget)){
+            auto h=previous.takeFirst();bytes-=qsizetype(h.doc->characterCount())*2;h.doc->deleteLater();
+        }
+    }
+    void clearHistory(QList<History> &history){for(auto h:history)h.doc->deleteLater();history.clear();}
+    void attachDocument(QTextDocument *doc,int position){
+        switching=true;highlight->setDocument(nullptr);setDocument(doc);bindRope();highlight->setDocument(doc);
+        auto c=textCursor();c.setPosition(qBound(0,position,doc->characterCount()-1));setTextCursor(c);updateGutter();emit textChanged();switching=false;
+    }
+    void replaceDocument(const QString &text,int pos){
+        auto *fresh=new QTextDocument(documentOwner);fresh->setDocumentLayout(new QPlainTextDocumentLayout(fresh));fresh->setDefaultFont(document()->defaultFont());fresh->setDocumentMargin(document()->documentMargin());
+        fresh->setPlainText(text);fresh->setModified(true);clearHistory(next);previous.append({document(),pos});trimHistory();attachDocument(fresh,pos);
+    }
+    void swapHistory(QList<History> &from,QList<History> &to){
+        if(from.isEmpty())return;
+        clearCursors();to.append({document(),textCursor().position()});auto h=from.takeLast();attachDocument(h.doc,h.cursor);
+    }
+
+    QObject *documentOwner=new QObject(this);
+    bool numbers=true;
+    int gutterWidth() const {return numbers?fontMetrics().horizontalAdvance('9')*qMax(2,QString::number(blockCount()).size())+12:0;}
+    void updateGutter(){setViewportMargins(gutterWidth(),0,0,0);auto r=contentsRect();gutter->setGeometry(r.left(),r.top(),gutterWidth(),r.height());gutter->setVisible(numbers);gutter->update();}
+    void drawGutter(){
+        QPainter p(gutter);p.fillRect(gutter->rect(),highlight->dark?QColor("#303841"):QColor("#f3f4f5"));
+        auto block=firstVisibleBlock();int top=qRound(blockBoundingGeometry(block).translated(contentOffset()).top());
+        while(block.isValid()&&top<gutter->height()){
+            int height=qRound(blockBoundingRect(block).height());
+            if(block.isVisible()&&top+height>=0){
+                bool active=block.blockNumber()==textCursor().blockNumber();
+                if(active)p.fillRect(0,top,gutter->width(),fontMetrics().height(),highlight->dark?QColor("#454f5a"):QColor("#e0e5ea"));
+                p.setPen(active?(highlight->dark?QColor("#dce4ed"):QColor("#26323c")):(highlight->dark?QColor("#8996a3"):QColor("#77818b")));
+                p.drawText(0,top,gutter->width()-6,fontMetrics().height(),Qt::AlignRight|Qt::AlignVCenter,QString::number(block.blockNumber()+1));
+            }
+            top+=height;block=block.next();
+        }
+    }
+protected:
+    bool eventFilter(QObject *o,QEvent *e) override {if(o==gutter&&e->type()==QEvent::Paint){drawGutter();return true;}return QPlainTextEdit::eventFilter(o,e);}
+    void resizeEvent(QResizeEvent *e) override {QPlainTextEdit::resizeEvent(e);updateGutter();}
+    void paintEvent(QPaintEvent *e) override {
+        QPlainTextEdit::paintEvent(e);QPainter p(viewport());p.setPen(QColor("#e8b675"));
+        for(auto c:extra)if(!c.hasSelection()){auto r=cursorRect(c);p.drawLine(r.topLeft(),r.bottomLeft());}
+    }
+public:
+    QString toPlainText() const {size_t len=0;auto *data=rope_text(rope,&len);auto text=QString::fromUtf16(reinterpret_cast<const char16_t*>(data),len);rope_text_free(data,len);return text;}
+    ~Editor() override {QObject::disconnect(ropeConnection);rope_free(rope);}
+    void showNumbers(bool enabled){numbers=enabled;updateGutter();}
+    void refreshGutter(){gutter->update();}
+    int visibleGutterWidth() const{return gutterWidth();}
+
+public:
+    std::function<void(const QList<QUrl>&)> fileDrop;
+    std::function<void(bool)> pageScroll;
+    QList<QTextCursor> extra;
+    Highlight *highlight;
+    QCompleter *completer;
+    QStringListModel *words;
+    Editor() {
+        setFrameShape(QFrame::NoFrame); setTabStopDistance(32);document()->setDocumentMargin(2);
+        QFont editorFont("Noto Sans Mono",10);editorFont.setStyleHint(QFont::Monospace);setFont(editorFont); setLineWrapMode(QPlainTextEdit::WidgetWidth);
+        document()->setParent(documentOwner);bindRope();highlight = new Highlight(document());highlight->setParent(this);
+        gutter=new QWidget(this);gutter->installEventFilter(this);
+        connect(this,&QPlainTextEdit::blockCountChanged,this,[this]{updateGutter();});
+        connect(this,&QPlainTextEdit::updateRequest,this,[this](const QRect &,int){gutter->update();});
+        connect(this,&QPlainTextEdit::cursorPositionChanged,this,[this]{gutter->update();});
+        updateGutter();
+        connect(this,&QPlainTextEdit::textChanged,this,[this]{if(!switching)clearHistory(next);});
+        words = new QStringListModel(this); completer = new QCompleter(words, this);
+        completer->setWidget(this); completer->setCaseSensitivity(Qt::CaseInsensitive);
+        connect(completer, QOverload<const QString &>::of(&QCompleter::activated), this, [this](const QString &word) {
+            auto c = textCursor(); c.select(QTextCursor::WordUnderCursor); c.insertText(word); setTextCursor(c);
+        });
+    }
+    void paintCursors() {
+        QList<QTextEdit::ExtraSelection> selections;
+        for (auto c : extra) {
+            QTextEdit::ExtraSelection s; s.cursor = c;
+            if (!s.cursor.hasSelection()) continue;
+            s.format.setBackground(QColor("#52799c")); selections.append(s);
+        }
+        setExtraSelections(selections);viewport()->update();
+    }
+    void addNext() {
+        auto c = textCursor(); if (!c.hasSelection()) { c.select(QTextCursor::WordUnderCursor); setTextCursor(c); }
+        if (!c.hasSelection()) return;
+        auto start=extra.isEmpty()?c:extra.last();start.setPosition(start.selectionEnd());
+        auto next=document()->find(c.selectedText(),start,QTextDocument::FindCaseSensitively);
+        if(next.isNull())next=document()->find(c.selectedText(),0,QTextDocument::FindCaseSensitively);
+        if(!next.isNull()&&next!=c&&!extra.contains(next)){extra.append(next);paintCursors();}
+    }
+    QList<QTextCursor> matches(const QRegularExpression &re) {
+        QList<QTextCursor> out;
+        if(!re.isValid() || re.pattern().isEmpty()) return out;
+        auto text=toPlainText();auto it=re.globalMatch(text);
+        while(it.hasNext()) {
+            auto m=it.next();
+            QTextCursor c(document()); c.setPosition(m.capturedStart()); c.setPosition(m.capturedEnd(),QTextCursor::KeepAnchor);out.append(c);
+        }
+        return out;
+    }
+    void selectMatches(QList<QTextCursor> all) {
+        if(all.isEmpty()) return;
+        extra=all; auto first=extra.takeFirst();setTextCursor(first);paintCursors();
+    }
+    void undo(){clearCursors();if(document()->isUndoAvailable()){switching=true;QPlainTextEdit::undo();switching=false;}else swapHistory(previous,next);}
+    void redo(){clearCursors();if(document()->isRedoAvailable()){switching=true;QPlainTextEdit::redo();switching=false;}else swapHistory(next,previous);}
+    void markSaved(){for(auto h:previous)h.doc->setModified(true);for(auto h:next)h.doc->setModified(true);document()->setModified(false);}
+    void addVertical(bool down){
+        auto c=extra.isEmpty()?textCursor():extra.last();
+        if(c.movePosition(down?QTextCursor::Down:QTextCursor::Up)&&c.position()!=textCursor().position()&&!extra.contains(c)){extra.append(c);paintCursors();}
+    }
+    void splitLines(){
+        auto c=textCursor();if(!c.hasSelection())return;
+        QList<QTextCursor> all;int start=c.selectionStart(),end=c.selectionEnd();
+        for(auto b=document()->findBlock(start);b.isValid()&&b.position()<end;b=b.next()){
+            QTextCursor line(b);line.setPosition(qMax(start,b.position()));line.setPosition(qMin(end,b.position()+b.length()-1),QTextCursor::KeepAnchor);all.append(line);
+        }
+        selectMatches(all);
+    }
+    void selectLine(){clearCursors();auto c=textCursor();c.movePosition(QTextCursor::StartOfBlock);c.movePosition(QTextCursor::NextBlock,QTextCursor::KeepAnchor);if(!c.hasSelection())c.movePosition(QTextCursor::EndOfBlock,QTextCursor::KeepAnchor);setTextCursor(c);}
+    void duplicate(){if(isReadOnly())return;clearCursors();auto c=textCursor();if(c.hasSelection()){auto text=c.selectedText().replace(QChar::ParagraphSeparator,'\n');c.setPosition(c.selectionEnd());c.insertText(text);}else{auto text=c.block().text();c.movePosition(QTextCursor::EndOfBlock);c.insertText("\n"+text);}setTextCursor(c);}
+    void selectOccurrences() {
+        auto c=textCursor();if(!c.hasSelection())c.select(QTextCursor::WordUnderCursor);
+        if(c.hasSelection())selectMatches(matches(QRegularExpression(QRegularExpression::escape(c.selectedText()))));
+    }
+    void each(std::function<void(QTextCursor&)> fn) {
+        auto primary=textCursor(); auto all=extra;all.append(primary);
+        std::sort(all.begin(),all.end(),[](auto a,auto b){return a.selectionStart()>b.selectionStart();});
+        int index=all.indexOf(primary);primary.beginEditBlock();
+        for(auto &c:all)fn(c);
+        primary.endEditBlock();primary=all.takeAt(index);extra.clear();QSet<QPair<int,int>> seen;seen.insert({primary.anchor(),primary.position()});for(auto c:all){QPair<int,int> key{c.anchor(),c.position()};if(!seen.contains(key)){seen.insert(key);extra.append(c);}}setTextCursor(primary);paintCursors();
+    }
+    void insertAll(const QString &value) {
+        if(isReadOnly())return;
+
+        auto primary=textCursor();auto all=extra;all.append(primary);
+        struct Range{int start,end;bool primary;};
+        QList<Range> ranges;for(auto c:all)ranges.append({c.selectionStart(),c.selectionEnd(),c==primary});
+        std::sort(ranges.begin(),ranges.end(),[](auto a,auto b){return a.start<b.start||(a.start==b.start&&a.end<b.end);});
+        QList<Range> merged;for(auto r:ranges){if(!merged.isEmpty()&&r.start<=merged.last().end&&(r.start<merged.last().end||r.start==merged.last().start)){auto &last=merged.last();last.end=qMax(last.end,r.end);last.primary|=r.primary;}else merged.append(r);}
+        if(merged.size()<32){
+            clearCursors();all.clear();QList<QTextCursor> cursors;int index=0;
+            for(auto r:merged){QTextCursor c(document());c.setPosition(r.start);c.setPosition(r.end,QTextCursor::KeepAnchor);if(r.primary)index=cursors.size();cursors.append(c);}
+            primary.beginEditBlock();for(int i=cursors.size()-1;i>=0;--i)cursors[i].insertText(value);primary.endEditBlock();
+            primary=cursors.takeAt(index);extra=cursors;setTextCursor(primary);paintCursors();return;
+        }
+        auto original=toPlainText();QString result;int first=merged.first().start,last=merged.last().end,at=first;
+        QList<int> positions;int primaryIndex=0,delta=0;
+        for(auto r:merged){positions.append(r.start+delta+value.size());if(r.primary)primaryIndex=positions.size()-1;delta+=value.size()-(r.end-r.start);}
+        if(merged.size()>=128&&!original.contains(QChar(0))&&!value.contains(QChar(0))){
+            QList<int> offsets;for(auto r:merged){offsets.append(r.start-first);offsets.append(r.end-first);}
+            auto segment=original.mid(first,last-first).toUtf8();auto replacement=value.toUtf8();
+            result=QString::fromUtf8(take(rope_replace_batch(segment.constData(),offsets.constData(),merged.size(),replacement.constData())));
+        }else{
+            result.reserve(last-first+delta);
+            for(auto r:merged){result+=QStringView(original).mid(at,r.start-at);result+=value;at=r.end;}
+        }
+        clearCursors();all.clear();primary=QTextCursor(document());primary.setPosition(first);primary.setPosition(last,QTextCursor::KeepAnchor);
+        if(last-first>262144&&merged.size()>128){int pos=primary.position();primary=QTextCursor();replaceDocument(original.left(first)+result+original.mid(last),pos);}
+        else{primary.beginEditBlock();primary.insertText(result);primary.endEditBlock();}
+        for(int i=0;i<positions.size();++i){QTextCursor c(document());c.setPosition(positions[i]);if(i==primaryIndex)setTextCursor(c);else extra.append(c);}
+        paintCursors();
+    }
+    void deleteAll(bool backwards,bool word){
+        auto all=extra;all.prepend(textCursor());
+        for(auto &c:all)if(!c.hasSelection())c.movePosition(backwards?(word?QTextCursor::PreviousWord:QTextCursor::PreviousCharacter):(word?QTextCursor::NextWord:QTextCursor::NextCharacter),QTextCursor::KeepAnchor);
+        selectMatches(all);insertAll("");
+    }
+    static QString expandReplacement(const QString &value,const QRegularExpressionMatch &match){
+        QString out;
+        for(int i=0;i<value.size();++i){
+            auto ch=value[i];
+            if((ch=='$'||ch=='\\')&&i+1<value.size()&&value[i+1].isDigit()){
+                int j=i+1;while(j<value.size()&&value[j].isDigit())++j;
+                bool ok;int n=value.mid(i+1,j-i-1).toInt(&ok);
+                if(ok&&n<=match.lastCapturedIndex()){out+=match.captured(n);i=j-1;continue;}
+            }
+            out+=ch;
+        }
+        return out;
+    }
+    int replaceAll(const QRegularExpression &re,const QString &value,bool captures){
+        if(isReadOnly())return 0;
+        if(!re.isValid()||re.pattern().isEmpty())return 0;
+        QElapsedTimer phase;phase.start();auto text=toPlainText();auto it=re.globalMatch(text);QString result;result.reserve(text.size());int at=0,count=0;
+        while(it.hasNext()){auto m=it.next();result+=QStringView(text).mid(at,m.capturedStart()-at);result+=captures?expandReplacement(value,m):value;at=m.capturedEnd();++count;}
+        if(!count)return 0;
+        result+=QStringView(text).mid(at);if(qEnvironmentVariableIsSet("MYTED_BENCH"))fprintf(stderr,"regex assembly ms %lld\n",(long long)phase.elapsed());clearCursors();auto c=textCursor();int pos=c.position();
+        if(count>4096&&text.size()>262144){
+            replaceDocument(result,pos);return count;
+        }
+        c.beginEditBlock();c.select(QTextCursor::Document);c.insertText(result);
+        c.endEditBlock();c.setPosition(qMin(pos,int(result.size())));setTextCursor(c);return count;
+    }
+    void clearCursors(){extra.clear();paintCursors();}
+    void suggest() {
+        auto c = textCursor(); c.select(QTextCursor::WordUnderCursor);
+        auto prefix = c.selectedText();
+        auto data = QJsonDocument::fromJson(take(complete(toPlainText().toUtf8().constData(), prefix.toUtf8().constData()))).array();
+        QStringList list; for (auto v : data) list << v.toString();
+        words->setStringList(list); completer->setCompletionPrefix(prefix);
+        if (list.isEmpty()) { completer->popup()->hide(); return; }
+        auto r = cursorRect(); r.setWidth(240); completer->complete(r);
+    }
+protected:
+    void wheelEvent(QWheelEvent *e) override {
+        if(pageScroll&&!(e->modifiers()&Qt::ControlModifier)){
+            auto *bar=verticalScrollBar();bool down=e->angleDelta().y()<0;
+            if((down&&bar->value()==bar->maximum())||(!down&&e->angleDelta().y()>0&&bar->value()==bar->minimum())){pageScroll(down);e->accept();return;}
+        }
+        QPlainTextEdit::wheelEvent(e);
+    }
+    void dragEnterEvent(QDragEnterEvent *e) override {if(e->mimeData()->hasUrls()){e->acceptProposedAction();return;}QPlainTextEdit::dragEnterEvent(e);}
+    void dragMoveEvent(QDragMoveEvent *e) override {if(e->mimeData()->hasUrls()){e->acceptProposedAction();return;}QPlainTextEdit::dragMoveEvent(e);}
+    void dropEvent(QDropEvent *e) override {if(e->mimeData()->hasUrls()&&fileDrop){fileDrop(e->mimeData()->urls());e->acceptProposedAction();return;}QPlainTextEdit::dropEvent(e);}
+    void mousePressEvent(QMouseEvent *e) override {
+        if (e->button()==Qt::LeftButton && (e->modifiers() & (Qt::AltModifier|Qt::ControlModifier))) {
+            auto c=cursorForPosition(e->position().toPoint());
+            if(c.position()!=textCursor().position()) {
+                auto it=std::find_if(extra.begin(),extra.end(),[&](auto x){return x.position()==c.position();});
+                if(it==extra.end())extra.append(c);else extra.erase(it);
+            }
+            paintCursors(); return;
+        }
+        extra.clear(); paintCursors(); QPlainTextEdit::mousePressEvent(e);
+    }
+    void inputMethodEvent(QInputMethodEvent *e) override {
+        if(!extra.isEmpty()&&!e->commitString().isEmpty()&&e->replacementLength()==0&&e->replacementStart()==0){insertAll(e->commitString());e->accept();return;}
+        QPlainTextEdit::inputMethodEvent(e);
+    }
+    void keyPressEvent(QKeyEvent *e) override {
+        if(e->matches(QKeySequence::Undo)){undo();return;}if(e->matches(QKeySequence::Redo)){redo();return;}
+        if (completer->popup()->isVisible() && (e->key()==Qt::Key_Return || e->key()==Qt::Key_Enter || e->key()==Qt::Key_Tab || e->key()==Qt::Key_Escape)) { e->ignore(); return; }
+        if (e->key()==Qt::Key_Escape) { extra.clear(); paintCursors(); return; }
+        if (e->key()==Qt::Key_Space && e->modifiers()==Qt::ControlModifier) { suggest(); return; }
+        if(!extra.isEmpty()) {
+            if(e->matches(QKeySequence::Copy)||e->matches(QKeySequence::Cut)) {
+                auto all=extra;all.append(textCursor());std::sort(all.begin(),all.end(),[](auto a,auto b){return a.selectionStart()<b.selectionStart();});
+                QStringList parts;for(auto c:all)parts<<c.selectedText().replace(QChar::ParagraphSeparator,'\n');
+                QApplication::clipboard()->setText(parts.join('\n'));
+                if(e->matches(QKeySequence::Cut))insertAll("");
+                return;
+            }
+            if(e->matches(QKeySequence::Paste)){auto t=QApplication::clipboard()->text();insertAll(t);return;}
+            auto k=e->key();bool ctrl=e->modifiers()&Qt::ControlModifier;auto mode=e->modifiers()&Qt::ShiftModifier?QTextCursor::KeepAnchor:QTextCursor::MoveAnchor;
+            QTextCursor::MoveOperation move=QTextCursor::NoMove;
+            if(k==Qt::Key_Left)move=ctrl?QTextCursor::PreviousWord:QTextCursor::Left;
+            if(k==Qt::Key_Right)move=ctrl?QTextCursor::NextWord:QTextCursor::Right;
+            if(k==Qt::Key_Up)move=QTextCursor::Up;
+            if(k==Qt::Key_Down)move=QTextCursor::Down;
+            if(k==Qt::Key_Home)move=ctrl?QTextCursor::Start:QTextCursor::StartOfLine;
+            if(k==Qt::Key_End)move=ctrl?QTextCursor::End:QTextCursor::EndOfLine;
+            if(move!=QTextCursor::NoMove){each([&](auto &c){if(c.hasSelection()&&mode==QTextCursor::MoveAnchor&&(k==Qt::Key_Left||k==Qt::Key_Right))c.setPosition(k==Qt::Key_Left?c.selectionStart():c.selectionEnd());else c.movePosition(move,mode);});return;}
+            if(k==Qt::Key_Backspace||k==Qt::Key_Delete||(!ctrl&&!(e->modifiers()&(Qt::AltModifier|Qt::MetaModifier))&&!e->text().isEmpty())){
+                if(k!=Qt::Key_Backspace&&k!=Qt::Key_Delete){insertAll(k==Qt::Key_Return||k==Qt::Key_Enter?QString("\n"):e->text());return;}
+                deleteAll(k==Qt::Key_Backspace,ctrl);return;
+            }
+            clearCursors();
+        }
+        QPlainTextEdit::keyPressEvent(e);
+    }
+};
+
+class MenuBar : public QMenuBar {
+protected:
+    void mousePressEvent(QMouseEvent *e) override {
+        if(e->button()==Qt::LeftButton && !actionAt(e->position().toPoint())) {
+            if(window()->windowHandle()) window()->windowHandle()->startSystemMove();
+            return;
+        }
+        QMenuBar::mousePressEvent(e);
+    }
+    void mouseDoubleClickEvent(QMouseEvent *e) override {
+        if(!actionAt(e->position().toPoint())) {
+            if(window()->isMaximized()) window()->showNormal(); else window()->showMaximized();
+        } else QMenuBar::mouseDoubleClickEvent(e);
+    }
+};
+class Window : public QMainWindow {
+    QStackedWidget *stack = new QStackedWidget;
+    struct Doc { Editor *editor; QString path; QString name; QString encoding; QString newline; QByteArray baseline; qint64 largeSize=0,offset=0,pageEnd=0; QList<qint64> pageHistory={}; QByteArray pageOriginal={}; QDateTime mappedModified={}; };
+    QList<Doc> docs;
+    QTabBar *tabs = new QTabBar;
+    bool altPressed=false;
+    bool menuVisible=false;
+    QString lastFind;
+    bool lastRegex=false,lastCase=false,lastWhole=false;
+    bool systemTitle=false;
+    bool lineNumbers=true;
+    bool wrap=true;
+    int fontSize=10;
+    QWidget *controls=nullptr;
+    QAction *titleAction=nullptr;
+    QAction *numbersAction=nullptr;
+    QLabel *status = new QLabel;
+    QTimer timer;
+    bool dark = true;
+    bool restoring = false;
+    int serial = 1;
+    QHash<Editor*,int> wordCounts;
+    QStringList closedPaths;
+    QJsonArray archived;
+    static constexpr int Keep=1001;
+    QJsonObject snapshot(const Doc &d){if(d.largeSize)return {{"path",d.path},{"name",d.name},{"large",true},{"offset",QString::number(d.offset)},{"dirty",d.editor->document()->isModified()},{"text",d.editor->document()->isModified()?d.editor->toPlainText():QString()},{"original",QString::fromLatin1(d.pageOriginal.toBase64())}};return {{"path",d.path},{"name",d.name},{"text",d.editor->toPlainText()},{"dirty",d.editor->document()->isModified()},{"cursor",d.editor->textCursor().position()},{"encoding",d.encoding},{"newline",d.newline},{"baseline",QString::fromLatin1(d.baseline.toHex())}};}
+    void reopenArchived(int i){auto o=archived.at(i).toObject();archived.removeAt(i);if(o["large"].toBool()){restoreMapped(o);persist();return;}add(o["path"].toString(),o["text"].toString(),o["name"].toString(),o["dirty"].toBool(),o["cursor"].toInt(),o["encoding"].toString("UTF-8"),o["newline"].toString("LF"),QByteArray::fromHex(o["baseline"].toString().toLatin1()));persist();}
+    Doc &current() { return docs[stack->currentIndex()]; }
+    void updateUi() {
+        if (docs.isEmpty()) return;
+        auto &d = current(); auto c = d.editor->textCursor();
+        setWindowTitle(d.name + (d.editor->document()->isModified() ? " *" : "") + " - MyTed");
+        QTextBoundaryFinder boundaries(QTextBoundaryFinder::Grapheme,c.block().text().left(c.positionInBlock()));int col=1;while(boundaries.toNextBoundary()!=-1)++col;
+        status->setText(QString("Ln %1, Col %2   |   %3 words   |   %4").arg(c.blockNumber()+1).arg(col).arg(wordCounts.value(d.editor)).arg(d.encoding)+(c.hasSelection()?QString("   |   %1 selected").arg(c.selectionEnd()-c.selectionStart()):QString())+"   |   "+d.newline);
+        if(d.largeSize)status->setText(QString(d.editor->isReadOnly()?"Read-only | Bytes":"Editing page | Bytes") + QString(" %1–%2 / %3 | Ctrl+PgUp/PgDown") .arg(d.offset).arg(d.pageEnd).arg(d.largeSize));
+
+        for(int i=0;i<docs.size();++i){
+            auto &doc=docs[i];tabs->setTabText(i,doc.name+(doc.editor->document()->isModified()?"  *":""));
+            if(!tabs->tabButton(i,QTabBar::RightSide)){
+                auto *close=new QToolButton;close->setText("x");close->setFixedSize(18,18);close->setAutoRaise(true);
+                tabs->setTabButton(i,QTabBar::RightSide,close);
+                connect(close,&QToolButton::clicked,this,[this,close]{for(int j=0;j<tabs->count();++j)if(tabs->tabButton(j,QTabBar::RightSide)==close){emit tabs->tabCloseRequested(j);break;}});
+            }
+            tabs->setTabToolTip(i,doc.path.isEmpty()?doc.name:doc.path);
+        }
+        QSignalBlocker block(tabs);tabs->setCurrentIndex(stack->currentIndex());
+    }
+    void schedule() { if (!restoring&&!timer.isActive()) timer.start(250); }
+    bool persist() {
+        QJsonArray arr;
+        for(auto &d:docs)arr.append(snapshot(d));
+        auto data = QJsonDocument(QJsonObject{{"documents",arr},{"archived",archived},{"active",stack->currentIndex()},{"dark",dark},{"serial",serial},{"systemTitle",systemTitle},{"lineNumbers",lineNumbers},{"wrap",wrap},{"fontSize",fontSize}}).toJson(QJsonDocument::Compact);
+        bool ok = session_save(data.constData()); if (!ok) status->setText("Recovery save failed"); return ok;
+    }
+    void add(QString path={}, QString text={}, QString name={}, bool dirty=false, int pos=0, QString encoding="UTF-8", QString newline="LF", QByteArray baseline={}) {
+        auto *e = new Editor;e->fileDrop=[this](const QList<QUrl>& urls){for(auto url:urls)if(url.isLocalFile()&&QFileInfo(url.toLocalFile()).isFile())openPath(url.toLocalFile());}; e->highlight->path=path; e->highlight->dark=dark;
+        e->setPlainText(text); e->document()->setModified(dirty);
+        auto c=e->textCursor(); c.setPosition(qBound(0,pos,e->document()->characterCount()-1)); e->setTextCursor(c);
+        if (name.isEmpty()) name=path.isEmpty()?QString("Untitled %1").arg(serial++):QFileInfo(path).fileName();
+        e->setLineWrapMode(wrap?QPlainTextEdit::WidgetWidth:QPlainTextEdit::NoWrap);auto font=e->font();font.setPointSize(fontSize);e->setFont(font);e->showNumbers(lineNumbers);docs.append({e,path,name,encoding,newline,baseline}); stack->addWidget(e); {QSignalBlocker block(tabs);tabs->addTab(name);} stack->setCurrentWidget(e);
+        auto count=[this,e]{int n=0;bool inWord=false;for(auto ch:e->toPlainText()){if(ch.isSpace())inWord=false;else if(!inWord){++n;inWord=true;}}wordCounts[e]=n;};count();
+        auto *countTimer=new QTimer(e);countTimer->setSingleShot(true);connect(countTimer,&QTimer::timeout,e,[this,e,count]{if(!wordCounts.contains(e))return;count();updateUi();});
+        connect(e,&QPlainTextEdit::textChanged,this,[this,countTimer]{countTimer->start(150);updateUi();schedule();});
+        connect(e,&QPlainTextEdit::cursorPositionChanged,this,[this]{updateUi();schedule();});
+        e->setFocus(); updateUi(); schedule();
+    }
+    void open() {openPath(QFileDialog::getOpenFileName(this,"Open text file"));}
+    static constexpr qint64 pageBytes=256*1024,largeThreshold=32*1024*1024;
+    bool loadPage(Doc &d,qint64 offset){
+        if(d.editor->document()->isModified()){status->setText("Save or discard page edits before navigating");return false;}
+        QFile f(d.path);if(!f.open(QIODevice::ReadOnly))return false;
+        d.largeSize=f.size();offset=qBound(qint64(0),offset,qMax(qint64(0),d.largeSize-1));if(!f.seek(offset))return false;
+        auto start=qMax(qint64(0),offset-3);auto length=qMin(pageBytes+6,d.largeSize-start);
+        auto *mapped=f.map(start,length);if(!mapped)return false;
+        qint64 a=offset-start,b=qMin(length,a+pageBytes);
+        while(a>0&&(mapped[a]&0xc0)==0x80)--a;
+        while(b<length&&(mapped[b]&0xc0)==0x80)++b;
+        QByteArray bytes(reinterpret_cast<const char*>(mapped+a),b-a);f.unmap(mapped);
+        offset=start+a;d.pageEnd=start+b;d.pageOriginal=bytes;d.mappedModified=QFileInfo(d.path).lastModified();
+        d.offset=offset;d.editor->clearCursors();d.editor->setPlainText(QString::fromUtf8(bytes));d.editor->document()->setModified(false);d.editor->setReadOnly(true);updateUi();schedule();return true;
+    }
+    void openLarge(QString path,qint64 offset=0){
+        add(path,{},QFileInfo(path).fileName(),false,0,"Paged UTF-8","Read-only");
+        auto &d=current();d.largeSize=QFileInfo(path).size();d.editor->setReadOnly(true);auto *editor=d.editor;editor->pageScroll=[this,editor](bool down){for(auto &doc:docs)if(doc.editor==editor){if(down&&doc.pageEnd<doc.largeSize){doc.pageHistory.append(doc.offset);loadPage(doc,doc.pageEnd);}else if(!down&&doc.offset>0){loadPage(doc,doc.pageHistory.isEmpty()?qMax(qint64(0),doc.offset-pageBytes):doc.pageHistory.takeLast());editor->verticalScrollBar()->setValue(editor->verticalScrollBar()->maximum());}break;}};if(!loadPage(d,offset))status->setText("Unable to read large file");
+    }
+    void openPath(QString path) {
+        if(path.isEmpty())return;
+        auto canonical=QFileInfo(path).canonicalFilePath();if(!canonical.isEmpty())path=canonical;
+        for(int i=0;i<docs.size();++i) if(docs[i].path==path){stack->setCurrentIndex(i);updateUi();schedule();return;}
+        for(int i=0;i<archived.size();++i)if(archived.at(i).toObject()["path"].toString()==path){reopenArchived(i);return;}
+        QFile f(path); if(!f.open(QIODevice::ReadOnly)){QMessageBox::warning(this,"Open",f.errorString());return;}
+        if(f.size()>largeThreshold){f.close();openLarge(path);return;}
+        auto bytes=f.readAll();QString text,encoding,newline;
+        if(f.error()!=QFileDevice::NoError||!decodeText(bytes,text,encoding,newline)){QMessageBox::warning(this,"Open","Invalid Unicode, binary data or unsupported file encoding. File was not opened.");return;}
+        add(path,text,{},false,0,encoding,newline,QCryptographicHash::hash(bytes,QCryptographicHash::Sha256));
+    }
+    bool saveMapped(Doc &d){
+        if(!d.editor->document()->isModified())return true;
+        QFile source(d.path);if(!source.open(QIODevice::ReadOnly)||source.size()!=d.largeSize||QFileInfo(d.path).lastModified()!=d.mappedModified||!source.seek(d.offset)||source.read(d.pageOriginal.size())!=d.pageOriginal){status->setText("File changed on disk; page not saved");return false;}
+        QSaveFile target(d.path);if(!target.open(QIODevice::WriteOnly)||!source.seek(0))return false;
+        auto copy=[&](qint64 count){while(count>0){auto data=source.read(qMin(count,qint64(1024*1024)));if(data.isEmpty())return false;
+            if(std::all_of(data.cbegin(),data.cend(),[](char c){return c==0;})){if(!target.seek(target.pos()+data.size()))return false;}
+            else if(target.write(data)!=data.size())return false;
+            count-=data.size();}return true;};
+        auto replacement=encodeText(d.editor->toPlainText(),"UTF-8",d.newline);
+        if(!copy(d.offset)||target.write(replacement)!=replacement.size()||!source.seek(d.pageEnd)||!copy(d.largeSize-d.pageEnd)||!target.resize(d.largeSize-d.pageOriginal.size()+replacement.size())||QFileInfo(d.path).lastModified()!=d.mappedModified||!target.commit()){status->setText("Large file save failed");return false;}
+        d.editor->markSaved();d.editor->setReadOnly(true);d.largeSize=QFileInfo(d.path).size();d.pageEnd=d.offset+replacement.size();d.pageOriginal=replacement;d.mappedModified=QFileInfo(d.path).lastModified();persist();updateUi();return true;
+    }
+    void restoreMapped(const QJsonObject &o){
+        auto path=o["path"].toString();
+        if(QFileInfo(path).isFile()){
+            openLarge(path,o["offset"].toString().toLongLong());auto &d=current();
+            if(!o["dirty"].toBool())return;
+            if(d.pageOriginal==QByteArray::fromBase64(o["original"].toString().toLatin1())&&enablePageEdit(d)){d.editor->setPlainText(o["text"].toString());d.editor->document()->setModified(true);return;}
+        }
+        if(o["dirty"].toBool())add({},o["text"].toString(),o["name"].toString()+" (recovered page)",true);
+    }
+    bool enablePageEdit(Doc &d){
+        if(!d.largeSize)return false;
+        QString decoded,encoding,newline;if(!decodeText(d.pageOriginal,decoded,encoding,newline)||encoding!="UTF-8"||newline=="Mixed"||decoded.toUtf8()!=d.pageOriginal||QString(decoded).replace("\r\n","\n").replace('\r','\n')!=d.editor->toPlainText()){status->setText("Page editing requires valid UTF-8 and consistent line endings");return false;}
+        d.newline=newline;d.editor->setReadOnly(false);updateUi();return true;
+    }
+    bool save(bool as=false) {
+        auto &d=current();if(d.largeSize){if(as){status->setText("Save As is unavailable for mapped files");return false;}return saveMapped(d);} auto path=d.path;
+        if(as||path.isEmpty()) path=QFileDialog::getSaveFileName(this,"Save text file",path);
+        if(path.isEmpty()) return false;
+        auto canonical=QFileInfo(path).canonicalFilePath();if(!canonical.isEmpty())path=canonical;else path=QFileInfo(path).absoluteFilePath();
+        for(auto &other:docs)if(&other!=&d&&!other.path.isEmpty()&&QFileInfo(other.path).absoluteFilePath()==QFileInfo(path).absoluteFilePath()){QMessageBox::warning(this,"Save","This file is already open in another tab.");return false;}
+        if(path==d.path&&fingerprint(path)!=d.baseline){
+            if(QMessageBox::warning(this,"File changed","The file on disk has changed or was removed. Overwrite it with this document?",QMessageBox::Yes|QMessageBox::Cancel,QMessageBox::Cancel)!=QMessageBox::Yes)return false;
+        }
+        if(d.newline=="Mixed"){
+            if(!d.editor->document()->isModified()&&path==d.path)return true;
+            if(QMessageBox::question(this,"Mixed line endings","Normalize mixed line endings to LF when saving?",QMessageBox::Yes|QMessageBox::Cancel,QMessageBox::Cancel)!=QMessageBox::Yes)return false;
+        }
+        QSaveFile f(path);auto bytes=encodeText(d.editor->toPlainText(),d.encoding,d.newline);
+        if(!f.open(QIODevice::WriteOnly)||f.write(bytes)!=bytes.size()||!f.commit()){QMessageBox::warning(this,"Save",f.errorString());return false;}
+        if(d.newline=="Mixed")d.newline="LF";
+        d.baseline=QCryptographicHash::hash(bytes,QCryptographicHash::Sha256);d.path=path;d.name=QFileInfo(path).fileName();d.editor->highlight->path=path;d.editor->highlight->rehighlight();d.editor->markSaved();updateUi();persist();return true;
+    }
+    int confirmClose(bool preview=false,int testAnswer=0) {
+        QDialog dialog(this);dialog.setWindowTitle("Close document");dialog.setWindowFlags(Qt::Dialog|Qt::FramelessWindowHint);
+        auto *layout=new QVBoxLayout(&dialog);layout->setContentsMargins(14,12,14,12);layout->setSpacing(9);
+        auto *label=new QLabel("Save changes before closing?");layout->addWidget(label);
+        auto *name=new QLabel(current().name);name->setTextFormat(Qt::PlainText);name->setMaximumWidth(300);name->setWordWrap(false);name->setText(name->fontMetrics().elidedText(current().name,Qt::ElideMiddle,290));layout->addWidget(name);
+        auto *row=new QHBoxLayout;row->setSpacing(6);row->addStretch();
+        for(auto pair:{std::pair{"Cancel",int(QMessageBox::Cancel)},std::pair{"Discard",int(QMessageBox::Discard)},std::pair{"Keep",Keep},std::pair{"Save",int(QMessageBox::Save)}}){
+            auto *button=new QPushButton(pair.first);button->setFixedSize(76,28);row->addWidget(button);
+            if(pair.second==QMessageBox::Save)button->setDefault(true);
+            if(testAnswer==pair.second)QTimer::singleShot(0,button,&QPushButton::click);
+            connect(button,&QPushButton::clicked,&dialog,[&dialog,pair]{dialog.done(pair.second);});
+        }
+        layout->addLayout(row);dialog.setFixedWidth(360);dialog.adjustSize();dialog.setFixedHeight(dialog.sizeHint().height());
+        if(preview){dialog.show();QApplication::processEvents();dialog.grab().save(qEnvironmentVariable("MYTED_DIALOG_SCREENSHOT"));return dialog.width()==360&&dialog.height()<160?1:0;}
+        return dialog.exec();
+    }
+    void closeDoc(int testAnswer=0) {
+        bool keep=current().path.isEmpty();
+        if(!keep&&current().editor->document()->isModified()){
+            auto answer=confirmClose(false,testAnswer);
+            if(answer!=Keep&&answer!=QMessageBox::Save&&answer!=QMessageBox::Discard)return;
+            if(answer==QMessageBox::Save&&!save())return;
+            keep=answer==Keep;
+        }
+        if(keep){archived.append(snapshot(current()));if(!persist()){archived.removeLast();return;}}
+        int i=stack->currentIndex(); auto d=docs.takeAt(i);if(!d.path.isEmpty()){closedPaths.removeAll(d.path);closedPaths.append(d.path);if(closedPaths.size()>20)closedPaths.removeFirst();} stack->removeWidget(d.editor);{QSignalBlocker block(tabs);tabs->removeTab(i);}wordCounts.remove(d.editor);d.editor->deleteLater();
+        if(docs.isEmpty()) add();
+        updateUi();persist();
+    }
+    QRegularExpression searchPattern(QString text,bool regex,bool sensitive,bool whole){
+        auto p=regex?text:QRegularExpression::escape(text);if(whole&&!p.isEmpty())p="\\b(?:"+p+")\\b";
+        return QRegularExpression(p,QRegularExpression::UseUnicodePropertiesOption|QRegularExpression::MultilineOption|(sensitive?QRegularExpression::NoPatternOption:QRegularExpression::CaseInsensitiveOption));
+    }
+    bool findLarge(const QString &needle,bool /*sensitive*/){
+        auto &d=current();if(!d.largeSize||needle.isEmpty())return false;
+        QFile f(d.path);if(!f.open(QIODevice::ReadOnly))return false;
+        auto query=needle.toUtf8();if(query.size()>pageBytes)return false;
+        auto c=d.editor->textCursor();qint64 origin=d.offset+d.editor->toPlainText().left(c.selectionEnd()).toUtf8().size();
+        QProgressDialog progress("Searching large file...","Cancel",0,100,this);progress.setWindowModality(Qt::ApplicationModal);progress.setMinimumDuration(400);
+        constexpr qint64 chunk=8*1024*1024;
+        for(int pass=0;pass<2;++pass){
+            qint64 end=pass?origin:f.size();
+            for(qint64 at=pass?0:origin;at<end;at+=chunk){
+                qint64 length=qMin(chunk+query.size()-1,f.size()-at);auto *map=f.map(at,length);if(!map)return false;
+                QByteArray view=QByteArray::fromRawData(reinterpret_cast<const char*>(map),length);
+                qsizetype found=view.indexOf(query);f.unmap(map);
+                if(found>=0&&at+found<end){if(!loadPage(d,at+found))return false;auto cursor=d.editor->textCursor();cursor.setPosition(0);cursor.setPosition(qMin(int(needle.size()),d.editor->document()->characterCount()-1),QTextCursor::KeepAnchor);d.editor->setTextCursor(cursor);return true;}
+                progress.setValue(int(100.0*at/f.size()));QApplication::processEvents();if(progress.wasCanceled())return false;
+            }
+        }
+        return false;
+    }
+    void findAgain(bool backwards){
+        if(lastFind.isEmpty()){findReplace();return;}
+        if(current().largeSize&&!lastRegex&&!lastWhole&&!backwards){if(!findLarge(lastFind,lastCase))status->setText("No further match");return;}
+        auto *e=current().editor;auto re=searchPattern(lastFind,lastRegex,lastCase,lastWhole);if(!re.isValid())return;
+        auto text=e->toPlainText();auto it=re.globalMatch(text);auto cursor=e->textCursor();int start=-1,end=-1,first=-1,firstEnd=-1,last=-1,lastEnd=-1;
+        while(it.hasNext()){auto m=it.next();int a=m.capturedStart(),b=m.capturedEnd();if(first<0){first=a;firstEnd=b;}last=a;lastEnd=b;
+            if(backwards){if(b<=cursor.selectionStart()&&!(a==b&&a==cursor.position())){start=a;end=b;}}
+            else if(start<0&&a>=cursor.selectionEnd()&&!(a==b&&a==cursor.position())){start=a;end=b;}
+        }
+        if(start<0){start=backwards?last:first;end=backwards?lastEnd:firstEnd;}
+        if(start<0)return;
+        e->clearCursors();cursor.setPosition(start);cursor.setPosition(end,QTextCursor::KeepAnchor);e->setTextCursor(cursor);
+    }
+    void findReplace() {
+        if(current().largeSize){bool ok;auto query=QInputDialog::getText(this,"Search mapped file","Find literal text (case-sensitive)",QLineEdit::Normal,lastFind,&ok);if(ok&&!query.isEmpty()){lastFind=query;lastCase=true;lastRegex=false;lastWhole=false;if(!findLarge(query,true))status->setText("No match or search cancelled");}return;}
+        QDialog dialog(this); dialog.setWindowTitle("Find and replace"); dialog.setWindowFlags(Qt::Dialog|Qt::FramelessWindowHint);auto *layout=new QFormLayout(&dialog);layout->setContentsMargins(10,8,10,8);layout->setSpacing(5);
+        auto *find=new QLineEdit, *replace=new QLineEdit; auto *message=new QLabel;
+        auto *regex=new QCheckBox("Regex"),*sensitive=new QCheckBox("Match case"),*whole=new QCheckBox("Whole word");
+        auto *options=new QHBoxLayout;options->addWidget(regex);options->addWidget(sensitive);options->addWidget(whole);
+        layout->addRow("Find",find);layout->addRow("Replace",replace);layout->addRow(options);
+        auto *buttons=new QHBoxLayout;buttons->setSpacing(4); auto *next=new QPushButton("Next"),*prev=new QPushButton("Previous"),*one=new QPushButton("Replace"),*all=new QPushButton("Replace all"),*select=new QPushButton("Select all");
+        for(auto *b:{prev,next,one,all,select})buttons->addWidget(b);
+        layout->addRow(buttons);layout->addRow(message);dialog.setFixedWidth(490);
+        auto *e=current().editor; find->setText(e->textCursor().hasSelection()?e->textCursor().selectedText():lastFind);regex->setChecked(lastRegex);sensitive->setChecked(lastCase);whole->setChecked(lastWhole);
+        auto pattern=[=]{return searchPattern(find->text(),regex->isChecked(),sensitive->isChecked(),whole->isChecked());};
+        auto get=[=]{auto re=pattern();if(!re.isValid()){message->setText(re.errorString());return QList<QTextCursor>{};}auto result=e->matches(re);message->setText(QString("%1 matches").arg(result.size()));return result;};
+        auto search=[=](bool backwards=false){auto result=get();if(result.isEmpty())return false;auto c=e->textCursor();e->clearCursors();if(backwards){for(auto it=result.crbegin();it!=result.crend();++it)if(it->selectionEnd()<=c.selectionStart()){e->setTextCursor(*it);return true;}e->setTextCursor(result.last());}else{for(auto m:result)if(m.selectionStart()>=c.selectionEnd()){e->setTextCursor(m);return true;}e->setTextCursor(result.first());}return true;};
+        auto count=[=]{auto re=pattern();if(!re.isValid()){message->setText(re.errorString());return;}int n=0;if(!re.pattern().isEmpty()){auto text=e->toPlainText();auto it=re.globalMatch(text);while(it.hasNext()){it.next();++n;}}message->setText(QString("%1 matches").arg(n));};
+        auto *searchTimer=new QTimer(&dialog);searchTimer->setSingleShot(true);connect(searchTimer,&QTimer::timeout,&dialog,count);connect(find,&QLineEdit::textChanged,&dialog,[=]{searchTimer->start(100);});
+        for(auto *box:{regex,sensitive,whole})connect(box,&QCheckBox::toggled,&dialog,[=]{count();});
+        connect(next,&QPushButton::clicked,&dialog,[=]{search();});
+        connect(prev,&QPushButton::clicked,&dialog,[=]{search(true);});
+        connect(find,&QLineEdit::returnPressed,&dialog,[=]{search();});
+        auto replacement=[=](QTextCursor c){auto value=replace->text();if(regex->isChecked()){auto m=pattern().match(e->toPlainText(),c.selectionStart());if(m.hasMatch()&&m.capturedStart()==c.selectionStart())return Editor::expandReplacement(value,m);}return value;};
+        connect(one,&QPushButton::clicked,&dialog,[=]{auto result=get();auto c=e->textCursor();if(e->isReadOnly())return;if(!result.contains(c)){if(!search())return;c=e->textCursor();}c.insertText(replacement(c));e->setTextCursor(c);search();});
+        connect(all,&QPushButton::clicked,&dialog,[=]{int n=e->replaceAll(pattern(),replace->text(),regex->isChecked());message->setText(QString("%1 replaced").arg(n));});
+        connect(select,&QPushButton::clicked,&dialog,[&]{auto result=get();if(result.isEmpty())return;e->selectMatches(result);dialog.accept();});
+        auto *selectShortcut=new QShortcut(QKeySequence("Alt+Enter"),&dialog);connect(selectShortcut,&QShortcut::activated,select,&QPushButton::click);
+        count();find->setFocus();find->selectAll();dialog.exec();lastFind=find->text();lastRegex=regex->isChecked();lastCase=sensitive->isChecked();lastWhole=whole->isChecked();e->setFocus();
+    }
+    void theme() {
+        qApp->setStyle("Fusion");
+        qApp->setStyleSheet(dark ? "QWidget{background:#292e34;color:#d9dce2} QPlainTextEdit{background:#303841;color:#d9dce2;selection-background-color:#526a80;padding:0px} #tabStrip{background:#454d57} QTabBar::tab{background:#454d57;color:#bac2cb;padding:4px 12px;min-width:90px;max-width:220px;height:18px;border-right:1px solid #59616b} QTabBar{background:#454d57} QTabBar::tab:selected{background:#303841;color:#f0f2f5} QTabBar::tab:hover{background:#505a65} QToolButton{border:0;background:transparent} QToolButton:hover{background:#59616b} QMenuBar{background:#202226;padding:2px} QMenuBar::item{padding:4px 9px} QMenuBar::item:selected,QMenu::item:selected{background:#383d46} QMenu{border:1px solid #41454c} QStatusBar{background:#202226;color:#9299a6;font-size:11px} QLineEdit{background:#191b1f;border:1px solid #515763;padding:5px} QPushButton{background:#353a42;padding:6px;border:1px solid #515763}" : "QPlainTextEdit{background:#ffffff;color:#26282c;padding:0px} #tabStrip{background:#e1e4e8} QTabBar::tab{background:#e1e4e8;padding:4px 12px;min-width:90px;max-width:220px;height:18px;border-right:1px solid #c8cdd3} QTabBar::tab:selected{background:#ffffff} QMenuBar::item{padding:4px 9px} QStatusBar{font-size:11px;color:#666}");
+        for(auto &d:docs){d.editor->highlight->dark=dark;d.editor->highlight->rehighlight();d.editor->refreshGutter();}
+    }
+public:
+    Window() {
+        setWindowFlag(Qt::FramelessWindowHint);
+        setMenuBar(new MenuBar);
+        controls=new QWidget;auto *row=new QHBoxLayout(controls);row->setContentsMargins(0,0,0,0);row->setSpacing(0);
+        for(auto label:{"-","[]","x"}) {
+            auto *b=new QToolButton; b->setText(label);b->setAutoRaise(true);b->setFixedSize(32,26);row->addWidget(b);
+            connect(b,&QToolButton::clicked,this,[this,label]{if(QString(label)=="-")showMinimized();else if(QString(label)=="x")close();else if(isMaximized())showNormal();else showMaximized();});
+        }
+        auto *body=new QWidget;auto *layout=new QVBoxLayout(body);layout->setContentsMargins(0,0,0,0);layout->setSpacing(0);
+        auto *strip=new QWidget;strip->setObjectName("tabStrip");auto *bar=new QHBoxLayout(strip);bar->setContentsMargins(0,0,0,0);bar->setSpacing(0);
+        tabs->setMovable(true);tabs->setExpanding(false);tabs->setElideMode(Qt::ElideRight);tabs->setUsesScrollButtons(true);tabs->setTabsClosable(false);tabs->setDrawBase(false);
+        bar->addWidget(tabs,1);auto *plus=new QToolButton;plus->setText("+");plus->setAutoRaise(true);plus->setFixedSize(28,26);bar->addWidget(plus);bar->addWidget(controls);
+        layout->addWidget(strip);layout->addWidget(stack,1);
+        connect(plus,&QToolButton::clicked,this,[this]{add();});
+        connect(tabs,&QTabBar::tabMoved,this,[this](int from,int to){
+            auto *active=stack->currentWidget();auto d=docs.takeAt(from);docs.insert(to,d);QSignalBlocker block(stack);stack->removeWidget(d.editor);stack->insertWidget(to,d.editor);stack->setCurrentWidget(active);updateUi();schedule();
+        });
+        setAcceptDrops(true);
+        connect(tabs,&QTabBar::currentChanged,this,[this](int i){if(i<0||i>=docs.size())return;stack->setCurrentIndex(i);current().editor->setFocus();updateUi();schedule();});
+        connect(tabs,&QTabBar::tabCloseRequested,this,[this](int i){if(i<0||i>=docs.size())return;stack->setCurrentIndex(i);updateUi();closeDoc();});
+        strip->installEventFilter(this);tabs->installEventFilter(this);qApp->installEventFilter(this);
+        resize(900,650);setCentralWidget(body);statusBar()->setSizeGripEnabled(true);statusBar()->addPermanentWidget(status);statusBar()->setFixedHeight(20);
+        auto *file=menuBar()->addMenu("File");auto *edit=menuBar()->addMenu("Edit");auto *view=menuBar()->addMenu("View");
+        auto action=[this](QMenu *m,QString name,QKeySequence key,auto fn){auto *a=m->addAction(name);a->setShortcut(key);addAction(a);connect(a,&QAction::triggered,this,fn);};
+        action(file,"New",QKeySequence::New,[this]{add();});action(file,"Open...",QKeySequence::Open,[this]{open();});action(file,"Save",QKeySequence::Save,[this]{save();});action(file,"Save as...",QKeySequence::SaveAs,[this]{save(true);});action(file,"Close document",QKeySequence::Close,[this]{closeDoc();});
+        action(view,"Edit mapped page",QKeySequence("Ctrl+Shift+E"),[this]{enablePageEdit(current());});
+        action(view,"Next file page",QKeySequence("Ctrl+PgDown"),[this]{auto &d=current();if(d.largeSize&&d.pageEnd<d.largeSize){d.pageHistory.append(d.offset);loadPage(d,d.pageEnd);}});
+        action(view,"Previous file page",QKeySequence("Ctrl+PgUp"),[this]{auto &d=current();if(d.largeSize)loadPage(d,d.pageHistory.isEmpty()?qMax(qint64(0),d.offset-pageBytes):d.pageHistory.takeLast());});
+        action(view,"Go to byte offset",QKeySequence("Ctrl+Shift+G"),[this]{auto &d=current();if(!d.largeSize)return;bool ok;auto value=QInputDialog::getText(this,"Go to byte","Byte offset",QLineEdit::Normal,QString::number(d.offset),&ok);if(ok){bool valid;auto n=value.toLongLong(&valid);if(valid)loadPage(d,n);}});
+        action(file,"Save all",QKeySequence("Ctrl+Alt+S"),[this]{auto *active=stack->currentWidget();for(int i=0;i<docs.size();++i){if(!docs[i].editor->document()->isModified())continue;stack->setCurrentIndex(i);updateUi();if(!save())break;}stack->setCurrentWidget(active);updateUi();schedule();});
+        action(file,"Recover closed buffers...",QKeySequence("Ctrl+Shift+O"),[this]{QStringList names;for(auto v:archived)names<<v.toObject()["name"].toString();if(names.isEmpty())return;QDialog dialog(this);dialog.setWindowTitle("Closed buffers");auto *layout=new QVBoxLayout(&dialog);auto *list=new QListWidget;list->addItems(names);layout->addWidget(list);auto *open=new QPushButton("Reopen");layout->addWidget(open);connect(open,&QPushButton::clicked,&dialog,&QDialog::accept);connect(list,&QListWidget::itemDoubleClicked,&dialog,&QDialog::accept);if(dialog.exec()==QDialog::Accepted&&list->currentRow()>=0)reopenArchived(list->currentRow());});
+        action(file,"Reopen closed file",QKeySequence("Ctrl+Shift+T"),[this]{if(!archived.isEmpty())reopenArchived(archived.size()-1);else if(!closedPaths.isEmpty())openPath(closedPaths.takeLast());});
+        action(view,"Reset zoom",QKeySequence("Ctrl+0"),[this]{fontSize=10;for(auto &d:docs){auto f=d.editor->font();f.setPointSize(fontSize);d.editor->setFont(f);d.editor->showNumbers(lineNumbers);}persist();});
+        action(edit,"Undo",QKeySequence::Undo,[this]{current().editor->clearCursors();current().editor->undo();});action(edit,"Redo",QKeySequence::Redo,[this]{current().editor->clearCursors();current().editor->redo();});action(edit,"Find / replace",QKeySequence::Find,[this]{findReplace();});action(edit,"Add next occurrence",QKeySequence("Ctrl+D"),[this]{current().editor->addNext();});action(edit,"Suggest word",QKeySequence("Ctrl+Space"),[this]{current().editor->suggest();});
+        action(edit,"Find next",QKeySequence("F3"),[this]{findAgain(false);});
+        action(edit,"Find previous",QKeySequence("Shift+F3"),[this]{findAgain(true);});
+        action(edit,"Add cursor above",QKeySequence("Ctrl+Alt+Up"),[this]{current().editor->addVertical(false);});
+        action(edit,"Add cursor below",QKeySequence("Ctrl+Alt+Down"),[this]{current().editor->addVertical(true);});
+        action(edit,"Split selection into lines",QKeySequence("Ctrl+Shift+L"),[this]{current().editor->splitLines();});
+        action(edit,"Select line",QKeySequence("Ctrl+L"),[this]{current().editor->selectLine();});
+        action(edit,"Duplicate line or selection",QKeySequence("Ctrl+Shift+D"),[this]{current().editor->duplicate();});
+        action(view,"Zoom in",QKeySequence("Ctrl++"),[this]{fontSize=qMin(40,fontSize+1);for(auto &d:docs){auto f=d.editor->font();f.setPointSize(fontSize);d.editor->setFont(f);d.editor->showNumbers(lineNumbers);}persist();});
+        action(view,"Zoom out",QKeySequence("Ctrl+-"),[this]{fontSize=qMax(7,fontSize-1);for(auto &d:docs){auto f=d.editor->font();f.setPointSize(fontSize);d.editor->setFont(f);d.editor->showNumbers(lineNumbers);}persist();});
+        action(edit,"Select all occurrences",QKeySequence("Alt+F3"),[this]{current().editor->selectOccurrences();});
+        action(edit,"Replace",QKeySequence("Ctrl+H"),[this]{findReplace();});
+        action(edit,"Go to line",QKeySequence("Ctrl+G"),[this]{bool ok;int n=QInputDialog::getInt(this,"Go to line","Line",current().editor->textCursor().blockNumber()+1,1,current().editor->document()->blockCount(),1,&ok);if(ok){current().editor->clearCursors();current().editor->setTextCursor(QTextCursor(current().editor->document()->findBlockByNumber(n-1)));}});
+        action(edit,"Select all",QKeySequence::SelectAll,[this]{current().editor->clearCursors();current().editor->selectAll();});
+        action(file,"Next document",QKeySequence("Ctrl+Tab"),[this]{stack->setCurrentIndex((stack->currentIndex()+1)%docs.size());current().editor->setFocus();updateUi();schedule();});
+        action(file,"Previous document",QKeySequence("Ctrl+Shift+Tab"),[this]{stack->setCurrentIndex((stack->currentIndex()+docs.size()-1)%docs.size());current().editor->setFocus();updateUi();schedule();});
+        action(view,"Toggle theme",QKeySequence(),[this]{dark=!dark;theme();persist();});action(view,"Toggle wrap",QKeySequence(),[this]{wrap=!wrap;for(auto &d:docs)d.editor->setLineWrapMode(wrap?QPlainTextEdit::WidgetWidth:QPlainTextEdit::NoWrap);persist();});
+        titleAction=view->addAction("System title bar");titleAction->setCheckable(true);
+        connect(titleAction,&QAction::toggled,this,[this](bool enabled){systemTitle=enabled;auto state=windowState();setWindowFlag(Qt::FramelessWindowHint,!enabled);controls->setVisible(!enabled);show();setWindowState(state);persist();});
+        numbersAction=view->addAction("Line numbers");numbersAction->setCheckable(true);
+        connect(numbersAction,&QAction::toggled,this,[this](bool enabled){lineNumbers=enabled;for(auto &d:docs)d.editor->showNumbers(enabled);persist();});
+        timer.setSingleShot(true);connect(&timer,&QTimer::timeout,this,[this]{persist();});
+        restoring=true;auto root=QJsonDocument::fromJson(take(session_load())).object();archived=root.value("archived").toArray();dark=root.value("dark").toBool(true);serial=root.value("serial").toInt(1);systemTitle=root.value("systemTitle").toBool(false);lineNumbers=root.value("lineNumbers").toBool(true);wrap=root.value("wrap").toBool(true);fontSize=qBound(7,root.value("fontSize").toInt(10),40);{QSignalBlocker a(titleAction),b(numbersAction);titleAction->setChecked(systemTitle);numbersAction->setChecked(lineNumbers);}setWindowFlag(Qt::FramelessWindowHint,!systemTitle);controls->setVisible(!systemTitle);
+        for(auto v:root.value("documents").toArray()){
+            auto o=v.toObject();if(o["large"].toBool()){restoreMapped(o);continue;}auto path=o["path"].toString(),text=o["text"].toString(),encoding=o["encoding"].toString("UTF-8"),newline=o["newline"].toString("LF");
+            auto baseline=QByteArray::fromHex(o["baseline"].toString().toLatin1());bool dirty=o["dirty"].toBool();
+            if(!dirty&&!path.isEmpty()){
+                QFile f(path);if(f.open(QIODevice::ReadOnly)){auto bytes=f.readAll();auto hash=QCryptographicHash::hash(bytes,QCryptographicHash::Sha256);
+                    if(hash!=baseline){QString fresh,enc,nl;if(f.error()==QFileDevice::NoError&&decodeText(bytes,fresh,enc,nl)){text=fresh;encoding=enc;newline=nl;baseline=hash;}}
+                }
+            }
+            add(path,text,o["name"].toString(),dirty,o["cursor"].toInt(),encoding,newline,baseline);
+        }
+        if(docs.isEmpty()) add();
+        stack->setCurrentIndex(qBound(0,root.value("active").toInt(),int(docs.size())-1));restoring=false;theme();updateUi();menuBar()->hide();
+    }
+protected:
+    void dragEnterEvent(QDragEnterEvent *e) override {if(e->mimeData()->hasUrls())e->acceptProposedAction();}
+    void dropEvent(QDropEvent *e) override {for(auto url:e->mimeData()->urls())if(url.isLocalFile()&&QFileInfo(url.toLocalFile()).isFile())openPath(url.toLocalFile());e->acceptProposedAction();}
+    bool eventFilter(QObject *obj,QEvent *event) override {
+        if(QApplication::activeModalWidget())return QMainWindow::eventFilter(obj,event);
+        if(event->type()==QEvent::KeyPress){
+            auto *key=static_cast<QKeyEvent*>(event);
+            if(key->key()==Qt::Key_Alt&&!key->isAutoRepeat()){altPressed=true;return true;}
+            else if(key->key()!=Qt::Key_Alt)altPressed=false;
+        }else if(event->type()==QEvent::KeyRelease){
+            auto *key=static_cast<QKeyEvent*>(event);
+            if(key->key()==Qt::Key_Alt&&altPressed&&!key->isAutoRepeat()&&isActiveWindow()){
+                altPressed=false;menuVisible=!menuVisible;menuBar()->setVisible(menuVisible);current().editor->setFocus();return true;
+            }
+        }else if(event->type()==QEvent::MouseButtonPress){
+            altPressed=false;
+            if(obj==tabs){auto *mouse=static_cast<QMouseEvent*>(event);int index=tabs->tabAt(mouse->position().toPoint());if(index>=0&&mouse->button()==Qt::MiddleButton){emit tabs->tabCloseRequested(index);return true;}}
+            if(obj==tabs&&!systemTitle){auto *mouse=static_cast<QMouseEvent*>(event);if(tabs->tabAt(mouse->position().toPoint())<0&&mouse->button()==Qt::LeftButton&&windowHandle()){windowHandle()->startSystemMove();return true;}}
+        }
+        return QMainWindow::eventFilter(obj,event);
+    }
+public:
+    bool dialogSmoke(){show();return confirmClose(true)==1;}
+    void crashFixture(){add({},QString::fromUtf8("unsaved recovery fixture"),"Crash draft",true);show();}
+    bool refreshFixture(){for(auto &d:docs)if(d.name=="refresh.txt"&&d.editor->toPlainText()=="new disk text"&&!d.editor->document()->isModified())return true;return false;}
+    bool recoveryFixture(){for(auto &d:docs)if(d.name=="Crash draft"&&d.editor->toPlainText()=="unsaved recovery fixture"&&d.editor->document()->isModified())return true;return false;}
+    void openArguments(const QStringList &args){for(auto path:args)openPath(path);}
+    void activateEditor(){if(isMinimized())setWindowState(windowState()&~Qt::WindowMinimized);show();raise();activateWindow();current().editor->setFocus();}
+    bool sparseEditSmoke(){
+        QTemporaryFile f;if(!f.open()||!f.resize(3LL*1024*1024*1024))return false;
+        qint64 at=2LL*1024*1024*1024;f.seek(at);QByteArray text(pageBytes,'a');if(f.write(text)!=text.size())return false;f.flush();openPath(f.fileName());auto &d=current();if(!loadPage(d,at)||!enablePageEdit(d))return false;
+        d.editor->moveCursor(QTextCursor::Start);d.editor->insertPlainText("XYZ");if(!saveMapped(d))return false;
+        QFile check(d.path);return check.open(QIODevice::ReadOnly)&&check.size()==3LL*1024*1024*1024+3&&check.seek(at)&&check.read(5)=="XYZaa";
+    }
+    bool mappedEditSmoke(){
+        QTemporaryFile f;if(!f.open())return false;QByteArray chunk(1024*1024,'a');for(int i=0;i<33;++i)if(f.write(chunk)!=chunk.size())return false;f.flush();openPath(f.fileName());auto &d=current();if(!enablePageEdit(d))return false;d.editor->moveCursor(QTextCursor::Start);d.editor->insertPlainText("XYZ");if(loadPage(d,pageBytes))return false;if(!saveMapped(d))return false;QFile check(d.path);if(!check.open(QIODevice::ReadOnly))return false;return check.size()==33LL*1024*1024+3&&check.read(5)=="XYZaa"&&check.seek(check.size()-3)&&check.readAll()=="aaa";
+    }
+    bool largeSmoke(){QTemporaryFile f;if(!f.open()||!f.resize(qint64(3)*1024*1024*1024))return false;f.seek(8*1024*1024-3);f.write("boundary fixture");f.seek(qint64(2)*1024*1024*1024);f.write("large fixture");f.flush();openPath(f.fileName());auto &d=current();if(!d.largeSize||!d.editor->isReadOnly())return false;if(!findLarge("boundary fixture",true)||d.offset!=8*1024*1024-3)return false;return loadPage(d,qint64(2)*1024*1024*1024)&&d.editor->toPlainText().startsWith("large fixture")&&d.editor->toPlainText().size()<=pageBytes;}
+    bool archiveSmoke(){
+        add({},"scratch contents","Scratch",true);closeDoc();if(archived.isEmpty())return false;reopenArchived(archived.size()-1);if(current().editor->toPlainText()!="scratch contents")return false;
+        QTemporaryFile f;if(!f.open())return false;f.write("disk");f.flush();openPath(f.fileName());current().editor->insertPlainText("draft");closeDoc(Keep);openPath(f.fileName());if(current().editor->toPlainText()!="draftdisk")return false;f.seek(0);return f.readAll()=="disk";
+    }
+    bool interactionSmoke(){
+        show();activateWindow();QApplication::processEvents();
+        add({},"abc\nabc\nabc","Cursor test",false);auto *ed=current().editor;ed->moveCursor(QTextCursor::Start);
+        QKeyEvent down(QEvent::KeyPress,Qt::Key_Down,Qt::ControlModifier|Qt::AltModifier);QApplication::sendEvent(ed,&down);if(ed->extra.size()!=1)return false;
+        QKeyEvent key(QEvent::KeyPress,Qt::Key_X,Qt::NoModifier,"x");QApplication::sendEvent(ed,&key);if(ed->toPlainText()!="xabc\nxabc\nabc")return false;
+        add({}, "draft","Test draft",true);
+        if(confirmClose(false,QMessageBox::Cancel)!=QMessageBox::Cancel)return false;
+        if(confirmClose(false,QMessageBox::Discard)!=QMessageBox::Discard)return false;
+        add();int before=tabs->count();auto point=tabs->tabRect(tabs->currentIndex()).center();
+        QMouseEvent middle(QEvent::MouseButtonPress,point,tabs->mapToGlobal(point),Qt::MiddleButton,Qt::MiddleButton,Qt::NoModifier);QApplication::sendEvent(tabs,&middle);
+        if(tabs->count()!=before-1)return false;
+        QTemporaryFile file; if(!file.open())return false;file.write("drop fixture");file.flush();
+        QMimeData mime;mime.setUrls({QUrl::fromLocalFile(file.fileName())});auto *viewport=current().editor->viewport();
+        QDragEnterEvent enter(QPointF(5,5),Qt::CopyAction,&mime,Qt::LeftButton,Qt::NoModifier);QApplication::sendEvent(viewport,&enter);
+        QDropEvent drop(QPointF(5,5),Qt::CopyAction,&mime,Qt::LeftButton,Qt::NoModifier);QApplication::sendEvent(viewport,&drop);
+        return drop.isAccepted()&&current().editor->toPlainText()=="drop fixture";
+    }
+    bool layoutSmoke() {
+        show();activateWindow();QApplication::processEvents();
+        if(menuBar()->isVisible()||!tabs->isVisible())return false;
+        auto *editor=current().editor;
+        QKeyEvent press(QEvent::KeyPress,Qt::Key_Alt,Qt::AltModifier);
+        QKeyEvent release(QEvent::KeyRelease,Qt::Key_Alt,Qt::NoModifier);
+        QApplication::sendEvent(editor,&press);QApplication::sendEvent(editor,&release);
+        if(!menuBar()->isVisible()||!tabs->isVisible())return false;
+        QApplication::sendEvent(editor,&press);QApplication::sendEvent(editor,&release);
+        if(menuBar()->isVisible()||!tabs->isVisible())return false;
+        int before=tabs->count();
+        QKeyEvent newKey(QEvent::KeyPress,Qt::Key_N,Qt::ControlModifier);
+        QApplication::sendEvent(current().editor,&newKey);QApplication::processEvents();
+        if(tabs->count()!=before+1)return false;
+        tabs->setCurrentIndex(0);if(stack->currentIndex()!=0)return false;auto *first=current().editor;tabs->moveTab(0,tabs->count()-1);if(docs.last().editor!=first||stack->widget(stack->count()-1)!=first)return false;
+        numbersAction->setChecked(false);if(current().editor->visibleGutterWidth()!=0)return false;
+        numbersAction->setChecked(true);if(current().editor->visibleGutterWidth()==0)return false;
+        titleAction->setChecked(true);if(windowFlags()&Qt::FramelessWindowHint)return false;
+        titleAction->setChecked(false);return bool(windowFlags()&Qt::FramelessWindowHint);
+    }
+protected:
+    void closeEvent(QCloseEvent *e) override { if(persist())e->accept();else if(QMessageBox::question(this,"Recovery failed","Quit without saving recovery data?")==QMessageBox::Yes)e->accept();else e->ignore(); }
+};
+static int benchmark(){
+    Editor e;QString text;for(int i=0;i<100000;++i)text+="A line of plain text with a matching word.\n";
+    QElapsedTimer timer;timer.start();e.setPlainText(text);fprintf(stderr,"load ms %lld bytes %lld\n",(long long)timer.elapsed(),(long long)text.toUtf8().size());
+    timer.restart();auto matches=e.matches(QRegularExpression("matching"));fprintf(stderr,"search ms %lld matches %lld\n",(long long)timer.elapsed(),(long long)matches.size());
+    if(matches.size()!=100000)return 31;
+    timer.restart();e.selectMatches(matches.mid(0,1000));matches.clear();QKeyEvent key(QEvent::KeyPress,Qt::Key_X,Qt::NoModifier,"x");QApplication::sendEvent(&e,&key);fprintf(stderr,"1000 edits ms %lld\n",(long long)timer.elapsed());
+    if(e.toPlainText().count("matching")!=99000)return 32;
+    timer.restart();e.deleteAll(true,false);fprintf(stderr,"1000 deletions ms %lld\n",(long long)timer.elapsed());
+    timer.restart();int n=e.replaceAll(QRegularExpression("(matching)"),"$1!",true);fprintf(stderr,"99000 regex replacements ms %lld\n",(long long)timer.elapsed());return n==99000?0:34;
+}
+static int smoke() {
+    Editor e;
+    e.setPlainText("hello hello");
+    auto c=e.textCursor();c.setPosition(0);e.setTextCursor(c);e.addNext();
+    QKeyEvent key(QEvent::KeyPress,Qt::Key_X,Qt::NoModifier,"x");
+    QApplication::sendEvent(&e,&key);
+    if(e.toPlainText()!="x x") return 11;
+    e.undo(); if(e.toPlainText()!="hello hello") return 12;
+    e.clearCursors();e.setPlainText("cat12 dog34 cat56");
+    auto matches=e.matches(QRegularExpression("cat[0-9]+"));
+    if(matches.size()!=2)return 13;
+    e.selectMatches(matches);QApplication::sendEvent(&e,&key);
+    if(e.toPlainText()!="x dog34 x")return 14;
+    QKeyEvent paste(QEvent::KeyPress,Qt::Key_V,Qt::ControlModifier);
+    QApplication::clipboard()->setText("!");QApplication::sendEvent(&e,&paste);
+    if(e.toPlainText()!="x! dog34 x!")return 15;
+    e.clearCursors();e.setPlainText(QString("cat dog ").repeated(100));e.selectMatches(e.matches(QRegularExpression("cat")));e.insertAll("X");
+    if(e.toPlainText()!=QString("X dog ").repeated(100)||e.extra.size()!=99)return 41;
+    e.insertAll("!");if(e.toPlainText()!=QString("X! dog ").repeated(100))return 42;
+    e.clearCursors();e.undo();if(e.toPlainText()!=QString("X dog ").repeated(100))return 43;
+    e.undo();if(e.toPlainText()!=QString("cat dog ").repeated(100))return 44;
+    e.clearCursors();e.setPlainText(QString("cat dog ").repeated(100));e.selectMatches(e.matches(QRegularExpression("cat")));e.deleteAll(false,false);
+    if(e.toPlainText()!=QString(" dog ").repeated(100))return 45;
+    e.clearCursors();e.undo();if(e.toPlainText()!=QString("cat dog ").repeated(100))return 46;
+    e.setPlainText("a12 b34");if(e.replaceAll(QRegularExpression("([a-z])([0-9]+)"),"$2-$1",true)!=2||e.toPlainText()!="12-a 34-b")return 47;
+    e.undo();if(e.toPlainText()!="a12 b34")return 48;
+    e.setPlainText("a\nb");if(e.replaceAll(QRegularExpression("^",QRegularExpression::MultilineOption),">",false)!=2||e.toPlainText()!=">a\n>b")return 49;
+    e.clearCursors();e.setPlainText("first\nsecond");e.moveCursor(QTextCursor::Start);e.selectLine();if(e.textCursor().selectedText()!=QString("first")+QChar::ParagraphSeparator)return 51;
+    e.clearCursors();e.moveCursor(QTextCursor::Start);e.duplicate();if(e.toPlainText()!="first\nfirst\nsecond")return 52;
+    e.clearCursors();e.setPlainText(QString("cat dog ").repeated(40000));e.moveCursor(QTextCursor::End);e.insertPlainText("tail");
+    if(e.replaceAll(QRegularExpression("cat"),"X",false)!=40000)return 61;
+    if(!e.toPlainText().startsWith("X dog "))return 62;
+    e.undo();if(!e.toPlainText().startsWith("cat dog ")||!e.toPlainText().endsWith("tail"))return 63;
+    e.redo();if(!e.toPlainText().startsWith("X dog "))return 64;
+    e.undo();e.undo();if(e.toPlainText().endsWith("tail"))return 65;
+    e.redo();e.redo();if(!e.toPlainText().startsWith("X dog ")||!e.toPlainText().endsWith("tail"))return 66;
+    e.undo();e.insertPlainText("new");QApplication::processEvents();e.redo();if(e.toPlainText().startsWith("X dog "))return 67;
+    e.clearCursors();e.setPlainText("abcdef");QTextCursor a(e.document()),b(e.document());a.setPosition(1);a.setPosition(4,QTextCursor::KeepAnchor);b.setPosition(3);b.setPosition(5,QTextCursor::KeepAnchor);e.selectMatches({a,b});e.insertAll("X");if(e.toPlainText()!="aXf")return 71;
+    e.clearCursors();e.setPlainText("a a");e.selectMatches(e.matches(QRegularExpression("a")));QInputMethodEvent ime;ime.setCommitString(QString::fromUtf8(QByteArray::fromHex("e697a5")));QApplication::sendEvent(&e,&ime);if(e.toPlainText()!=QString::fromUtf8(QByteArray::fromHex("e697a520e697a5")))return 72;
+    e.clearCursors();e.setPlainText("a\nb");e.selectMatches(e.matches(QRegularExpression("^",QRegularExpression::MultilineOption)));e.insertAll(">");if(e.toPlainText()!=">a\n>b")return 73;
+    e.clearCursors();e.setPlainText("a\nb");e.selectAll();e.splitLines();e.insertAll("X");if(e.toPlainText()!="X\nX")return 74;
+    e.clearCursors();auto nbsp=QString::fromUtf8(QByteArray::fromHex("61c2a062"));e.setPlainText(nbsp);if(e.toPlainText()!=nbsp)return 81;
+    e.clearCursors();auto emoji=QString::fromUtf8(QByteArray::fromHex("f09f9880"));e.setPlainText((emoji+" cat ").repeated(200));e.selectMatches(e.matches(QRegularExpression("cat")));e.insertAll(emoji);if(e.toPlainText()!=(emoji+" "+emoji+" ").repeated(200))return 91;
+    e.clearCursors();e.setPlainText(QString("cat "+QString(300,'a')+"\n").repeated(1000));auto original=e.toPlainText();e.selectMatches(e.matches(QRegularExpression("cat")));e.insertAll("X");if(e.toPlainText().count("X")!=1000)return 92;e.undo();if(e.toPlainText()!=original)return 93;
+    e.clearCursors();e.setPlainText("a\nb");e.moveCursor(QTextCursor::End);e.insertPlainText(emoji);if(e.toPlainText()!=e.document()->toRawText().replace(QChar::ParagraphSeparator,'\n'))return 94;
+    e.undo();if(e.toPlainText()!="a\nb")return 95;e.redo();if(e.toPlainText()!="a\nb"+emoji)return 96;
+    auto unicode=QString::fromUtf8(QByteArray::fromHex("65cc8120e697a5e69cace8aa9e20d8a7d984d8b9d8b1d8a8d98ad8a920f09f98800a"));
+    for(QString encoding:{"UTF-8","UTF-8 BOM","UTF-16LE","UTF-16BE","UTF-32LE","UTF-32BE"}){
+        for(QString newline:{"LF","CRLF","CR"}){
+            auto bytes=encodeText(unicode,encoding,newline);QString text,enc,nl;
+            if(!decodeText(bytes,text,enc,nl)||enc!=encoding||nl!=newline)return 16;
+            text.replace("\r\n","\n");text.replace('\r','\n');if(text!=unicode)return 17;
+            if(encodeText(text,enc,nl)!=bytes)return 18;
+        }
+    }
+    QString t,enc,nl;if(decodeText(QByteArray::fromHex("ff"),t,enc,nl))return 19;
+    return 0;
+}
+extern "C" int run_ui(int argc,char **argv) { QApplication app(argc,argv);app.setApplicationName("MyTed");QFontDatabase::setApplicationEmojiFontFamilies({"Noto Color Emoji"});app.setDesktopFileName("myted");if(qEnvironmentVariableIsSet("MYTED_SMOKE"))return smoke();if(qEnvironmentVariableIsSet("MYTED_BENCH"))return benchmark();auto state=qEnvironmentVariable("XDG_STATE_HOME");if(state.isEmpty())state=QDir::homePath()+"/.local/state";
+    if(!QFileInfo::exists(state+"/myted")&&QFileInfo::exists(state+"/mytext"))QDir().rename(state+"/mytext",state+"/myted");
+    QDir().mkpath(state+"/myted");QLockFile lock(state+"/myted/session.lock");
+    auto endpoint=state+"/myted/instance.sock";
+    if(!lock.tryLock(0)){
+        QLocalSocket client;client.connectToServer(endpoint);
+        if(client.waitForConnected(1000)){
+            QJsonArray paths;for(auto path:app.arguments().mid(1))paths.append(QFileInfo(path).absoluteFilePath());
+            auto payload=QJsonDocument(paths).toJson(QJsonDocument::Compact)+"\n";client.write(payload);client.flush();
+            if(client.waitForBytesWritten(1000)||client.bytesToWrite()==0)return 0;
+        }
+        QMessageBox::warning(nullptr,"MyTed","MyTed is already running, or its recovery folder is unavailable.");return 2;
+    }
+    Window w;if(qEnvironmentVariableIsSet("MYTED_SPARSE_EDIT_SMOKE"))return w.sparseEditSmoke()?0:98;if(qEnvironmentVariableIsSet("MYTED_MAPPED_EDIT_SMOKE"))return w.mappedEditSmoke()?0:97;if(qEnvironmentVariableIsSet("MYTED_LARGE_SMOKE"))return w.largeSmoke()?0:85;if(qEnvironmentVariableIsSet("MYTED_ARCHIVE_SMOKE"))return w.archiveSmoke()?0:84;if(qEnvironmentVariableIsSet("MYTED_INTERACTION_SMOKE"))return w.interactionSmoke()?0:83;if(qEnvironmentVariableIsSet("MYTED_REFRESH_CHECK"))return w.refreshFixture()?0:82;if(qEnvironmentVariableIsSet("MYTED_DIALOG_SCREENSHOT"))return w.dialogSmoke()?0:55;if(qEnvironmentVariableIsSet("MYTED_RECOVERY_CHECK"))return w.recoveryFixture()?0:33;if(qEnvironmentVariableIsSet("MYTED_CRASH_FIXTURE")){w.crashFixture();return app.exec();}if(qEnvironmentVariableIsSet("MYTED_LAYOUT_SMOKE"))return w.layoutSmoke()?0:21;
+    QLocalServer server;server.setSocketOptions(QLocalServer::UserAccessOption);QLocalServer::removeServer(endpoint);
+    if(server.listen(endpoint))QObject::connect(&server,&QLocalServer::newConnection,&w,[&]{
+        while(auto *socket=server.nextPendingConnection()){
+            QObject::connect(socket,&QLocalSocket::disconnected,socket,&QObject::deleteLater);
+            auto receive=[socket,&w]{
+                if(socket->bytesAvailable()>1024*1024){socket->disconnectFromServer();return;}
+                if(!socket->canReadLine())return;
+                auto doc=QJsonDocument::fromJson(socket->readLine());if(doc.isArray()){QStringList paths;for(auto v:doc.array())if(v.isString())paths<<v.toString();w.openArguments(paths);w.activateEditor();}
+                socket->disconnectFromServer();
+            };
+            QObject::connect(socket,&QLocalSocket::readyRead,&w,receive);receive();
+        }
+    });
+    w.openArguments(app.arguments().mid(1));w.show();
+    if(qEnvironmentVariableIsSet("MYTED_SCREENSHOT")) {
+        QTimer::singleShot(100,&w,[&]{w.grab().save(qEnvironmentVariable("MYTED_SCREENSHOT"));app.quit();});
+    }
+    return app.exec(); }

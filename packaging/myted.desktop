@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=MyTed
+Comment=Compact plain text editor
+Exec=myted %F
+Icon=accessories-text-editor
+Terminal=false
+Categories=Utility;TextEditor;
+MimeType=text/plain;text/markdown;application/json;
