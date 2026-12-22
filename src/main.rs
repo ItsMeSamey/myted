@@ -181,51 +181,7 @@ mod tests {
 
 mod edit;
 
-#[unsafe(no_mangle)]
-pub extern "C" fn rope_new() -> *mut jumprope::JumpRope {
-    Box::into_raw(Box::new(jumprope::JumpRope::new()))
-}
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rope_free(p: *mut jumprope::JumpRope) {
-    drop(unsafe { Box::from_raw(p) });
-}
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rope_reset(p: *mut jumprope::JumpRope, text: *const u16, len: usize) {
-    let text = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(text, len) });
-    unsafe { *p = jumprope::JumpRope::from(text.as_str()) };
-}
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rope_edit(
-    p: *mut jumprope::JumpRope,
-    start: usize,
-    removed: usize,
-    text: *const u16,
-    len: usize,
-) -> bool {
-    let rope = unsafe { &mut *p };
-    if start > rope.len_wchars() || removed > rope.len_wchars() - start {
-        return false;
-    }
-    let text = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(text, len) });
-    rope.replace_at_wchar(start..start + removed, &text);
-    true
-}
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rope_text(p: *const jumprope::JumpRope, len: *mut usize) -> *mut u16 {
-    let rope = unsafe { &*p };
-    let mut text = Vec::with_capacity(rope.len_wchars());
-    for chunk in rope.substrings() {
-        text.extend(chunk.encode_utf16());
-    }
-    let text = text.into_boxed_slice();
-    unsafe { *len = text.len() };
-    Box::into_raw(text) as *mut u16
-}
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rope_text_free(p: *mut u16, len: usize) {
-    drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(p, len)) });
-}
-
+mod buffer;
 mod history;
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn history_delta(

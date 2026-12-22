@@ -40,6 +40,7 @@ extern "C" void release_string(char *);
 extern "C" void history_delta(const ushort *,size_t,const ushort *,size_t,size_t *,size_t *,size_t *);
 extern "C" ushort *history_apply(const ushort *,size_t,size_t,size_t,const ushort *,size_t,size_t *);
 extern "C" void *rope_new();
+extern "C" size_t rope_words(const void *);
 extern "C" void rope_free(void *);
 extern "C" void rope_reset(void *,const ushort *,size_t);
 extern "C" bool rope_edit(void *,size_t,size_t,const ushort *,size_t);
@@ -234,6 +235,7 @@ public:
     }
     QString historySignature() const {return QString::number(revision)+":"+QString::number(revisions.size())+":"+QString::number(savedRevision);}
     void jumpHistory(int i){if(!isReadOnly())restoreRevision(i);}
+    size_t wordsInBuffer() const {return rope_words(rope);}
     QString toPlainText() const {size_t len=0;auto *data=rope_text(rope,&len);auto text=QString::fromUtf16(reinterpret_cast<const char16_t*>(data),len);rope_text_free(data,len);return text;}
     ~Editor() override {QObject::disconnect(ropeConnection);rope_free(rope);}
     void showNumbers(bool enabled){numbers=enabled;updateGutter();}
@@ -516,7 +518,7 @@ class Window : public QMainWindow {
     bool dark = true;
     bool restoring = false;
     int serial = 1;
-    QHash<Editor*,int> wordCounts;
+
     QStringList closedPaths;
     QJsonArray archived;
     static constexpr int Keep=1001;
@@ -529,7 +531,7 @@ class Window : public QMainWindow {
         auto &d = current(); auto c = d.editor->textCursor();
         setWindowTitle(d.name + (d.editor->document()->isModified() ? " *" : "") + " - MyTed");
         int col=c.positionInBlock()+1;if(col<65536){QTextBoundaryFinder boundaries(QTextBoundaryFinder::Grapheme,c.block().text().left(c.positionInBlock()));col=1;while(boundaries.toNextBoundary()!=-1)++col;}
-        status->setText(QString("Ln %1, Col %2   |   %3 words   |   %4").arg(c.blockNumber()+1).arg(col).arg(wordCounts.value(d.editor)).arg(d.encoding)+(c.hasSelection()?QString("   |   %1 selected").arg(c.selectionEnd()-c.selectionStart()):QString())+"   |   "+d.newline+"   |   "+d.editor->highlight->language);
+        status->setText(QString("Ln %1, Col %2   |   %3 words   |   %4").arg(c.blockNumber()+1).arg(col).arg(d.editor->wordsInBuffer()).arg(d.encoding)+(c.hasSelection()?QString("   |   %1 selected").arg(c.selectionEnd()-c.selectionStart()):QString())+"   |   "+d.newline+"   |   "+d.editor->highlight->language);
         if(d.largeSize)status->setText(QString(d.editor->isReadOnly()?"Read-only | Bytes":"Editing page | Bytes") + QString(" %1–%2 / %3 | Ctrl+PgUp/PgDown") .arg(d.offset).arg(d.pageEnd).arg(d.largeSize));
 
         for(int i=0;i<docs.size();++i){
@@ -557,9 +559,7 @@ class Window : public QMainWindow {
         auto c=e->textCursor(); c.setPosition(qBound(0,pos,e->document()->characterCount()-1)); e->setTextCursor(c);
         if (name.isEmpty()) name=path.isEmpty()?QString("Untitled %1").arg(serial++):QFileInfo(path).fileName();
         auto font=e->font();font.setPointSize(fontSize);e->setFont(font);e->showNumbers(lineNumbers);docs.append({e,path,name,encoding,newline,baseline}); stack->addWidget(e); {QSignalBlocker block(tabs);tabs->addTab(name);} stack->setCurrentWidget(e);
-        auto count=[this,e]{int n=0;bool inWord=false;for(auto ch:e->toPlainText()){if(ch.isSpace())inWord=false;else if(!inWord){++n;inWord=true;}}wordCounts[e]=n;};count();
-        auto *countTimer=new QTimer(e);countTimer->setSingleShot(true);connect(countTimer,&QTimer::timeout,e,[this,e,count]{if(!wordCounts.contains(e))return;count();updateUi();});
-        connect(e,&QPlainTextEdit::textChanged,this,[this,countTimer]{countTimer->start(150);updateUi();schedule();});
+        connect(e,&QPlainTextEdit::textChanged,this,[this]{updateUi();schedule();});
         connect(e,&QPlainTextEdit::cursorPositionChanged,this,[this]{updateUi();schedule();});
         e->setFocus(); updateUi(); schedule();
     }
@@ -670,7 +670,7 @@ class Window : public QMainWindow {
             keep=answer==Keep;
         }
         if(keep){archived.append(snapshot(current()));if(!persist()){archived.removeLast();return;}}
-        int i=stack->currentIndex(); auto d=docs.takeAt(i);if(!d.path.isEmpty()){closedPaths.removeAll(d.path);closedPaths.append(d.path);if(closedPaths.size()>20)closedPaths.removeFirst();} stack->removeWidget(d.editor);{QSignalBlocker block(tabs);tabs->removeTab(i);}wordCounts.remove(d.editor);d.editor->deleteLater();
+        int i=stack->currentIndex(); auto d=docs.takeAt(i);if(!d.path.isEmpty()){closedPaths.removeAll(d.path);closedPaths.append(d.path);if(closedPaths.size()>20)closedPaths.removeFirst();} stack->removeWidget(d.editor);{QSignalBlocker block(tabs);tabs->removeTab(i);}d.editor->deleteLater();
         if(docs.isEmpty()) add();
         updateUi();persist();
     }
