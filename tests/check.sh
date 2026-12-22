@@ -12,6 +12,7 @@ trap cleanup EXIT
 bin=target/release/myted
 MYTED_SMOKE=1 "$bin"
 MYTED_SEARCH_SMOKE=1 "$bin"
+MYTED_HISTORY_SMOKE=1 "$bin"
 MYTED_ARCHIVE_SMOKE=1 "$bin"
 MYTED_LARGE_SMOKE=1 "$bin"
 MYTED_MAPPED_EDIT_SMOKE=1 "$bin"

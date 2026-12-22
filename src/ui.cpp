@@ -91,21 +91,39 @@ class Editor : public QPlainTextEdit {
             if(!rope_edit(rope,pos,removed,text.utf16(),text.size()))resetRope();
         });
     }
-    struct Revision {int parent=-1,preferred=-1;QByteArray text;QDateTime time;QList<QPair<int,int>> cursors;};
+    struct Revision {int parent=-1,preferred=-1;QByteArray text;QDateTime time;QList<QPair<int,int>> cursors;int offset=-1,removed=0;};
     QList<Revision> revisions;
     int revision=-1,savedRevision=-1;
     bool switching=false;
+    QString revisionText(int index) const {
+        QList<int> path;while(index>=0&&revisions[index].offset>=0){path.append(index);index=revisions[index].parent;}
+        if(index<0)return {};
+        auto text=QString::fromUtf8(qUncompress(revisions[index].text));
+        for(auto it=path.crbegin();it!=path.crend();++it){const auto &r=revisions[*it];text.replace(r.offset,r.removed,QString::fromUtf8(qUncompress(r.text)));}return text;
+    }
+    QString historyText;
     QByteArray packedText() const {return qCompress(rawText().toUtf8(),1);}
     QList<QPair<int,int>> cursorState() const {QList<QPair<int,int>> out;auto all=extra;all.prepend(textCursor());for(auto c:all)out.append({c.anchor(),c.position()});return out;}
     void recordRevision(){
         if(switching)return;
-        auto text=packedText();if(revision>=0&&revisions[revision].text==text)return;
-        int parent=revision;revision=revisions.size();revisions.append({parent,-1,text,QDateTime::currentDateTime(),cursorState()});if(parent>=0)revisions[parent].preferred=revision;
+        auto text=rawText();if(revision>=0&&historyText==text)return;
+        int parent=revision;revision=revisions.size();
+        Revision node{parent,-1,{},QDateTime::currentDateTime(),cursorState()};
+        if(parent<0||revision%64==0)node.text=qCompress(text.toUtf8(),1);
+        else{
+            int prefix=0,suffix=0,limit=qMin(historyText.size(),text.size());
+            while(prefix<limit&&historyText[prefix]==text[prefix])++prefix;
+            if(prefix>0&&prefix<text.size()&&text[prefix].isLowSurrogate())--prefix;
+            while(suffix<limit-prefix&&historyText[historyText.size()-1-suffix]==text[text.size()-1-suffix])++suffix;
+            if(suffix>0&&text[text.size()-suffix].isLowSurrogate())--suffix;
+            node.offset=prefix;node.removed=historyText.size()-prefix-suffix;node.text=qCompress(text.mid(prefix,text.size()-prefix-suffix).toUtf8(),1);
+        }
+        revisions.append(node);historyText=text;if(parent>=0)revisions[parent].preferred=revision;
     }
     void restoreRevision(int index){
         if(index<0||index>=revisions.size()||index==revision)return;
         revisions[revision].cursors=cursorState();switching=true;clearCursors();revision=index;
-        QPlainTextEdit::setPlainText(QString::fromUtf8(qUncompress(revisions[index].text)));resetRope();
+        historyText=revisionText(index);QPlainTextEdit::setPlainText(historyText);resetRope();
         QList<QTextCursor> all;for(auto pair:revisions[index].cursors){QTextCursor c(document());c.setPosition(qBound(0,pair.first,document()->characterCount()-1));c.setPosition(qBound(0,pair.second,document()->characterCount()-1),QTextCursor::KeepAnchor);all.append(c);}selectMatches(all);
         document()->setModified(revision!=savedRevision);switching=false;emit textChanged();
     }
@@ -139,9 +157,16 @@ protected:
     }
 public:
     void setPlainText(const QString &text){switching=true;clearCursors();QPlainTextEdit::setPlainText(text);resetRope();revisions.clear();revision=-1;savedRevision=-1;switching=false;recordRevision();savedRevision=revision;}
-    QJsonObject historyJson() const {QJsonArray nodes;for(auto r:revisions){QJsonArray cursors;for(auto c:r.cursors)cursors.append(QJsonArray{c.first,c.second});nodes.append(QJsonObject{{"parent",r.parent},{"preferred",r.preferred},{"text",QString::fromLatin1(r.text.toBase64())},{"time",r.time.toString(Qt::ISODateWithMs)},{"cursors",cursors}});}return {{"nodes",nodes},{"current",revision},{"saved",savedRevision}};}
-    void loadHistory(const QJsonObject &o){auto nodes=o["nodes"].toArray();int active=o["current"].toInt(-1);if(active<0||active>=nodes.size())return;QList<Revision> loaded;for(int i=0;i<nodes.size();++i){auto n=nodes[i].toObject();int parent=n["parent"].toInt(-1),preferred=n["preferred"].toInt(-1);if(parent>=i||parent< -1||preferred>=nodes.size()||preferred< -1)return;QList<QPair<int,int>> cursors;for(auto v:n["cursors"].toArray()){auto a=v.toArray();if(a.size()==2)cursors.append({a[0].toInt(),a[1].toInt()});}loaded.append({parent,preferred,QByteArray::fromBase64(n["text"].toString().toLatin1()),QDateTime::fromString(n["time"].toString(),Qt::ISODateWithMs),cursors});}if(loaded[active].text!=packedText())return;revisions=loaded;revision=active;savedRevision=o["saved"].toInt(-1);}
-    void showHistory(QWidget *panel,QTreeWidget *tree){tree->clear();QList<QTreeWidgetItem*> items;for(int i=0;i<revisions.size();++i){auto r=revisions[i];auto *item=new QTreeWidgetItem(QStringList{QString("%1%2").arg(i).arg(i==revision?"  ●":""),r.time.toString("HH:mm:ss.zzz"),QString::number(r.text.size())+" B compressed"});item->setData(0,Qt::UserRole,i);if(r.parent>=0)items[r.parent]->addChild(item);else tree->addTopLevelItem(item);items.append(item);if(i==revision)tree->setCurrentItem(item);}tree->expandAll();panel->show();}
+    QJsonObject historyJson() const {QJsonArray nodes;for(auto r:revisions){QJsonArray cursors;for(auto c:r.cursors)cursors.append(QJsonArray{c.first,c.second});nodes.append(QJsonObject{{"parent",r.parent},{"preferred",r.preferred},{"text",QString::fromLatin1(r.text.toBase64())},{"time",r.time.toString(Qt::ISODateWithMs)},{"cursors",cursors},{"offset",r.offset},{"removed",r.removed}});}return {{"nodes",nodes},{"current",revision},{"saved",savedRevision}};}
+    void loadHistory(const QJsonObject &o){auto nodes=o["nodes"].toArray();int active=o["current"].toInt(-1);if(active<0||active>=nodes.size())return;QList<Revision> loaded;for(int i=0;i<nodes.size();++i){auto n=nodes[i].toObject();int parent=n["parent"].toInt(-1),preferred=n["preferred"].toInt(-1);if(parent>=i||parent< -1||preferred>=nodes.size()||preferred< -1)return;QList<QPair<int,int>> cursors;for(auto v:n["cursors"].toArray()){auto a=v.toArray();if(a.size()==2)cursors.append({a[0].toInt(),a[1].toInt()});}loaded.append({parent,preferred,QByteArray::fromBase64(n["text"].toString().toLatin1()),QDateTime::fromString(n["time"].toString(),Qt::ISODateWithMs),cursors,n["offset"].toInt(-1),n["removed"].toInt()});}auto old=revisions;revisions=loaded;if(revisionText(active)!=rawText()){revisions=old;return;}revision=active;historyText=rawText();savedRevision=o["saved"].toInt(-1);}
+    void showHistory(QWidget *panel,QGraphicsView *view){
+        auto *scene=view->scene();scene->clear();QList<int> lanes;QHash<int,int> children;int nextLane=0;
+        for(int i=0;i<revisions.size();++i){int p=revisions[i].parent;int lane=p<0?nextLane++:children[p]++==0?lanes[p]:nextLane++;lanes.append(lane);}
+        auto point=[&](int i){return QPointF(18+lanes[i]*24,20+i*32);};
+        for(int i=0;i<revisions.size();++i){int p=revisions[i].parent;if(p<0)continue;auto a=point(p),b=point(i);QPainterPath path(a);path.cubicTo(a.x(),b.y()-12,b.x(),a.y()+12,b.x(),b.y());scene->addPath(path,QPen(QColor("#8293a5"),1.5));}
+        for(int i=0;i<revisions.size();++i){auto p=point(i);auto *dot=scene->addEllipse(p.x()-5,p.y()-5,10,10,QPen(Qt::NoPen),QBrush(i==revision?QColor("#e8b675"):QColor("#91b9df")));dot->setData(0,i);auto *label=scene->addSimpleText(QString("%1   %2%3").arg(i).arg(revisions[i].time.toString("HH:mm:ss")).arg(i==savedRevision?"  saved":""));label->setBrush(palette().color(QPalette::Text));label->setPos(p.x()+10,p.y()-10);label->setData(0,i);}
+        scene->setSceneRect(scene->itemsBoundingRect().adjusted(-8,-8,8,8));if(revision>=0)view->ensureVisible(QRectF(point(revision),QSizeF(10,10)));panel->show();
+    }
     QString historySignature() const {return QString::number(revision)+":"+QString::number(revisions.size());}
     void jumpHistory(int i){restoreRevision(i);}
     QString toPlainText() const {size_t len=0;auto *data=rope_text(rope,&len);auto text=QString::fromUtf16(reinterpret_cast<const char16_t*>(data),len);rope_text_free(data,len);return text;}
@@ -630,6 +655,7 @@ class Window : public QMainWindow {
         if(start<0)return;
         e->clearCursors();cursor.setPosition(start);cursor.setPosition(end,QTextCursor::KeepAnchor);e->setTextCursor(cursor);
     }
+    QGraphicsView *historyGraph=nullptr;
     QWidget *searchPanel=nullptr,*replaceRow=nullptr;
     QLineEdit *findField=nullptr,*replaceField=nullptr;
     QLabel *searchMessage=nullptr;
@@ -713,9 +739,9 @@ public:
         auto *file=menuBar()->addMenu("File");auto *edit=menuBar()->addMenu("Edit");auto *view=menuBar()->addMenu("View");
         auto action=[this](QMenu *m,QString name,QKeySequence key,auto fn){auto *a=m->addAction(name);a->setShortcut(key);addAction(a);connect(a,&QAction::triggered,this,fn);};
         action(file,"New",QKeySequence::New,[this]{add();});action(file,"Open...",QKeySequence::Open,[this]{open();});action(file,"Save",QKeySequence::Save,[this]{save();});action(file,"Save as...",QKeySequence::SaveAs,[this]{save(true);});action(file,"Close document",QKeySequence::Close,[this]{closeDoc();});
-        auto *historyDock=new QDockWidget("Edit history",this);historyDock->setMinimumWidth(220);auto *historyTree=new QTreeWidget;historyTree->setHeaderLabels({"Revision","Time","Storage"});historyTree->setAlternatingRowColors(true);historyTree->setUniformRowHeights(true);historyDock->setWidget(historyTree);addDockWidget(Qt::RightDockWidgetArea,historyDock);historyDock->hide();
+        auto *historyDock=new QDockWidget("Edit history",this);historyDock->setMinimumWidth(220);auto *historyTree=new QGraphicsView;historyTree->setScene(new QGraphicsScene(historyTree));historyTree->setRenderHint(QPainter::Antialiasing);historyTree->setAlignment(Qt::AlignTop|Qt::AlignLeft);historyDock->setWidget(historyTree);addDockWidget(Qt::RightDockWidgetArea,historyDock);historyDock->hide();
         action(view,"Edit history",QKeySequence("Ctrl+Shift+H"),[this,historyDock,historyTree]{if(historyDock->isVisible())historyDock->hide();else current().editor->showHistory(historyDock,historyTree);});
-        connect(historyTree,&QTreeWidget::itemDoubleClicked,this,[this,historyDock,historyTree](QTreeWidgetItem *item,int){current().editor->jumpHistory(item->data(0,Qt::UserRole).toInt());current().editor->showHistory(historyDock,historyTree);});
+        historyTree->viewport()->installEventFilter(this);historyGraph=historyTree;
         auto *historyTimer=new QTimer(historyDock);historyTimer->setInterval(350);connect(historyTimer,&QTimer::timeout,this,[this,historyDock,historyTree]{if(!docs.isEmpty()){auto signature=QString::number(reinterpret_cast<quintptr>(current().editor))+":"+current().editor->historySignature();if(historyTree->property("revisionSignature").toString()!=signature){historyTree->setProperty("revisionSignature",signature);current().editor->showHistory(historyDock,historyTree);}}});connect(historyDock,&QDockWidget::visibilityChanged,historyTimer,[historyTimer](bool visible){if(visible)historyTimer->start();else historyTimer->stop();});
         connect(stack,&QStackedWidget::currentChanged,this,[this,historyDock,historyTree]{if(historyDock->isVisible()&&!docs.isEmpty())current().editor->showHistory(historyDock,historyTree);});
         action(view,"Edit mapped page",QKeySequence("Ctrl+Shift+E"),[this]{enablePageEdit(current());});
@@ -767,6 +793,7 @@ protected:
     void dragEnterEvent(QDragEnterEvent *e) override {if(e->mimeData()->hasUrls())e->acceptProposedAction();}
     void dropEvent(QDropEvent *e) override {for(auto url:e->mimeData()->urls())if(url.isLocalFile()&&QFileInfo(url.toLocalFile()).isFile())openPath(url.toLocalFile());e->acceptProposedAction();}
     bool eventFilter(QObject *obj,QEvent *event) override {
+        if(historyGraph&&obj==historyGraph->viewport()&&event->type()==QEvent::MouseButtonDblClick){auto *mouse=static_cast<QMouseEvent*>(event);auto *item=historyGraph->itemAt(mouse->position().toPoint());if(item&&item->data(0).isValid()){current().editor->jumpHistory(item->data(0).toInt());return true;}}
         if(QApplication::activeModalWidget())return QMainWindow::eventFilter(obj,event);
         if(event->type()==QEvent::KeyPress){
             auto *key=static_cast<QKeyEvent*>(event);
@@ -796,6 +823,9 @@ public:
         qint64 at=2LL*1024*1024*1024;f.seek(at);QByteArray text(pageBytes,'a');if(f.write(text)!=text.size())return false;f.flush();openPath(f.fileName());auto &d=current();if(!loadPage(d,at)||!enablePageEdit(d))return false;
         d.editor->moveCursor(QTextCursor::Start);d.editor->insertPlainText("XYZ");if(!saveMapped(d))return false;
         QFile check(d.path);return check.open(QIODevice::ReadOnly)&&check.size()==3LL*1024*1024*1024+3&&check.seek(at)&&check.read(5)=="XYZaa";
+    }
+    bool historyGraphSmoke(){
+        show();add({},"Initial text","History test");auto *e=current().editor;e->moveCursor(QTextCursor::End);e->insertPlainText(" A");e->undo();e->moveCursor(QTextCursor::End);e->insertPlainText(" B");auto *dock=qobject_cast<QDockWidget*>(historyGraph->parentWidget());if(!dock)return false;e->showHistory(dock,historyGraph);QApplication::processEvents();if(qEnvironmentVariableIsSet("MYTED_HISTORY_SCREENSHOT"))grab().save(qEnvironmentVariable("MYTED_HISTORY_SCREENSHOT"));return historyGraph->scene()->items().size()==8;
     }
     bool searchPanelSmoke(){
         show();add({},"cat dog cat","Search test");findReplace(true);if(!searchPanel->isVisible()||!replaceRow->isVisible()||QApplication::activeModalWidget())return false;
@@ -880,7 +910,7 @@ static int smoke() {
     e.selectLine();if(!e.textCursor().hasSelection()||!e.extra.first().hasSelection())return 110;
     e.clearCursors();e.setPlainText("a\nb");e.moveCursor(QTextCursor::Start);e.addVertical(true);e.duplicate();if(e.toPlainText()!="a\na\nb\nb")return 111;
     e.clearCursors();
-    e.setPlainText("root");e.moveCursor(QTextCursor::End);e.insertPlainText(" A");e.undo();e.moveCursor(QTextCursor::End);e.insertPlainText(" B");auto tree=e.historyJson();if(tree["nodes"].toArray().size()!=3)return 112;e.jumpHistory(1);if(e.toPlainText()!="root A")return 113;e.jumpHistory(2);if(e.toPlainText()!="root B")return 114;{Editor restored;restored.setPlainText("root B");restored.loadHistory(tree);restored.jumpHistory(1);if(restored.toPlainText()!="root A")return 115;}
+    e.setPlainText("root");e.moveCursor(QTextCursor::End);e.insertPlainText(" A");e.undo();e.moveCursor(QTextCursor::End);e.insertPlainText(" B");auto tree=e.historyJson();if(tree["nodes"].toArray().size()!=3)return 112;e.jumpHistory(1);if(e.toPlainText()!="root A")return 113;e.jumpHistory(2);if(e.toPlainText()!="root B")return 114;{Editor restored;restored.setPlainText("root B");restored.loadHistory(tree);restored.jumpHistory(1);if(restored.toPlainText()!="root A")return 115;}if(tree["nodes"].toArray()[1].toObject()["offset"].toInt(-1)!=4)return 116;
     e.setPlainText("hello hello");
     auto c=e.textCursor();c.setPosition(0);e.setTextCursor(c);e.addNext();
     QKeyEvent key(QEvent::KeyPress,Qt::Key_X,Qt::NoModifier,"x");
@@ -950,7 +980,7 @@ extern "C" int run_ui(int argc,char **argv) { QApplication app(argc,argv);app.se
         }
         QMessageBox::warning(nullptr,"MyTed","MyTed is already running, or its recovery folder is unavailable.");return 2;
     }
-    Window w;if(qEnvironmentVariableIsSet("MYTED_SEARCH_SMOKE"))return w.searchPanelSmoke()?0:99;if(qEnvironmentVariableIsSet("MYTED_SPARSE_EDIT_SMOKE"))return w.sparseEditSmoke()?0:98;if(qEnvironmentVariableIsSet("MYTED_MAPPED_EDIT_SMOKE"))return w.mappedEditSmoke()?0:97;if(qEnvironmentVariableIsSet("MYTED_LARGE_SMOKE"))return w.largeSmoke()?0:85;if(qEnvironmentVariableIsSet("MYTED_ARCHIVE_SMOKE"))return w.archiveSmoke()?0:84;if(qEnvironmentVariableIsSet("MYTED_INTERACTION_SMOKE"))return w.interactionSmoke()?0:83;if(qEnvironmentVariableIsSet("MYTED_REFRESH_CHECK"))return w.refreshFixture()?0:82;if(qEnvironmentVariableIsSet("MYTED_DIALOG_SCREENSHOT"))return w.dialogSmoke()?0:55;if(qEnvironmentVariableIsSet("MYTED_RECOVERY_CHECK"))return w.recoveryFixture()?0:33;if(qEnvironmentVariableIsSet("MYTED_CRASH_FIXTURE")){w.crashFixture();return app.exec();}if(qEnvironmentVariableIsSet("MYTED_LAYOUT_SMOKE"))return w.layoutSmoke()?0:21;
+    Window w;if(qEnvironmentVariableIsSet("MYTED_HISTORY_SMOKE"))return w.historyGraphSmoke()?0:117;if(qEnvironmentVariableIsSet("MYTED_SEARCH_SMOKE"))return w.searchPanelSmoke()?0:99;if(qEnvironmentVariableIsSet("MYTED_SPARSE_EDIT_SMOKE"))return w.sparseEditSmoke()?0:98;if(qEnvironmentVariableIsSet("MYTED_MAPPED_EDIT_SMOKE"))return w.mappedEditSmoke()?0:97;if(qEnvironmentVariableIsSet("MYTED_LARGE_SMOKE"))return w.largeSmoke()?0:85;if(qEnvironmentVariableIsSet("MYTED_ARCHIVE_SMOKE"))return w.archiveSmoke()?0:84;if(qEnvironmentVariableIsSet("MYTED_INTERACTION_SMOKE"))return w.interactionSmoke()?0:83;if(qEnvironmentVariableIsSet("MYTED_REFRESH_CHECK"))return w.refreshFixture()?0:82;if(qEnvironmentVariableIsSet("MYTED_DIALOG_SCREENSHOT"))return w.dialogSmoke()?0:55;if(qEnvironmentVariableIsSet("MYTED_RECOVERY_CHECK"))return w.recoveryFixture()?0:33;if(qEnvironmentVariableIsSet("MYTED_CRASH_FIXTURE")){w.crashFixture();return app.exec();}if(qEnvironmentVariableIsSet("MYTED_LAYOUT_SMOKE"))return w.layoutSmoke()?0:21;
     QLocalServer server;server.setSocketOptions(QLocalServer::UserAccessOption);QLocalServer::removeServer(endpoint);
     if(server.listen(endpoint))QObject::connect(&server,&QLocalServer::newConnection,&w,[&]{
         while(auto *socket=server.nextPendingConnection()){
