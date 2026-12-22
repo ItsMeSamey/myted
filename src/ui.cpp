@@ -332,14 +332,30 @@ protected:
         if (completer->popup()->isVisible() && (e->key()==Qt::Key_Return || e->key()==Qt::Key_Enter || e->key()==Qt::Key_Tab || e->key()==Qt::Key_Escape)) { e->ignore(); return; }
         if (e->key()==Qt::Key_Escape) { extra.clear(); paintCursors(); return; }
         if (e->key()==Qt::Key_Space && e->modifiers()==Qt::ControlModifier) { suggest(); return; }
-        if(!extra.isEmpty()) {
-            if(e->matches(QKeySequence::Copy)||e->matches(QKeySequence::Cut)) {
-                auto all=extra;all.append(textCursor());std::sort(all.begin(),all.end(),[](auto a,auto b){return a.selectionStart()<b.selectionStart();});
-                QStringList parts;for(auto c:all)parts<<c.selectedText().replace(QChar::ParagraphSeparator,'\n');
-                QApplication::clipboard()->setText(parts.join('\n'));
-                if(e->matches(QKeySequence::Cut))insertAll("");
+        if(e->matches(QKeySequence::Copy)||e->matches(QKeySequence::Cut)){
+            bool cut=e->matches(QKeySequence::Cut)&&!isReadOnly();
+            auto primary=textCursor();auto all=extra;all.append(primary);
+            bool lineMode=std::all_of(all.begin(),all.end(),[](auto c){return !c.hasSelection();});
+            if(lineMode){
+                QSet<int> seen;QList<QTextCursor> lines;
+                for(auto c:all){auto block=c.block();if(seen.contains(block.position()))continue;seen.insert(block.position());c.setPosition(block.position());c.setPosition(block.position()+block.length()-1,QTextCursor::KeepAnchor);if(block.next().isValid())c.movePosition(QTextCursor::NextCharacter,QTextCursor::KeepAnchor);lines.append(c);}
+                std::sort(lines.begin(),lines.end(),[](auto a,auto b){return a.selectionStart()<b.selectionStart();});
+                QString text;for(auto c:lines){auto part=c.selectedText().replace(QChar::ParagraphSeparator,'\n');text+=part;if(!part.endsWith('\n'))text+='\n';}
+                QApplication::clipboard()->setText(text);
+                if(cut){
+                    // Final line has no trailing newline: remove its preceding separator instead.
+                    if(!lines.isEmpty()&&lines.last().selectionEnd()==document()->characterCount()-1&&document()->findBlock(lines.last().selectionStart()).next().isValid()==false){
+                        auto &last=lines.last();int start=last.selectionStart();if(start>0){last.setPosition(last.selectionEnd());last.setPosition(start-1,QTextCursor::KeepAnchor);}
+                    }
+                    selectMatches(lines);insertAll("");
+                }
                 return;
             }
+            std::sort(all.begin(),all.end(),[](auto a,auto b){return a.selectionStart()<b.selectionStart();});
+            QStringList parts;for(auto c:all)if(c.hasSelection())parts<<c.selectedText().replace(QChar::ParagraphSeparator,'\n');
+            QApplication::clipboard()->setText(parts.join('\n'));if(cut)insertAll("");return;
+        }
+        if(!extra.isEmpty()) {
             if(e->matches(QKeySequence::Paste)){auto t=QApplication::clipboard()->text();insertAll(t);return;}
             auto k=e->key();bool ctrl=e->modifiers()&Qt::ControlModifier;auto mode=e->modifiers()&Qt::ShiftModifier?QTextCursor::KeepAnchor:QTextCursor::MoveAnchor;
             QTextCursor::MoveOperation move=QTextCursor::NoMove;
@@ -806,6 +822,15 @@ static int benchmark(){
 }
 static int smoke() {
     Editor e;
+    e.setPlainText("one\ntwo\nthree");e.moveCursor(QTextCursor::Start);e.moveCursor(QTextCursor::Down);
+    QKeyEvent copyLine(QEvent::KeyPress,Qt::Key_C,Qt::ControlModifier);QKeyEvent cutLine(QEvent::KeyPress,Qt::Key_X,Qt::ControlModifier);
+    QApplication::sendEvent(&e,&copyLine);if(QApplication::clipboard()->text()!="two\n"||e.toPlainText()!="one\ntwo\nthree")return 101;
+    QApplication::sendEvent(&e,&cutLine);if(e.toPlainText()!="one\nthree"||QApplication::clipboard()->text()!="two\n")return 102;
+    e.undo();if(e.toPlainText()!="one\ntwo\nthree")return 103;
+    e.clearCursors();e.moveCursor(QTextCursor::End);QApplication::sendEvent(&e,&cutLine);if(e.toPlainText()!="one\ntwo"||QApplication::clipboard()->text()!="three\n")return 104;
+    e.clearCursors();e.setPlainText("one\ntwo\nthree");e.moveCursor(QTextCursor::Start);e.addVertical(true);QApplication::sendEvent(&e,&copyLine);if(QApplication::clipboard()->text()!="one\ntwo\n")return 105;
+    QApplication::sendEvent(&e,&cutLine);if(e.toPlainText()!="three")return 106;
+    e.clearCursors();
     e.setPlainText("hello hello");
     auto c=e.textCursor();c.setPosition(0);e.setTextCursor(c);e.addNext();
     QKeyEvent key(QEvent::KeyPress,Qt::Key_X,Qt::NoModifier,"x");
