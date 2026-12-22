@@ -62,11 +62,19 @@ fn load_at(path: &std::path::Path) -> std::io::Result<String> {
         Err(e) => return Err(e),
     };
     if let Ok(data) = std::str::from_utf8(&bytes) {
-        if serde_json::from_str::<serde_json::Value>(data).is_ok_and(|v| v.get("documents").is_some_and(|d| d.is_array())) {
+        if serde_json::from_str::<serde_json::Value>(data)
+            .is_ok_and(|v| v.get("documents").is_some_and(|d| d.is_array()))
+        {
             return Ok(data.to_owned());
         }
     }
-    let backup = path.with_extension(format!("corrupt-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos()));
+    let backup = path.with_extension(format!(
+        "corrupt-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
     fs::rename(path, backup)?;
     Ok(String::new())
 }
@@ -82,7 +90,8 @@ pub extern "C" fn session_load() -> *mut c_char {
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn session_save(p: *const c_char) -> bool {
-    !RECOVERY_BLOCKED.load(std::sync::atomic::Ordering::Relaxed) && save_at(&session_path(), unsafe { input(p) }).is_ok()
+    !RECOVERY_BLOCKED.load(std::sync::atomic::Ordering::Relaxed)
+        && save_at(&session_path(), unsafe { input(p) }).is_ok()
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn complete(text: *const c_char, prefix: *const c_char) -> *mut c_char {
@@ -124,14 +133,18 @@ mod tests {
     }
     #[test]
     fn corrupt_recovery() {
-        let dir=std::env::temp_dir().join(format!("myted-corrupt-test-{}",std::process::id()));
+        let dir = std::env::temp_dir().join(format!("myted-corrupt-test-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
-        let path=dir.join("session.json");
-        for bytes in [&b"\xffinvalid"[..],&b"{broken"[..],&b"[]"[..]] {
-            fs::write(&path,bytes).unwrap();
-            assert_eq!(load_at(&path).unwrap(),"");
+        let path = dir.join("session.json");
+        for bytes in [&b"\xffinvalid"[..], &b"{broken"[..], &b"[]"[..]] {
+            fs::write(&path, bytes).unwrap();
+            assert_eq!(load_at(&path).unwrap(), "");
             assert!(!path.exists());
-            assert!(fs::read_dir(&dir).unwrap().any(|e|fs::read(e.unwrap().path()).unwrap()==bytes));
+            assert!(
+                fs::read_dir(&dir)
+                    .unwrap()
+                    .any(|e| fs::read(e.unwrap().path()).unwrap() == bytes)
+            );
         }
         fs::remove_dir_all(dir).unwrap();
     }
@@ -148,7 +161,12 @@ mod tests {
 
 // Batch edits use Qt's UTF-16 offsets, converted by JumpRope itself.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rope_replace_batch(text: *const c_char, ranges: *const i32, count: usize, value: *const c_char) -> *mut c_char {
+pub unsafe extern "C" fn rope_replace_batch(
+    text: *const c_char,
+    ranges: *const i32,
+    count: usize,
+    value: *const c_char,
+) -> *mut c_char {
     let mut rope = jumprope::JumpRope::from(unsafe { input(text) });
     let value = unsafe { input(value) };
     let ranges = unsafe { std::slice::from_raw_parts(ranges, count * 2) };
@@ -172,20 +190,79 @@ pub unsafe extern "C" fn rope_reset(p: *mut jumprope::JumpRope, text: *const u16
     unsafe { *p = jumprope::JumpRope::from(text.as_str()) };
 }
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rope_edit(p: *mut jumprope::JumpRope, start: usize, removed: usize, text: *const u16, len: usize) -> bool {
+pub unsafe extern "C" fn rope_edit(
+    p: *mut jumprope::JumpRope,
+    start: usize,
+    removed: usize,
+    text: *const u16,
+    len: usize,
+) -> bool {
     let rope = unsafe { &mut *p };
-    if start > rope.len_wchars() || removed > rope.len_wchars() - start { return false; }
+    if start > rope.len_wchars() || removed > rope.len_wchars() - start {
+        return false;
+    }
     let text = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(text, len) });
-    rope.replace_at_wchar(start..start+removed, &text);
+    rope.replace_at_wchar(start..start + removed, &text);
     true
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rope_text(p: *const jumprope::JumpRope, len: *mut usize) -> *mut u16 {
-    let text: Box<[u16]> = unsafe { &*p }.to_string().encode_utf16().collect::<Vec<_>>().into_boxed_slice();
+    let text: Box<[u16]> = unsafe { &*p }
+        .to_string()
+        .encode_utf16()
+        .collect::<Vec<_>>()
+        .into_boxed_slice();
     unsafe { *len = text.len() };
     Box::into_raw(text) as *mut u16
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rope_text_free(p: *mut u16, len: usize) {
     drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(p, len)) });
+}
+
+mod history;
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn history_delta(
+    old: *const u16,
+    old_len: usize,
+    new: *const u16,
+    new_len: usize,
+    offset: *mut usize,
+    removed: *mut usize,
+    inserted: *mut usize,
+) {
+    let delta = history::diff(
+        unsafe { std::slice::from_raw_parts(old, old_len) },
+        unsafe { std::slice::from_raw_parts(new, new_len) },
+    );
+    unsafe {
+        *offset = delta.offset;
+        *removed = delta.removed;
+        *inserted = delta.inserted.len();
+    }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn history_apply(
+    text: *const u16,
+    len: usize,
+    offset: usize,
+    removed: usize,
+    insert: *const u16,
+    insert_len: usize,
+    out_len: *mut usize,
+) -> *mut u16 {
+    let mut text = unsafe { std::slice::from_raw_parts(text, len) }.to_vec();
+    let delta = history::Delta {
+        offset,
+        removed,
+        inserted: unsafe { std::slice::from_raw_parts(insert, insert_len) }.to_vec(),
+    };
+    if !history::apply(&mut text, delta) {
+        return std::ptr::null_mut();
+    }
+    let text = text.into_boxed_slice();
+    unsafe {
+        *out_len = text.len();
+    }
+    Box::into_raw(text) as *mut u16
 }

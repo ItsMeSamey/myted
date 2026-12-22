@@ -13,6 +13,8 @@ extern "C" char *session_load();
 extern "C" bool session_save(const char *);
 extern "C" char *complete(const char *, const char *);
 extern "C" void release_string(char *);
+extern "C" void history_delta(const ushort *,size_t,const ushort *,size_t,size_t *,size_t *,size_t *);
+extern "C" ushort *history_apply(const ushort *,size_t,size_t,size_t,const ushort *,size_t,size_t *);
 extern "C" void *rope_new();
 extern "C" void rope_free(void *);
 extern "C" void rope_reset(void *,const ushort *,size_t);
@@ -99,7 +101,7 @@ class Editor : public QPlainTextEdit {
         QList<int> path;while(index>=0&&revisions[index].offset>=0){path.append(index);index=revisions[index].parent;}
         if(index<0)return {};
         auto text=QString::fromUtf8(qUncompress(revisions[index].text));
-        for(auto it=path.crbegin();it!=path.crend();++it){const auto &r=revisions[*it];if(r.offset>text.size()||r.removed<0||r.removed>text.size()-r.offset)return {};text.replace(r.offset,r.removed,QString::fromUtf8(qUncompress(r.text)));}return text;
+        for(auto it=path.crbegin();it!=path.crend();++it){const auto &r=revisions[*it];auto inserted=QString::fromUtf8(qUncompress(r.text));size_t len=0;auto *result=history_apply(text.utf16(),text.size(),r.offset,r.removed,inserted.utf16(),inserted.size(),&len);if(!result)return {};text=QString::fromUtf16(reinterpret_cast<const char16_t*>(result),len);rope_text_free(result,len);}return text;
     }
     QString historyText;
     QByteArray packedText() const {return qCompress(rawText().toUtf8(),1);}
@@ -111,12 +113,8 @@ class Editor : public QPlainTextEdit {
         Revision node{parent,-1,{},QDateTime::currentDateTime(),cursorState()};
         if(parent<0||revision%64==0)node.text=qCompress(text.toUtf8(),1);
         else{
-            int prefix=0,suffix=0,limit=qMin(historyText.size(),text.size());
-            while(prefix<limit&&historyText[prefix]==text[prefix])++prefix;
-            if(prefix>0&&prefix<text.size()&&text[prefix].isLowSurrogate())--prefix;
-            while(suffix<limit-prefix&&historyText[historyText.size()-1-suffix]==text[text.size()-1-suffix])++suffix;
-            if(suffix>0&&text[text.size()-suffix].isLowSurrogate())--suffix;
-            node.offset=prefix;node.removed=historyText.size()-prefix-suffix;node.text=qCompress(text.mid(prefix,text.size()-prefix-suffix).toUtf8(),1);
+            size_t offset,removed,inserted;history_delta(historyText.utf16(),historyText.size(),text.utf16(),text.size(),&offset,&removed,&inserted);
+            node.offset=offset;node.removed=removed;node.text=qCompress(text.mid(offset,inserted).toUtf8(),1);
         }
         revisions.append(node);historyText=text;if(parent>=0)revisions[parent].preferred=revision;
     }
