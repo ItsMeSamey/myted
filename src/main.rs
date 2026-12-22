@@ -400,3 +400,4 @@ pub unsafe extern "C" fn large_replace(
     )
     .is_ok()
 }
+mod search;

@@ -1,7 +1,29 @@
 #include <QtWidgets>
 #include <QtConcurrent>
 #include <QSyntaxHighlighter>
-#include <QRegularExpression>
+struct Bytes {const char *ptr; size_t len;};
+extern "C" void search_run(Bytes,Bytes,unsigned,unsigned,int,int,Bytes,void*,void(*)(void*,int,const int*,size_t,const char*,size_t));
+struct SearchResult {int count=-1; QList<int> ranges; QString output;};
+struct Search {
+    QString pattern;
+    unsigned flags;
+    Search(QString p,bool regex=true,bool sensitive=true,bool whole=false):
+        pattern(p), flags(regex | (sensitive<<1) | (whole<<2)) {}
+    enum Mode {Count,All,Next,Previous,Replace,ReplaceAll};
+    SearchResult run(const QString &text,Mode mode,QTextCursor cursor={},const QString &value={}) const {
+        auto source=text.toUtf8(),query=pattern.toUtf8(),replacement=value.toUtf8();
+        auto bytes=[](const QByteArray &s){return Bytes{s.constData(),size_t(s.size())};};
+        SearchResult result;
+        search_run(bytes(source),bytes(query),flags,mode,cursor.isNull()?0:cursor.selectionStart(),
+            cursor.isNull()?0:cursor.selectionEnd(),bytes(replacement),&result,
+            [](void *ctx,int count,const int *ranges,size_t n,const char *data,size_t size){
+                auto &out=*static_cast<SearchResult*>(ctx);out.count=count;
+                if(n)out.ranges=QList<int>(ranges,ranges+n);
+                if(size)out.output=QString::fromUtf8(data,size);
+            });
+        return result;
+    }
+};
 #include <algorithm>
 #include <memory>
 #include <QStringDecoder>
@@ -258,14 +280,12 @@ public:
         if(next.isNull())next=document()->find(c.selectedText(),0,QTextDocument::FindCaseSensitively);
         if(!next.isNull()&&next!=c&&!extra.contains(next)){extra.append(next);paintCursors();}
     }
-    QList<QTextCursor> matches(const QRegularExpression &re) {
-        QList<QTextCursor> out;
-        if(!re.isValid() || re.pattern().isEmpty()) return out;
-        auto text=toPlainText();auto it=re.globalMatch(text);
-        QTextCursor c(document());
-        while(it.hasNext()) {
-            auto m=it.next();
-            c.setPosition(m.capturedStart()); c.setPosition(m.capturedEnd(),QTextCursor::KeepAnchor);out.append(c);
+    QList<QTextCursor> matches(const Search &re) {
+        auto result=re.run(toPlainText(),Search::All);
+        QList<QTextCursor> out;out.reserve(result.ranges.size()/2);
+        for(int i=0;i<result.ranges.size();i+=2){
+            QTextCursor c(document());c.setPosition(result.ranges[i]);
+            c.setPosition(result.ranges[i+1],QTextCursor::KeepAnchor);out.append(c);
         }
         return out;
     }
@@ -295,7 +315,7 @@ public:
     void pasteAll(){insertAll(QApplication::clipboard()->text(),true);}
     void selectOccurrences() {
         auto c=textCursor();if(!c.hasSelection())c.select(QTextCursor::WordUnderCursor);
-        if(c.hasSelection())selectMatches(matches(QRegularExpression(QRegularExpression::escape(c.selectedText()))));
+        if(c.hasSelection())selectMatches(matches(Search(c.selectedText().replace(QChar::ParagraphSeparator,'\n'),false)));
     }
     void each(std::function<void(QTextCursor&)> fn) {
         auto primary=textCursor(); auto all=extra;all.append(primary);
@@ -354,26 +374,15 @@ public:
         for(auto &c:all)if(!c.hasSelection())c.movePosition(backwards?(word?QTextCursor::PreviousWord:QTextCursor::PreviousCharacter):(word?QTextCursor::NextWord:QTextCursor::NextCharacter),QTextCursor::KeepAnchor);
         selectMatches(all);insertAll("");
     }
-    static QString expandReplacement(const QString &value,const QRegularExpressionMatch &match){
-        QString out;
-        for(int i=0;i<value.size();++i){
-            auto ch=value[i];
-            if((ch=='$'||ch=='\\')&&i+1<value.size()&&value[i+1].isDigit()){
-                int j=i+1;while(j<value.size()&&value[j].isDigit())++j;
-                bool ok;int n=value.mid(i+1,j-i-1).toInt(&ok);
-                if(ok&&n<=match.lastCapturedIndex()){out+=match.captured(n);i=j-1;continue;}
-            }
-            out+=ch;
-        }
-        return out;
-    }
-    int replaceAll(const QRegularExpression &re,const QString &value,bool captures){
+    int replaceAll(Search re,const QString &value,bool captures){
         if(isReadOnly())return 0;
-        if(!re.isValid()||re.pattern().isEmpty())return 0;
-        QElapsedTimer phase;phase.start();auto text=toPlainText();auto it=re.globalMatch(text);QString result;result.reserve(text.size());int at=0,count=0;
-        while(it.hasNext()){auto m=it.next();result+=QStringView(text).mid(at,m.capturedStart()-at);result+=captures?expandReplacement(value,m):value;at=m.capturedEnd();++count;}
-        if(!count)return 0;
-        result+=QStringView(text).mid(at);if(qEnvironmentVariableIsSet("MYTED_BENCH"))fprintf(stderr,"regex assembly ms %lld\n",(long long)phase.elapsed());clearCursors();auto c=textCursor();int pos=c.position();
+        if(!captures)re.flags|=8;
+        auto text=toPlainText();
+        auto response=re.run(text,Search::ReplaceAll,{},value);
+        int count=response.count;
+        if(count<=0)return count;
+        auto &result=response.output;
+        clearCursors();auto c=textCursor();int pos=c.position();
         if(count>4096&&text.size()>262144){
             replaceDocument(result,pos);return count;
         }
@@ -665,10 +674,6 @@ class Window : public QMainWindow {
         if(docs.isEmpty()) add();
         updateUi();persist();
     }
-    QRegularExpression searchPattern(QString text,bool regex,bool sensitive,bool whole){
-        auto p=regex?text:QRegularExpression::escape(text);if(whole&&!p.isEmpty())p="\\b(?:"+p+")\\b";
-        return QRegularExpression(p,QRegularExpression::UseUnicodePropertiesOption|QRegularExpression::MultilineOption|(sensitive?QRegularExpression::NoPatternOption:QRegularExpression::CaseInsensitiveOption));
-    }
     bool findLarge(const QString &needle,bool /*sensitive*/,bool backwards=false){
         auto &d=current();if(!d.largeSize||needle.isEmpty())return false;
         auto path=d.path;QPointer<Editor> editor=d.editor;auto query=needle.toUtf8();auto c=editor->textCursor();
@@ -684,14 +689,11 @@ class Window : public QMainWindow {
     void findAgain(bool backwards){
         if(lastFind.isEmpty()){findReplace();return;}
         if(current().largeSize){if(!findLarge(lastFind,true,backwards))status->setText("No further match");return;}
-        auto *e=current().editor;auto re=searchPattern(lastFind,lastRegex,lastCase,lastWhole);if(!re.isValid())return;
-        auto text=e->toPlainText();auto it=re.globalMatch(text);auto cursor=e->textCursor();int start=-1,end=-1,first=-1,firstEnd=-1,last=-1,lastEnd=-1;
-        while(it.hasNext()){auto m=it.next();int a=m.capturedStart(),b=m.capturedEnd();if(first<0){first=a;firstEnd=b;}last=a;lastEnd=b;
-            if(backwards){if(b<=cursor.selectionStart()&&!(a==b&&a==cursor.position())){start=a;end=b;}}
-            else if(start<0&&a>=cursor.selectionEnd()&&!(a==b&&a==cursor.position())){start=a;end=b;}
-        }
-        if(start<0){start=backwards?last:first;end=backwards?lastEnd:firstEnd;}
-        if(start<0)return;
+        auto *e=current().editor;Search re(lastFind,lastRegex,lastCase,lastWhole);
+        auto cursor=e->textCursor();
+        auto result=re.run(e->toPlainText(),backwards?Search::Previous:Search::Next,cursor);
+        if(result.ranges.isEmpty())return;
+        int start=result.ranges[0],end=result.ranges[1];
         e->clearCursors();cursor.setPosition(start);cursor.setPosition(end,QTextCursor::KeepAnchor);e->setTextCursor(cursor);
     }
     QGraphicsView *historyGraph=nullptr;
@@ -710,9 +712,9 @@ class Window : public QMainWindow {
         selectButton->setEnabled(!large);
         if(large){regexBox->setChecked(false);wholeBox->setChecked(false);caseBox->setChecked(true);replaceRow->hide();}
         syncSearch();if(large){searchMessage->setText("Whole-file literal search");return;}
-        auto re=searchPattern(lastFind,lastRegex,lastCase,lastWhole);if(!re.isValid()){searchMessage->setText(re.errorString());return;}
-        int n=0;if(!lastFind.isEmpty()){auto text=current().editor->toPlainText();auto it=re.globalMatch(text);while(it.hasNext()){it.next();++n;}}
-        searchMessage->setText(QString("%1 matches").arg(n));
+        Search re(lastFind,lastRegex,lastCase,lastWhole);
+        auto result=re.run(current().editor->toPlainText(),Search::Count);
+        searchMessage->setText(result.count<0?result.output:QString("%1 matches").arg(result.count));
     }
     void setupSearch(QVBoxLayout *layout){
         searchPanel=new QWidget;searchPanel->setObjectName("searchPanel");auto *outer=new QVBoxLayout(searchPanel);outer->setContentsMargins(6,4,6,4);outer->setSpacing(3);
@@ -723,12 +725,12 @@ class Window : public QMainWindow {
         findField=new QLineEdit;findField->setPlaceholderText("Find");row->addWidget(findField,1);
         auto navigate=[this](bool backwards){syncSearch();if(!lastFind.isEmpty())findAgain(backwards);};
         button(row,"Previous",[=]{navigate(true);});button(row,"Next",[=]{navigate(false);});
-        selectButton=button(row,"Find all",[this]{syncSearch();if(lastFind.isEmpty()||current().largeSize)return;auto re=searchPattern(lastFind,lastRegex,lastCase,lastWhole);if(!re.isValid())return;auto *e=current().editor;auto matches=e->matches(re);if(!matches.isEmpty()){e->selectMatches(matches);closeSearch();}});
+        selectButton=button(row,"Find all",[this]{syncSearch();if(lastFind.isEmpty()||current().largeSize)return;Search re(lastFind,lastRegex,lastCase,lastWhole);auto *e=current().editor;auto matches=e->matches(re);if(!matches.isEmpty()){e->selectMatches(matches);closeSearch();}});
         button(row,"×",[this]{closeSearch();});
         replaceRow=new QWidget;auto *r=new QHBoxLayout(replaceRow);r->setContentsMargins(0,0,0,0);r->setSpacing(4);outer->addWidget(replaceRow);
         replaceField=new QLineEdit;replaceField->setPlaceholderText("Replace");r->addWidget(replaceField,1);
-        button(r,"Replace",[this]{syncSearch();auto *e=current().editor;if(lastFind.isEmpty()||e->isReadOnly()||current().largeSize)return;auto re=searchPattern(lastFind,lastRegex,lastCase,lastWhole);if(!re.isValid())return;auto c=e->textCursor();auto m=re.match(e->toPlainText(),c.selectionStart());if(!m.hasMatch()||m.capturedStart()!=c.selectionStart()||m.capturedEnd()!=c.selectionEnd()){findAgain(false);return;}c.insertText(lastRegex?Editor::expandReplacement(replaceField->text(),m):replaceField->text());e->setTextCursor(c);findAgain(false);countSearch();});
-        button(r,"Replace all",[this]{syncSearch();auto *e=current().editor;if(lastFind.isEmpty()||e->isReadOnly()||current().largeSize)return;auto re=searchPattern(lastFind,lastRegex,lastCase,lastWhole);if(!re.isValid())return;int n=e->replaceAll(re,replaceField->text(),lastRegex);searchTimer->stop();searchMessage->setText(QString("%1 replaced").arg(n));});
+        button(r,"Replace",[this]{syncSearch();auto *e=current().editor;if(lastFind.isEmpty()||e->isReadOnly()||current().largeSize)return;Search re(lastFind,lastRegex,lastCase,lastWhole);auto c=e->textCursor();auto result=re.run(e->toPlainText(),Search::Replace,c,replaceField->text());if(result.ranges.isEmpty()){findAgain(false);return;}c.insertText(result.output);e->setTextCursor(c);findAgain(false);countSearch();});
+        button(r,"Replace all",[this]{syncSearch();auto *e=current().editor;if(lastFind.isEmpty()||e->isReadOnly()||current().largeSize)return;Search re(lastFind,lastRegex,lastCase,lastWhole);int n=e->replaceAll(re,replaceField->text(),lastRegex);searchTimer->stop();if(n<0)countSearch();else searchMessage->setText(QString("%1 replaced").arg(n));});
         searchMessage=new QLabel;outer->addWidget(searchMessage);layout->addWidget(searchPanel);searchPanel->hide();
         searchTimer=new QTimer(searchPanel);searchTimer->setSingleShot(true);connect(searchTimer,&QTimer::timeout,this,[this]{countSearch();});
         connect(findField,&QLineEdit::textChanged,this,[this]{syncSearch();searchTimer->start(100);});
@@ -953,12 +955,12 @@ static int benchmark(){
     Editor e;QString text;for(int i=0;i<100000;++i)text+="A line of plain text with a matching word.\n";
     QElapsedTimer timer;timer.start();e.setPlainText(text);fprintf(stderr,"load ms %lld bytes %lld\n",(long long)timer.elapsed(),(long long)text.toUtf8().size());
     timer.restart();for(int i=0;i<100;++i){e.moveCursor(QTextCursor::End);e.insertPlainText("x");}fprintf(stderr,"100 single edits ms %lld\n",(long long)timer.elapsed());e.setPlainText(text);
-    timer.restart();auto matches=e.matches(QRegularExpression("matching"));fprintf(stderr,"search ms %lld matches %lld\n",(long long)timer.elapsed(),(long long)matches.size());
+    timer.restart();auto matches=e.matches(Search("matching"));fprintf(stderr,"search ms %lld matches %lld\n",(long long)timer.elapsed(),(long long)matches.size());
     if(matches.size()!=100000)return 31;
     timer.restart();e.selectMatches(matches.mid(0,1000));matches.clear();QKeyEvent key(QEvent::KeyPress,Qt::Key_X,Qt::NoModifier,"x");QApplication::sendEvent(&e,&key);fprintf(stderr,"1000 edits ms %lld\n",(long long)timer.elapsed());
     if(e.toPlainText().count("matching")!=99000)return 32;
     timer.restart();e.deleteAll(true,false);fprintf(stderr,"1000 deletions ms %lld\n",(long long)timer.elapsed());
-    timer.restart();int n=e.replaceAll(QRegularExpression("(matching)"),"$1!",true);fprintf(stderr,"99000 regex replacements ms %lld\n",(long long)timer.elapsed());return n==99000?0:34;
+    timer.restart();int n=e.replaceAll(Search("(matching)"),"$1!",true);fprintf(stderr,"99000 regex replacements ms %lld\n",(long long)timer.elapsed());return n==99000?0:34;
 }
 static int smoke() {
     Editor e;
@@ -992,28 +994,28 @@ static int smoke() {
     if(e.toPlainText()!="x x") return 11;
     e.undo(); if(e.toPlainText()!="hello hello") return 12;
     e.clearCursors();e.setPlainText("cat12 dog34 cat56");
-    auto matches=e.matches(QRegularExpression("cat[0-9]+"));
+    auto matches=e.matches(Search("cat[0-9]+"));
     if(matches.size()!=2)return 13;
     e.selectMatches(matches);QApplication::sendEvent(&e,&key);
     if(e.toPlainText()!="x dog34 x")return 14;
     QKeyEvent paste(QEvent::KeyPress,Qt::Key_V,Qt::ControlModifier);
     QApplication::clipboard()->setText("!");QApplication::sendEvent(&e,&paste);
     if(e.toPlainText()!="x! dog34 x!")return 15;
-    e.clearCursors();e.setPlainText(QString("cat dog ").repeated(100));e.selectMatches(e.matches(QRegularExpression("cat")));e.insertAll("X");
+    e.clearCursors();e.setPlainText(QString("cat dog ").repeated(100));e.selectMatches(e.matches(Search("cat")));e.insertAll("X");
     if(e.toPlainText()!=QString("X dog ").repeated(100)||e.extra.size()!=99)return 41;
     e.insertAll("!");if(e.toPlainText()!=QString("X! dog ").repeated(100))return 42;
     e.clearCursors();e.undo();if(e.toPlainText()!=QString("X dog ").repeated(100))return 43;
     e.undo();if(e.toPlainText()!=QString("cat dog ").repeated(100))return 44;
-    e.clearCursors();e.setPlainText(QString("cat dog ").repeated(100));e.selectMatches(e.matches(QRegularExpression("cat")));e.deleteAll(false,false);
+    e.clearCursors();e.setPlainText(QString("cat dog ").repeated(100));e.selectMatches(e.matches(Search("cat")));e.deleteAll(false,false);
     if(e.toPlainText()!=QString(" dog ").repeated(100))return 45;
     e.clearCursors();e.undo();if(e.toPlainText()!=QString("cat dog ").repeated(100))return 46;
-    e.setPlainText("a12 b34");if(e.replaceAll(QRegularExpression("([a-z])([0-9]+)"),"$2-$1",true)!=2||e.toPlainText()!="12-a 34-b")return 47;
+    e.setPlainText("a12 b34");if(e.replaceAll(Search("([a-z])([0-9]+)"),"$2-$1",true)!=2||e.toPlainText()!="12-a 34-b")return 47;
     e.undo();if(e.toPlainText()!="a12 b34")return 48;
-    e.setPlainText("a\nb");if(e.replaceAll(QRegularExpression("^",QRegularExpression::MultilineOption),">",false)!=2||e.toPlainText()!=">a\n>b")return 49;
+    e.setPlainText("a\nb");if(e.replaceAll(Search("^"),">",false)!=2||e.toPlainText()!=">a\n>b")return 49;
     e.clearCursors();e.setPlainText("first\nsecond");e.moveCursor(QTextCursor::Start);e.selectLine();if(e.textCursor().selectedText()!=QString("first")+QChar::ParagraphSeparator)return 51;
     e.clearCursors();e.moveCursor(QTextCursor::Start);e.duplicate();if(e.toPlainText()!="first\nfirst\nsecond")return 52;
     e.clearCursors();e.setPlainText(QString("cat dog ").repeated(40000));e.moveCursor(QTextCursor::End);e.insertPlainText("tail");
-    if(e.replaceAll(QRegularExpression("cat"),"X",false)!=40000)return 61;
+    if(e.replaceAll(Search("cat"),"X",false)!=40000)return 61;
     if(!e.toPlainText().startsWith("X dog "))return 62;
     e.undo();if(!e.toPlainText().startsWith("cat dog ")||!e.toPlainText().endsWith("tail"))return 63;
     e.redo();if(!e.toPlainText().startsWith("X dog "))return 64;
@@ -1021,12 +1023,12 @@ static int smoke() {
     e.redo();e.redo();if(!e.toPlainText().startsWith("X dog ")||!e.toPlainText().endsWith("tail"))return 66;
     e.undo();e.insertPlainText("new");QApplication::processEvents();e.redo();if(e.toPlainText().startsWith("X dog "))return 67;
     e.clearCursors();e.setPlainText("abcdef");QTextCursor a(e.document()),b(e.document());a.setPosition(1);a.setPosition(4,QTextCursor::KeepAnchor);b.setPosition(3);b.setPosition(5,QTextCursor::KeepAnchor);e.selectMatches({a,b});e.insertAll("X");if(e.toPlainText()!="aXf")return 71;
-    e.clearCursors();e.setPlainText("a a");e.selectMatches(e.matches(QRegularExpression("a")));QInputMethodEvent ime;ime.setCommitString(QString::fromUtf8(QByteArray::fromHex("e697a5")));QApplication::sendEvent(&e,&ime);if(e.toPlainText()!=QString::fromUtf8(QByteArray::fromHex("e697a520e697a5")))return 72;
-    e.clearCursors();e.setPlainText("a\nb");e.selectMatches(e.matches(QRegularExpression("^",QRegularExpression::MultilineOption)));e.insertAll(">");if(e.toPlainText()!=">a\n>b")return 73;
+    e.clearCursors();e.setPlainText("a a");e.selectMatches(e.matches(Search("a")));QInputMethodEvent ime;ime.setCommitString(QString::fromUtf8(QByteArray::fromHex("e697a5")));QApplication::sendEvent(&e,&ime);if(e.toPlainText()!=QString::fromUtf8(QByteArray::fromHex("e697a520e697a5")))return 72;
+    e.clearCursors();e.setPlainText("a\nb");e.selectMatches(e.matches(Search("^")));e.insertAll(">");if(e.toPlainText()!=">a\n>b")return 73;
     e.clearCursors();e.setPlainText("a\nb");e.selectAll();e.splitLines();e.insertAll("X");if(e.toPlainText()!="X\nX")return 74;
     e.clearCursors();auto nbsp=QString::fromUtf8(QByteArray::fromHex("61c2a062"));e.setPlainText(nbsp);if(e.toPlainText()!=nbsp)return 81;
-    e.clearCursors();auto emoji=QString::fromUtf8(QByteArray::fromHex("f09f9880"));e.setPlainText((emoji+" cat ").repeated(200));e.selectMatches(e.matches(QRegularExpression("cat")));e.insertAll(emoji);if(e.toPlainText()!=(emoji+" "+emoji+" ").repeated(200))return 91;
-    e.clearCursors();e.setPlainText(QString("cat "+QString(300,'a')+"\n").repeated(1000));auto original=e.toPlainText();e.selectMatches(e.matches(QRegularExpression("cat")));e.insertAll("X");if(e.toPlainText().count("X")!=1000)return 92;e.undo();if(e.toPlainText()!=original)return 93;
+    e.clearCursors();auto emoji=QString::fromUtf8(QByteArray::fromHex("f09f9880"));e.setPlainText((emoji+" cat ").repeated(200));e.selectMatches(e.matches(Search("cat")));e.insertAll(emoji);if(e.toPlainText()!=(emoji+" "+emoji+" ").repeated(200))return 91;
+    e.clearCursors();e.setPlainText(QString("cat "+QString(300,'a')+"\n").repeated(1000));auto original=e.toPlainText();e.selectMatches(e.matches(Search("cat")));e.insertAll("X");if(e.toPlainText().count("X")!=1000)return 92;e.undo();if(e.toPlainText()!=original)return 93;
     e.clearCursors();e.setPlainText("a\nb");e.moveCursor(QTextCursor::End);e.insertPlainText(emoji);if(e.toPlainText()!=e.document()->toRawText().replace(QChar::ParagraphSeparator,'\n'))return 94;
     e.undo();if(e.toPlainText()!="a\nb")return 95;e.redo();if(e.toPlainText()!="a\nb"+emoji)return 96;
     auto unicode=QString::fromUtf8(QByteArray::fromHex("65cc8120e697a5e69cace8aa9e20d8a7d984d8b9d8b1d8a8d98ad8a920f09f98800a"));
