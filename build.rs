@@ -28,7 +28,7 @@ fn main() {
         .file("src/ui.cpp")
         .file(resource)
         .include(&headers);
-    for module in ["QtCore", "QtGui", "QtWidgets", "QtNetwork"] {
+    for module in ["QtCore", "QtGui", "QtWidgets", "QtNetwork", "QtConcurrent"] {
         build.include(format!("{headers}/{module}"));
     }
     build.compile("myted_ui");
@@ -36,7 +36,13 @@ fn main() {
         "cargo:rustc-link-search=native={}",
         query("QT_INSTALL_LIBS")
     );
-    for lib in ["Qt6Widgets", "Qt6Gui", "Qt6Core", "Qt6Network"] {
+    for lib in [
+        "Qt6Widgets",
+        "Qt6Gui",
+        "Qt6Core",
+        "Qt6Network",
+        "Qt6Concurrent",
+    ] {
         println!("cargo:rustc-link-lib={lib}");
     }
     println!("cargo:rerun-if-changed=src/ui.cpp");

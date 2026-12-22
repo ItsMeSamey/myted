@@ -93,6 +93,16 @@ fn detect(path: &str, text: &str) -> &'static str {
         return "Python";
     }
     let lower = t.to_ascii_lowercase();
+    if t.lines()
+        .take(5)
+        .any(|l| l.contains(" ERROR ") || l.contains(" WARN ") || l.contains(" INFO "))
+    {
+        return "Log";
+    }
+    if t.starts_with('[') && t.contains(']') && t.contains('=') && !t.contains(" = ") {
+        return "INI";
+    }
+
     if t.starts_with("package main") || t.starts_with("func ") {
         return "Go";
     }
@@ -232,6 +242,91 @@ pub fn language_names() -> Vec<&'static str> {
 }
 pub fn highlight(path: &str, text: &str, dark: bool) -> serde_json::Value {
     let name = detect(path, text);
+    if matches!(name, "CSV" | "Log" | "Subtitles" | "INI" | "Dockerfile") {
+        let mut spans = Vec::new();
+        let mut pos = 0;
+        let colors = if dark {
+            ["#91b9df", "#a6da95", "#e5b987", "#c6a0f6"]
+        } else {
+            ["#2459a6", "#39733a", "#985b20", "#7746a8"]
+        };
+        for line in text.split_inclusive('\n') {
+            let len = line.encode_utf16().count();
+            if name == "CSV" {
+                let sep = if line.contains('\t') { '\t' } else { ',' };
+                let mut quoted = false;
+                let mut start = 0;
+                let mut col = 0;
+                let mut off = 0;
+                for c in line.chars() {
+                    if c == '"' {
+                        quoted = !quoted;
+                    }
+                    if c == sep && !quoted {
+                        spans.push(serde_json::json!([
+                            pos + start,
+                            off - start,
+                            colors[col % 4]
+                        ]));
+                        col += 1;
+                        start = off + 1;
+                    }
+                    off += c.len_utf16();
+                }
+                if off > start {
+                    spans.push(serde_json::json!([
+                        pos + start,
+                        off - start,
+                        colors[col % 4]
+                    ]));
+                }
+            } else {
+                let trimmed = line.trim_start();
+                let color = if name == "Log" {
+                    if trimmed.contains("ERROR") || trimmed.contains("FATAL") {
+                        if dark { "#ed8796" } else { "#a02020" }
+                    } else if trimmed.contains("WARN") {
+                        colors[2]
+                    } else {
+                        colors[0]
+                    }
+                } else if name == "Subtitles" {
+                    if trimmed.contains(" --> ") {
+                        colors[2]
+                    } else if trimmed.trim().chars().all(|c| c.is_ascii_digit()) {
+                        colors[0]
+                    } else {
+                        ""
+                    }
+                } else if trimmed.starts_with('#') || trimmed.starts_with(';') {
+                    if dark { "#858b98" } else { "#777777" }
+                } else if trimmed.starts_with('[') {
+                    colors[3]
+                } else {
+                    colors[0]
+                };
+                if !color.is_empty() {
+                    let n = if name == "INI" && line.contains('=') {
+                        line.split_once('=').unwrap().0.encode_utf16().count()
+                    } else if name == "Dockerfile" {
+                        line.split_whitespace()
+                            .next()
+                            .unwrap_or("")
+                            .encode_utf16()
+                            .count()
+                    } else {
+                        len
+                    };
+                    spans.push(serde_json::json!([pos, n, color]));
+                }
+            }
+            pos += len;
+        }
+        return serde_json::json!({"language":name,"spans":spans,"engine":"structured"});
+    }
+    if name == "Plain Text" {
+        return serde_json::json!({"language":name,"spans":[],"engine":"plain"});
+    }
     let mut spans = Vec::new();
     if let Some(language) = grammar(name) {
         let mut parser = tree_sitter::Parser::new();

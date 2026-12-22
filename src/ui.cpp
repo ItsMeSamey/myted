@@ -1,4 +1,5 @@
 #include <QtWidgets>
+#include <QtConcurrent>
 #include <QSyntaxHighlighter>
 #include <QRegularExpression>
 #include <algorithm>
@@ -55,12 +56,28 @@ extern "C" char *syntax_languages();
 extern "C" char *syntax_highlight(const char *,const char *,bool);
 class Highlight : public QSyntaxHighlighter {
     struct Span {int start,length;QColor color;};
-    QList<Span> spans;QTimer timer;
+    QList<Span> spans;QTimer timer;QFutureWatcher<QByteArray> worker;quint64 generation=0,running=0;bool pending=false;
+    void applyResult(const QByteArray &bytes){auto result=QJsonDocument::fromJson(bytes).object();spans.clear();language=result["language"].toString("Plain Text");for(auto v:result["spans"].toArray()){auto a=v.toArray();spans.append({a[0].toInt(),a[1].toInt(),QColor(a[2].toString())});}std::sort(spans.begin(),spans.end(),[](auto a,auto b){return a.start<b.start;});rehighlight();if(changed)changed();}
 public:
     QString path,overrideLanguage,language="Plain Text";std::function<void()> changed;
     bool dark=true;
-    Highlight(QTextDocument *d):QSyntaxHighlighter(d){timer.setSingleShot(true);timer.setInterval(180);connect(&timer,&QTimer::timeout,this,[this]{refresh();});connect(d,&QTextDocument::contentsChange,this,[this](int,int removed,int added){if(removed||added)timer.start();});timer.start();}
-    void refresh(){if(!document())return;auto text=document()->toPlainText();spans.clear();if(text.size()<=1024*1024){auto result=QJsonDocument::fromJson(take(syntax_highlight((overrideLanguage.isEmpty()?path:"syntax:"+overrideLanguage).toUtf8().constData(),text.toUtf8().constData(),dark))).object();language=result["language"].toString("Plain Text");for(auto v:result["spans"].toArray()){auto a=v.toArray();spans.append({a[0].toInt(),a[1].toInt(),QColor(a[2].toString())});}std::sort(spans.begin(),spans.end(),[](auto a,auto b){return a.start<b.start;});}else language="Plain Text (large file)";rehighlight();if(changed)changed();}
+    Highlight(QTextDocument *d):QSyntaxHighlighter(d){
+        timer.setSingleShot(true);timer.setInterval(180);
+        connect(&timer,&QTimer::timeout,this,[this]{refresh();});
+        connect(d,&QTextDocument::contentsChange,this,[this](int,int removed,int added){if(removed||added){++generation;spans.clear();timer.start();}});
+        connect(&worker,&QFutureWatcher<QByteArray>::finished,this,[this]{pending=false;if(running==generation)applyResult(worker.result());else if(!timer.isActive())timer.start(0);});
+        timer.start();
+    }
+    void refresh(){
+        if(!document())return;
+        ++generation;if(pending)return;
+        auto text=document()->toPlainText();auto source=(overrideLanguage.isEmpty()?path:"syntax:"+overrideLanguage).toUtf8();bool theme=dark;
+        // Bound work for exceptionally large buffers; mapped pages are always below this limit.
+        if(text.size()>8*1024*1024){text.truncate(8*1024*1024);if(!text.isEmpty()&&text.back().isHighSurrogate())text.chop(1);}
+        auto bytes=text.toUtf8();running=generation;pending=true;
+        worker.setFuture(QtConcurrent::run([source,bytes,theme]{return take(syntax_highlight(source.constData(),bytes.constData(),theme));}));
+    }
+    void waitForHighlight(){worker.waitForFinished();if(running==generation)applyResult(worker.result());}
     void highlightBlock(const QString &s) override {int start=currentBlock().position(),end=start+s.size();auto it=std::lower_bound(spans.begin(),spans.end(),start,[](auto a,int b){return a.start+a.length<=b;});for(;it!=spans.end()&&it->start<end;++it){int a=qMax(start,it->start),b=qMin(end,it->start+it->length);if(b>a)setFormat(a-start,b-a,it->color);}}
 };
 
@@ -813,7 +830,7 @@ public:
         QFile check(d.path);return check.open(QIODevice::ReadOnly)&&check.size()==3LL*1024*1024*1024+3&&check.seek(at)&&check.read(5)=="XYZaa";
     }
     bool syntaxSmoke(){
-        show();add({},"{\n  \"name\": \"value\",\n  \"count\": 42\n}","Scratch");auto *e=current().editor;e->highlight->refresh();QApplication::processEvents();if(e->highlight->language!="JSON"||e->document()->findBlockByNumber(1).layout()->formats().isEmpty())return false;
+        show();add({},"{\n  \"name\": \"value\",\n  \"count\": 42\n}","Scratch");auto *e=current().editor;e->highlight->refresh();e->highlight->waitForHighlight();QApplication::processEvents();if(e->highlight->language!="JSON"||e->document()->findBlockByNumber(1).layout()->formats().isEmpty())return false;
         if(qEnvironmentVariableIsSet("MYTED_SYNTAX_SCREENSHOT"))grab().save(qEnvironmentVariable("MYTED_SYNTAX_SCREENSHOT"));
         return true;
     }
