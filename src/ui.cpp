@@ -3,6 +3,7 @@
 #include <QSyntaxHighlighter>
 #include <QRegularExpression>
 #include <algorithm>
+#include <memory>
 #include <QStringDecoder>
 #include <QStringEncoder>
 #include <QTextBoundaryFinder>
@@ -53,9 +54,13 @@ static QByteArray fingerprint(const QString &path){
     QCryptographicHash hash(QCryptographicHash::Sha256);if(!hash.addData(&f))return {};return hash.result();
 }
 extern "C" char *syntax_languages();
+extern "C" void *syntax_cache_new();
+extern "C" void syntax_cache_free(void *);
+extern "C" char *syntax_cached(void *,const char *,const char *,bool);
 extern "C" char *syntax_highlight(const char *,const char *,bool);
 class Highlight : public QSyntaxHighlighter {
     struct Span {int start,length;QColor color;};
+    std::shared_ptr<void> cache{syntax_cache_new(),syntax_cache_free};
     QList<Span> spans;QTimer timer;QFutureWatcher<QByteArray> worker;quint64 generation=0,running=0;bool pending=false;
     void applyResult(const QByteArray &bytes){auto result=QJsonDocument::fromJson(bytes).object();spans.clear();language=result["language"].toString("Plain Text");for(auto v:result["spans"].toArray()){auto a=v.toArray();spans.append({a[0].toInt(),a[1].toInt(),QColor(a[2].toString())});}std::sort(spans.begin(),spans.end(),[](auto a,auto b){return a.start<b.start;});rehighlight();if(changed)changed();}
 public:
@@ -75,7 +80,7 @@ public:
         // Bound work for exceptionally large buffers; mapped pages are always below this limit.
         if(text.size()>8*1024*1024){text.truncate(8*1024*1024);if(!text.isEmpty()&&text.back().isHighSurrogate())text.chop(1);}
         auto bytes=text.toUtf8();running=generation;pending=true;
-        worker.setFuture(QtConcurrent::run([source,bytes,theme]{return take(syntax_highlight(source.constData(),bytes.constData(),theme));}));
+        worker.setFuture(QtConcurrent::run([source,bytes,theme,cache=cache]{return take(syntax_cached(cache.get(),source.constData(),bytes.constData(),theme));}));
     }
     void waitForHighlight(){worker.waitForFinished();if(running==generation)applyResult(worker.result());}
     void highlightBlock(const QString &s) override {int start=currentBlock().position(),end=start+s.size();auto it=std::lower_bound(spans.begin(),spans.end(),start,[](auto a,int b){return a.start+a.length<=b;});for(;it!=spans.end()&&it->start<end;++it){int a=qMax(start,it->start),b=qMin(end,it->start+it->length);if(b>a)setFormat(a-start,b-a,it->color);}}

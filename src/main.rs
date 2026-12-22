@@ -279,3 +279,28 @@ pub unsafe extern "C" fn syntax_highlight(
 pub extern "C" fn syntax_languages() -> *mut c_char {
     output(serde_json::to_string(&syntax::language_names()).unwrap())
 }
+#[unsafe(no_mangle)]
+pub extern "C" fn syntax_cache_new() -> *mut syntax::ParseCache {
+    Box::into_raw(Box::new(syntax::ParseCache::default()))
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn syntax_cache_free(p: *mut syntax::ParseCache) {
+    drop(unsafe { Box::from_raw(p) });
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn syntax_cached(
+    p: *mut syntax::ParseCache,
+    path: *const c_char,
+    text: *const c_char,
+    dark: bool,
+) -> *mut c_char {
+    output(
+        syntax::highlight_cached(
+            unsafe { input(path) },
+            unsafe { input(text) },
+            dark,
+            unsafe { &mut *p },
+        )
+        .to_string(),
+    )
+}

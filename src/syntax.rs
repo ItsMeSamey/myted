@@ -240,7 +240,81 @@ pub fn language_names() -> Vec<&'static str> {
     names.dedup();
     names
 }
+#[derive(Default)]
+pub struct ParseCache {
+    name: String,
+    text: String,
+    tree: Option<tree_sitter::Tree>,
+}
+impl ParseCache {
+    fn parse(
+        &mut self,
+        name: &str,
+        text: &str,
+        language: &tree_sitter::Language,
+    ) -> Option<tree_sitter::Tree> {
+        let mut parser = tree_sitter::Parser::new();
+        parser.set_language(language).ok()?;
+        if self.name == name && self.text == text {
+            if let Some(tree) = &self.tree {
+                return Some(tree.clone());
+            }
+        }
+        if self.name != name {
+            self.tree = None;
+        }
+        if let Some(tree) = self.tree.as_mut() {
+            let old = self.text.as_bytes();
+            let new = text.as_bytes();
+            let mut start = old.iter().zip(new).take_while(|(a, b)| a == b).count();
+            while !self.text.is_char_boundary(start) || !text.is_char_boundary(start) {
+                start -= 1;
+            }
+            let mut suffix = old[start..]
+                .iter()
+                .rev()
+                .zip(new[start..].iter().rev())
+                .take_while(|(a, b)| a == b)
+                .count();
+            while !self.text.is_char_boundary(old.len() - suffix)
+                || !text.is_char_boundary(new.len() - suffix)
+            {
+                suffix -= 1;
+            }
+            fn point(s: &[u8], n: usize) -> tree_sitter::Point {
+                let prefix = &s[..n];
+                tree_sitter::Point {
+                    row: prefix.iter().filter(|&&c| c == b'\n').count(),
+                    column: prefix.iter().rev().take_while(|&&c| c != b'\n').count(),
+                }
+            }
+            let old_end = old.len() - suffix;
+            let new_end = new.len() - suffix;
+            tree.edit(&tree_sitter::InputEdit {
+                start_byte: start,
+                old_end_byte: old_end,
+                new_end_byte: new_end,
+                start_position: point(old, start),
+                old_end_position: point(old, old_end),
+                new_end_position: point(new, new_end),
+            });
+        }
+        let tree = parser.parse(text, self.tree.as_ref())?;
+        self.name = name.to_owned();
+        self.text = text.to_owned();
+        self.tree = Some(tree.clone());
+        Some(tree)
+    }
+}
 pub fn highlight(path: &str, text: &str, dark: bool) -> serde_json::Value {
+    highlight_cached(path, text, dark, &mut ParseCache::default())
+}
+pub fn highlight_cached(
+    path: &str,
+    text: &str,
+    dark: bool,
+    cache: &mut ParseCache,
+) -> serde_json::Value {
     let name = detect(path, text);
     if matches!(name, "CSV" | "Log" | "Subtitles" | "INI" | "Dockerfile") {
         let mut spans = Vec::new();
@@ -329,9 +403,8 @@ pub fn highlight(path: &str, text: &str, dark: bool) -> serde_json::Value {
     }
     let mut spans = Vec::new();
     if let Some(language) = grammar(name) {
-        let mut parser = tree_sitter::Parser::new();
-        if parser.set_language(&language).is_ok() {
-            if let Some(tree) = parser.parse(text, None) {
+        {
+            if let Some(tree) = cache.parse(name, text, &language) {
                 let mut stack = vec![tree.root_node()];
                 // Convert byte offsets once, including supplementary Unicode characters.
                 let mut offsets = vec![0; text.len() + 1];
@@ -398,6 +471,17 @@ pub fn highlight(path: &str, text: &str, dark: bool) -> serde_json::Value {
     }
     let syntax = SYNTAX
         .find_syntax_by_name(name)
+        .or_else(|| {
+            SYNTAX.find_syntax_by_token(match name {
+                "INI" => "ini",
+                "Dockerfile" => "Dockerfile",
+                "Markdown" => "md",
+                "Diff" => "diff",
+                "SQL" => "sql",
+                "XML" => "xml",
+                _ => name,
+            })
+        })
         .unwrap_or_else(|| SYNTAX.find_syntax_plain_text());
     let theme = &THEMES.themes[if dark {
         "base16-ocean.dark"
@@ -427,6 +511,22 @@ pub fn highlight(path: &str, text: &str, dark: bool) -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn incremental() {
+        let mut cache = ParseCache::default();
+        for (path, text) in [
+            ("a.json", "{\"x\":\"😀\"}"),
+            ("a.json", "{\"x\":\"😃\",\"y\":2}"),
+            ("a.json", "{}"),
+            ("a.rs", "fn main() {}"),
+            ("a.rs", "fn main() { let x = 1; }"),
+        ] {
+            assert_eq!(
+                highlight_cached(path, text, true, &mut cache),
+                highlight(path, text, true)
+            );
+        }
+    }
     #[test]
     fn scratch() {
         assert_eq!(detect("", "{\"a\":1}"), "JSON");
