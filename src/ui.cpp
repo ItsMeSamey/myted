@@ -77,10 +77,11 @@ public:
     Highlight(QTextDocument *d):QSyntaxHighlighter(d){
         timer.setSingleShot(true);timer.setInterval(180);
         connect(&timer,&QTimer::timeout,this,[this]{refresh();});
-        connect(d,&QTextDocument::contentsChange,this,[this](int,int removed,int added){if(removed||added){++generation;spans.clear();coveredStart=coveredEnd=-1;timer.start();}});
+        watchDocument(d);
         connect(&worker,&QFutureWatcher<QByteArray>::finished,this,[this]{pending=false;if(running==generation)applyResult(worker.result());else if(!timer.isActive())timer.start(0);});
         timer.start();
     }
+    void watchDocument(QTextDocument *d){connect(d,&QTextDocument::contentsChange,this,[this](int,int removed,int added){if(removed||added){++generation;spans.clear();coveredStart=coveredEnd=-1;timer.start();}});}
     void viewportAt(int position){
         if(!document()||document()->characterCount()<=8*1024*1024)return;
         if(position>=coveredStart&&position<coveredEnd-65536)return;
@@ -115,6 +116,7 @@ class Editor : public QPlainTextEdit {
     QWidget *gutter;
     void *rope=rope_new();
     QMetaObject::Connection ropeConnection;
+    int changeCount=0,changePos=0,changeRemoved=0;QString changeInserted;
     QString rawText() const {auto text=document()->toRawText();text.replace(QChar::ParagraphSeparator,'\n');return text;}
     void resetRope(){auto text=rawText();rope_reset(rope,text.utf16(),text.size());}
     void bindRope(){
@@ -122,10 +124,10 @@ class Editor : public QPlainTextEdit {
         ropeConnection=connect(document(),&QTextDocument::contentsChange,this,[this](int pos,int removed,int added){
             // Qt includes an implicit final paragraph marker in some change notifications.
             int end=document()->characterCount()-1;
-            if(pos>end||pos+added>end){resetRope();return;}
+            if(pos>end||pos+added>end){changeCount=2;resetRope();return;}
             QTextCursor c(document());c.setPosition(pos);c.setPosition(pos+added,QTextCursor::KeepAnchor);
             auto text=c.selectedText();text.replace(QChar::ParagraphSeparator,'\n');
-            if(!rope_edit(rope,pos,removed,text.utf16(),text.size()))resetRope();
+            if(!rope_edit(rope,pos,removed,text.utf16(),text.size())){changeCount=2;resetRope();}else if(++changeCount==1){changePos=pos;changeRemoved=removed;changeInserted=text;}
         });
     }
     struct Revision {int parent=-1,preferred=-1;QByteArray text;QDateTime time;QList<QPair<int,int>> cursors;int offset=-1,removed=0;};
@@ -142,16 +144,23 @@ class Editor : public QPlainTextEdit {
     QByteArray packedText() const {return qCompress(rawText().toUtf8(),1);}
     QList<QPair<int,int>> cursorState() const {QList<QPair<int,int>> out;auto all=extra;all.prepend(textCursor());for(auto c:all)out.append({c.anchor(),c.position()});return out;}
     void recordRevision(){
-        if(switching)return;
-        auto text=rawText();if(revision>=0&&historyText==text)return;
-        int parent=revision;revision=revisions.size();
+        if(switching){changeCount=0;return;}
+        int parent=revision;int next=revisions.size();
         Revision node{parent,-1,{},QDateTime::currentDateTime(),cursorState()};
-        if(parent<0||revision%64==0)node.text=qCompress(text.toUtf8(),1);
-        else{
-            size_t offset,removed,inserted;history_delta(historyText.utf16(),historyText.size(),text.utf16(),text.size(),&offset,&removed,&inserted);
-            node.offset=offset;node.removed=removed;node.text=qCompress(text.mid(offset,inserted).toUtf8(),1);
+        bool direct=parent>=0&&next%64!=0&&changeCount==1&&changePos>=0&&changeRemoved>=0&&changePos+changeRemoved<=historyText.size()&&historyText.size()-changeRemoved+changeInserted.size()==document()->characterCount()-1;
+        if(direct&&((changePos<historyText.size()&&historyText[changePos].isLowSurrogate())||(changePos+changeRemoved<historyText.size()&&historyText[changePos+changeRemoved].isLowSurrogate())))direct=false;
+        changeCount=0;
+        if(direct){
+            if(historyText.mid(changePos,changeRemoved)==changeInserted)return;
+            node.offset=changePos;node.removed=changeRemoved;node.text=qCompress(changeInserted.toUtf8(),1);
+            historyText.replace(changePos,changeRemoved,changeInserted);
+        }else{
+            auto text=rawText();if(parent>=0&&historyText==text)return;
+            if(parent<0||next%64==0)node.text=qCompress(text.toUtf8(),1);
+            else{size_t offset,removed,inserted;history_delta(historyText.utf16(),historyText.size(),text.utf16(),text.size(),&offset,&removed,&inserted);node.offset=offset;node.removed=removed;node.text=qCompress(text.mid(offset,inserted).toUtf8(),1);}
+            historyText=text;
         }
-        revisions.append(node);historyText=text;if(parent>=0)revisions[parent].preferred=revision;
+        revision=next;revisions.append(node);if(parent>=0)revisions[parent].preferred=revision;
     }
     void restoreRevision(int index){
         if(index<0||index>=revisions.size()||index==revision)return;
@@ -161,7 +170,9 @@ class Editor : public QPlainTextEdit {
         document()->setModified(revision!=savedRevision);switching=false;emit textChanged();
     }
     void replaceDocument(const QString &text,int pos){
-        switching=true;clearCursors();QPlainTextEdit::setPlainText(text);resetRope();auto c=textCursor();c.setPosition(qBound(0,pos,document()->characterCount()-1));setTextCursor(c);document()->setModified(true);switching=false;recordRevision();emit textChanged();
+        switching=true;clearCursors();auto *old=document();auto *fresh=new QTextDocument(documentOwner);fresh->setDocumentLayout(new QPlainTextDocumentLayout(fresh));fresh->setDefaultFont(old->defaultFont());fresh->setDocumentMargin(old->documentMargin());fresh->setUndoRedoEnabled(false);fresh->setPlainText(text);
+        highlight->setDocument(nullptr);setDocument(fresh);bindRope();highlight->setDocument(fresh);highlight->watchDocument(fresh);highlight->refresh();old->deleteLater();
+        auto c=textCursor();c.setPosition(qBound(0,pos,document()->characterCount()-1));setTextCursor(c);document()->setModified(true);switching=false;changeCount=0;recordRevision();emit textChanged();
     }
     QObject *documentOwner=new QObject(this);
     bool numbers=true;
@@ -940,6 +951,7 @@ protected:
 static int benchmark(){
     Editor e;QString text;for(int i=0;i<100000;++i)text+="A line of plain text with a matching word.\n";
     QElapsedTimer timer;timer.start();e.setPlainText(text);fprintf(stderr,"load ms %lld bytes %lld\n",(long long)timer.elapsed(),(long long)text.toUtf8().size());
+    timer.restart();for(int i=0;i<100;++i){e.moveCursor(QTextCursor::End);e.insertPlainText("x");}fprintf(stderr,"100 single edits ms %lld\n",(long long)timer.elapsed());e.setPlainText(text);
     timer.restart();auto matches=e.matches(QRegularExpression("matching"));fprintf(stderr,"search ms %lld matches %lld\n",(long long)timer.elapsed(),(long long)matches.size());
     if(matches.size()!=100000)return 31;
     timer.restart();e.selectMatches(matches.mid(0,1000));matches.clear();QKeyEvent key(QEvent::KeyPress,Qt::Key_X,Qt::NoModifier,"x");QApplication::sendEvent(&e,&key);fprintf(stderr,"1000 edits ms %lld\n",(long long)timer.elapsed());
