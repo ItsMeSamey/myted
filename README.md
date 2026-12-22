@@ -4,6 +4,8 @@ A compact Linux text editor for notes, everyday editing and large files. MyTed u
 
 ## Install
 
+On Arch Linux, build and install from this checkout with `makepkg -si`. The package declares runtime, build and optional grammar dependencies separately.
+
 You need Rust with Cargo (edition 2024), a C++17 compiler, Qt 6 development tools including `qmake6` and `rcc`, PCRE2 and pkg-config. Use Qt 6.9 or later for emoji font fallback.
 
 ```sh
