@@ -29,6 +29,8 @@ static QByteArray take(char *p) { QByteArray s(p); release_string(p); return s; 
 extern "C" char *decode_file(const char *,size_t);
 extern "C" char *encode_file(const char *,size_t,const char *,const char *,size_t *);
 extern "C" void free_bytes(char *,size_t);
+extern "C" char *large_page(const char *,quint64,quint64 *,quint64 *,size_t *);
+extern "C" qint64 large_search(const char *,const char *,size_t,quint64,bool,bool(*)(void *,quint64,quint64),void *);
 static bool decodeText(const QByteArray &bytes,QString &text,QString &encoding,QString &newline){
     auto *decoded=decode_file(bytes.constData(),bytes.size());if(!decoded)return false;
     auto result=QJsonDocument::fromJson(take(decoded)).object();text=result["text"].toString();encoding=result["encoding"].toString();newline=result["newline"].toString();return !encoding.isEmpty();
@@ -547,15 +549,8 @@ class Window : public QMainWindow {
     static constexpr qint64 pageBytes=256*1024,largeThreshold=32*1024*1024;
     bool loadPage(Doc &d,qint64 offset){
         if(d.editor->document()->isModified()){status->setText("Save or discard page edits before navigating");return false;}
-        QFile f(d.path);if(!f.open(QIODevice::ReadOnly))return false;
-        d.largeSize=f.size();offset=qBound(qint64(0),offset,qMax(qint64(0),d.largeSize-1));if(!f.seek(offset))return false;
-        auto start=qMax(qint64(0),offset-3);auto length=qMin(pageBytes+6,d.largeSize-start);
-        auto *mapped=f.map(start,length);if(!mapped)return false;
-        qint64 a=offset-start,b=qMin(length,a+pageBytes);
-        while(a>0&&(mapped[a]&0xc0)==0x80)--a;
-        while(b<length&&(mapped[b]&0xc0)==0x80)++b;
-        QByteArray bytes(reinterpret_cast<const char*>(mapped+a),b-a);f.unmap(mapped);
-        offset=start+a;d.pageEnd=start+b;d.pageOriginal=bytes;d.mappedModified=QFileInfo(d.path).lastModified();
+        quint64 start=0,size=0;size_t len=0;auto *data=large_page(d.path.toUtf8().constData(),qMax(qint64(0),offset),&start,&size,&len);if(!data)return false;
+        QByteArray bytes(data,len);free_bytes(data,len);d.largeSize=size;offset=start;d.pageEnd=start+len;d.pageOriginal=bytes;d.mappedModified=QFileInfo(d.path).lastModified();
         d.offset=offset;d.editor->clearCursors();d.editor->setPlainText(QString::fromUtf8(bytes));d.editor->document()->setModified(false);d.editor->setReadOnly(true);updateUi();schedule();return true;
     }
     void openLarge(QString path,qint64 offset=0){
@@ -663,28 +658,21 @@ class Window : public QMainWindow {
         auto p=regex?text:QRegularExpression::escape(text);if(whole&&!p.isEmpty())p="\\b(?:"+p+")\\b";
         return QRegularExpression(p,QRegularExpression::UseUnicodePropertiesOption|QRegularExpression::MultilineOption|(sensitive?QRegularExpression::NoPatternOption:QRegularExpression::CaseInsensitiveOption));
     }
-    bool findLarge(const QString &needle,bool /*sensitive*/){
+    bool findLarge(const QString &needle,bool /*sensitive*/,bool backwards=false){
         auto &d=current();if(!d.largeSize||needle.isEmpty())return false;
-        QFile f(d.path);if(!f.open(QIODevice::ReadOnly))return false;
-        auto query=needle.toUtf8();if(query.size()>pageBytes)return false;
-        auto c=d.editor->textCursor();qint64 origin=d.offset+d.editor->toPlainText().left(c.selectionEnd()).toUtf8().size();
-        QProgressDialog progress("Searching large file...","Cancel",0,100,this);progress.setWindowModality(Qt::ApplicationModal);progress.setMinimumDuration(400);
-        constexpr qint64 chunk=8*1024*1024;
-        for(int pass=0;pass<2;++pass){
-            qint64 end=pass?origin:f.size();
-            for(qint64 at=pass?0:origin;at<end;at+=chunk){
-                qint64 length=qMin(chunk+query.size()-1,f.size()-at);auto *map=f.map(at,length);if(!map)return false;
-                QByteArray view=QByteArray::fromRawData(reinterpret_cast<const char*>(map),length);
-                qsizetype found=view.indexOf(query);f.unmap(map);
-                if(found>=0&&at+found<end){if(!loadPage(d,at+found))return false;auto cursor=d.editor->textCursor();cursor.setPosition(0);cursor.setPosition(qMin(int(needle.size()),d.editor->document()->characterCount()-1),QTextCursor::KeepAnchor);d.editor->setTextCursor(cursor);return true;}
-                progress.setValue(int(100.0*at/f.size()));QApplication::processEvents();if(progress.wasCanceled())return false;
-            }
-        }
+        auto path=d.path;QPointer<Editor> editor=d.editor;auto query=needle.toUtf8();auto c=editor->textCursor();
+        auto prefix=editor->toPlainText().left(backwards?c.selectionStart():c.selectionEnd());if(d.pageOriginal.contains("\r\n"))prefix.replace("\n","\r\n");else if(d.pageOriginal.contains('\r')&&!d.pageOriginal.contains('\n'))prefix.replace('\n','\r');
+        qint64 origin=d.offset+prefix.toUtf8().size();
+        QProgressDialog progress("Searching large file...","Cancel",0,100,this);progress.setWindowModality(Qt::ApplicationModal);progress.setMinimumDuration(400);progress.setAutoClose(false);progress.setAutoReset(false);
+        auto callback=[](void *ctx,quint64 done,quint64 total)->bool{auto *p=static_cast<QProgressDialog*>(ctx);p->setValue(total?int(100.0*done/total):0);QApplication::processEvents();return !p->wasCanceled();};
+        auto found=large_search(path.toUtf8().constData(),query.constData(),query.size(),origin,backwards,callback,&progress);
+        if(found<0||!editor)return false;
+        for(auto &doc:docs)if(doc.editor==editor&&doc.path==path){if(!loadPage(doc,found))return false;auto cursor=editor->textCursor();cursor.setPosition(0);cursor.setPosition(qMin(int(needle.size()),editor->document()->characterCount()-1),QTextCursor::KeepAnchor);editor->setTextCursor(cursor);return true;}
         return false;
     }
     void findAgain(bool backwards){
         if(lastFind.isEmpty()){findReplace();return;}
-        if(current().largeSize){if(backwards){status->setText("Previous match is unavailable for mapped files");return;}if(!findLarge(lastFind,true))status->setText("No further match");return;}
+        if(current().largeSize){if(!findLarge(lastFind,true,backwards))status->setText("No further match");return;}
         auto *e=current().editor;auto re=searchPattern(lastFind,lastRegex,lastCase,lastWhole);if(!re.isValid())return;
         auto text=e->toPlainText();auto it=re.globalMatch(text);auto cursor=e->textCursor();int start=-1,end=-1,first=-1,firstEnd=-1,last=-1,lastEnd=-1;
         while(it.hasNext()){auto m=it.next();int a=m.capturedStart(),b=m.capturedEnd();if(first<0){first=a;firstEnd=b;}last=a;lastEnd=b;
@@ -898,7 +886,7 @@ public:
     bool mappedEditSmoke(){
         QTemporaryFile f;if(!f.open())return false;QByteArray chunk(1024*1024,'a');for(int i=0;i<33;++i)if(f.write(chunk)!=chunk.size())return false;f.flush();openPath(f.fileName());auto &d=current();if(!enablePageEdit(d))return false;d.editor->moveCursor(QTextCursor::Start);d.editor->insertPlainText("XYZ");if(loadPage(d,pageBytes))return false;if(!saveMapped(d))return false;QFile check(d.path);if(!check.open(QIODevice::ReadOnly))return false;return check.size()==33LL*1024*1024+3&&check.read(5)=="XYZaa"&&check.seek(check.size()-3)&&check.readAll()=="aaa";
     }
-    bool largeSmoke(){QTemporaryFile f;if(!f.open()||!f.resize(qint64(3)*1024*1024*1024))return false;f.seek(8*1024*1024-3);f.write("boundary fixture");f.seek(qint64(2)*1024*1024*1024);f.write("large fixture");f.flush();openPath(f.fileName());auto &d=current();if(!d.largeSize||!d.editor->isReadOnly())return false;if(!findLarge("boundary fixture",true)||d.offset!=8*1024*1024-3)return false;return loadPage(d,qint64(2)*1024*1024*1024)&&d.editor->toPlainText().startsWith("large fixture")&&d.editor->toPlainText().size()<=pageBytes;}
+    bool largeSmoke(){QTemporaryFile f;if(!f.open()||!f.resize(qint64(3)*1024*1024*1024))return false;f.seek(8*1024*1024-3);f.write("boundary fixture");f.seek(qint64(2)*1024*1024*1024);f.write("large fixture");f.flush();openPath(f.fileName());auto &d=current();if(!d.largeSize||!d.editor->isReadOnly())return false;if(!findLarge("boundary fixture",true)||d.offset!=8*1024*1024-3)return false;if(!loadPage(d,qint64(2)*1024*1024*1024)||!d.editor->toPlainText().startsWith("large fixture")||d.editor->toPlainText().size()>pageBytes)return false;return findLarge("boundary fixture",true,true)&&current().offset==8*1024*1024-3;}
     bool archiveSmoke(){
         add({},"scratch contents","Scratch",true);if(!renameScratch(stack->currentIndex(),"Named notes"))return false;closeDoc();if(archived.isEmpty())return false;reopenArchived(archived.size()-1);if(current().editor->toPlainText()!="scratch contents"||current().name!="Named notes")return false;
         QTemporaryFile f;if(!f.open())return false;f.write("disk");f.flush();openPath(f.fileName());current().editor->insertPlainText("draft");closeDoc(Keep);openPath(f.fileName());if(current().editor->toPlainText()!="draftdisk")return false;f.seek(0);return f.readAll()=="disk";

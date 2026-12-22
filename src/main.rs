@@ -353,3 +353,46 @@ pub unsafe extern "C" fn encode_file(
 pub unsafe extern "C" fn free_bytes(p: *mut u8, len: usize) {
     drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(p, len)) });
 }
+mod large;
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn large_page(
+    path: *const c_char,
+    offset: u64,
+    start: *mut u64,
+    size: *mut u64,
+    len: *mut usize,
+) -> *mut u8 {
+    let Ok((a, b, bytes)) = large::page(std::path::Path::new(unsafe { input(path) }), offset)
+    else {
+        return std::ptr::null_mut();
+    };
+    let bytes = bytes.into_boxed_slice();
+    unsafe {
+        *start = a;
+        *size = b;
+        *len = bytes.len();
+    }
+    Box::into_raw(bytes) as *mut u8
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn large_search(
+    path: *const c_char,
+    needle: *const u8,
+    len: usize,
+    origin: u64,
+    backwards: bool,
+    callback: extern "C" fn(*mut std::ffi::c_void, u64, u64) -> bool,
+    ctx: *mut std::ffi::c_void,
+) -> i64 {
+    large::search(
+        std::path::Path::new(unsafe { input(path) }),
+        unsafe { std::slice::from_raw_parts(needle, len) },
+        origin,
+        backwards,
+        |a, b| callback(ctx, a, b),
+    )
+    .ok()
+    .flatten()
+    .and_then(|v| i64::try_from(v).ok())
+    .unwrap_or(-1)
+}
