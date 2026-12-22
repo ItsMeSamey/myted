@@ -404,6 +404,7 @@ class Window : public QMainWindow {
     void reopenArchived(int i){auto o=archived.at(i).toObject();archived.removeAt(i);if(o["large"].toBool()){restoreMapped(o);persist();return;}add(o["path"].toString(),o["text"].toString(),o["name"].toString(),o["dirty"].toBool(),o["cursor"].toInt(),o["encoding"].toString("UTF-8"),o["newline"].toString("LF"),QByteArray::fromHex(o["baseline"].toString().toLatin1()));persist();}
     Doc &current() { return docs[stack->currentIndex()]; }
     void updateUi() {
+        if(searchTimer&&searchPanel->isVisible())searchTimer->start(100);
         if (docs.isEmpty()) return;
         auto &d = current(); auto c = d.editor->textCursor();
         setWindowTitle(d.name + (d.editor->document()->isModified() ? " *" : "") + " - MyTed");
@@ -569,7 +570,7 @@ class Window : public QMainWindow {
     }
     void findAgain(bool backwards){
         if(lastFind.isEmpty()){findReplace();return;}
-        if(current().largeSize&&!lastRegex&&!lastWhole&&!backwards){if(!findLarge(lastFind,lastCase))status->setText("No further match");return;}
+        if(current().largeSize){if(backwards){status->setText("Previous match is unavailable for mapped files");return;}if(!findLarge(lastFind,true))status->setText("No further match");return;}
         auto *e=current().editor;auto re=searchPattern(lastFind,lastRegex,lastCase,lastWhole);if(!re.isValid())return;
         auto text=e->toPlainText();auto it=re.globalMatch(text);auto cursor=e->textCursor();int start=-1,end=-1,first=-1,firstEnd=-1,last=-1,lastEnd=-1;
         while(it.hasNext()){auto m=it.next();int a=m.capturedStart(),b=m.capturedEnd();if(first<0){first=a;firstEnd=b;}last=a;lastEnd=b;
@@ -580,32 +581,54 @@ class Window : public QMainWindow {
         if(start<0)return;
         e->clearCursors();cursor.setPosition(start);cursor.setPosition(end,QTextCursor::KeepAnchor);e->setTextCursor(cursor);
     }
-    void findReplace() {
-        if(current().largeSize){bool ok;auto query=QInputDialog::getText(this,"Search mapped file","Find literal text (case-sensitive)",QLineEdit::Normal,lastFind,&ok);if(ok&&!query.isEmpty()){lastFind=query;lastCase=true;lastRegex=false;lastWhole=false;if(!findLarge(query,true))status->setText("No match or search cancelled");}return;}
-        QDialog dialog(this); dialog.setWindowTitle("Find and replace"); dialog.setWindowFlags(Qt::Dialog|Qt::FramelessWindowHint);auto *layout=new QFormLayout(&dialog);layout->setContentsMargins(10,8,10,8);layout->setSpacing(5);
-        auto *find=new QLineEdit, *replace=new QLineEdit; auto *message=new QLabel;
-        auto *regex=new QCheckBox("Regex"),*sensitive=new QCheckBox("Match case"),*whole=new QCheckBox("Whole word");
-        auto *options=new QHBoxLayout;options->addWidget(regex);options->addWidget(sensitive);options->addWidget(whole);
-        layout->addRow("Find",find);layout->addRow("Replace",replace);layout->addRow(options);
-        auto *buttons=new QHBoxLayout;buttons->setSpacing(4); auto *next=new QPushButton("Next"),*prev=new QPushButton("Previous"),*one=new QPushButton("Replace"),*all=new QPushButton("Replace all"),*select=new QPushButton("Select all");
-        for(auto *b:{prev,next,one,all,select})buttons->addWidget(b);
-        layout->addRow(buttons);layout->addRow(message);dialog.setFixedWidth(490);
-        auto *e=current().editor; find->setText(e->textCursor().hasSelection()?e->textCursor().selectedText():lastFind);regex->setChecked(lastRegex);sensitive->setChecked(lastCase);whole->setChecked(lastWhole);
-        auto pattern=[=]{return searchPattern(find->text(),regex->isChecked(),sensitive->isChecked(),whole->isChecked());};
-        auto get=[=]{auto re=pattern();if(!re.isValid()){message->setText(re.errorString());return QList<QTextCursor>{};}auto result=e->matches(re);message->setText(QString("%1 matches").arg(result.size()));return result;};
-        auto search=[=](bool backwards=false){auto result=get();if(result.isEmpty())return false;auto c=e->textCursor();e->clearCursors();if(backwards){for(auto it=result.crbegin();it!=result.crend();++it)if(it->selectionEnd()<=c.selectionStart()){e->setTextCursor(*it);return true;}e->setTextCursor(result.last());}else{for(auto m:result)if(m.selectionStart()>=c.selectionEnd()){e->setTextCursor(m);return true;}e->setTextCursor(result.first());}return true;};
-        auto count=[=]{auto re=pattern();if(!re.isValid()){message->setText(re.errorString());return;}int n=0;if(!re.pattern().isEmpty()){auto text=e->toPlainText();auto it=re.globalMatch(text);while(it.hasNext()){it.next();++n;}}message->setText(QString("%1 matches").arg(n));};
-        auto *searchTimer=new QTimer(&dialog);searchTimer->setSingleShot(true);connect(searchTimer,&QTimer::timeout,&dialog,count);connect(find,&QLineEdit::textChanged,&dialog,[=]{searchTimer->start(100);});
-        for(auto *box:{regex,sensitive,whole})connect(box,&QCheckBox::toggled,&dialog,[=]{count();});
-        connect(next,&QPushButton::clicked,&dialog,[=]{search();});
-        connect(prev,&QPushButton::clicked,&dialog,[=]{search(true);});
-        connect(find,&QLineEdit::returnPressed,&dialog,[=]{search();});
-        auto replacement=[=](QTextCursor c){auto value=replace->text();if(regex->isChecked()){auto m=pattern().match(e->toPlainText(),c.selectionStart());if(m.hasMatch()&&m.capturedStart()==c.selectionStart())return Editor::expandReplacement(value,m);}return value;};
-        connect(one,&QPushButton::clicked,&dialog,[=]{auto result=get();auto c=e->textCursor();if(e->isReadOnly())return;if(!result.contains(c)){if(!search())return;c=e->textCursor();}c.insertText(replacement(c));e->setTextCursor(c);search();});
-        connect(all,&QPushButton::clicked,&dialog,[=]{int n=e->replaceAll(pattern(),replace->text(),regex->isChecked());message->setText(QString("%1 replaced").arg(n));});
-        connect(select,&QPushButton::clicked,&dialog,[&]{auto result=get();if(result.isEmpty())return;e->selectMatches(result);dialog.accept();});
-        auto *selectShortcut=new QShortcut(QKeySequence("Alt+Enter"),&dialog);connect(selectShortcut,&QShortcut::activated,select,&QPushButton::click);
-        count();find->setFocus();find->selectAll();dialog.exec();lastFind=find->text();lastRegex=regex->isChecked();lastCase=sensitive->isChecked();lastWhole=whole->isChecked();e->setFocus();
+    QWidget *searchPanel=nullptr,*replaceRow=nullptr;
+    QLineEdit *findField=nullptr,*replaceField=nullptr;
+    QLabel *searchMessage=nullptr;
+    QCheckBox *regexBox=nullptr,*caseBox=nullptr,*wholeBox=nullptr;
+    QTimer *searchTimer=nullptr;
+    QPushButton *selectButton=nullptr;
+    void closeSearch(){searchPanel->hide();current().editor->setFocus();}
+    void syncSearch(){lastFind=findField->text();lastRegex=regexBox->isChecked();lastCase=caseBox->isChecked();lastWhole=wholeBox->isChecked();}
+    void countSearch(){
+        if(!searchPanel->isVisible()||docs.isEmpty())return;
+        bool large=current().largeSize;
+        for(auto *box:{regexBox,caseBox,wholeBox})box->setEnabled(!large);
+        selectButton->setEnabled(!large);
+        if(large){regexBox->setChecked(false);wholeBox->setChecked(false);caseBox->setChecked(true);replaceRow->hide();}
+        syncSearch();if(large){searchMessage->setText("Whole-file literal search");return;}
+        auto re=searchPattern(lastFind,lastRegex,lastCase,lastWhole);if(!re.isValid()){searchMessage->setText(re.errorString());return;}
+        int n=0;if(!lastFind.isEmpty()){auto text=current().editor->toPlainText();auto it=re.globalMatch(text);while(it.hasNext()){it.next();++n;}}
+        searchMessage->setText(QString("%1 matches").arg(n));
+    }
+    void setupSearch(QVBoxLayout *layout){
+        searchPanel=new QWidget;searchPanel->setObjectName("searchPanel");auto *outer=new QVBoxLayout(searchPanel);outer->setContentsMargins(6,4,6,4);outer->setSpacing(3);
+        auto *row=new QHBoxLayout;row->setSpacing(4);outer->addLayout(row);
+        auto button=[this](QHBoxLayout *r,QString name,auto fn){auto *b=new QPushButton(name);b->setFixedHeight(25);r->addWidget(b);connect(b,&QPushButton::clicked,this,fn);return b;};
+        regexBox=new QCheckBox(".*");regexBox->setToolTip("Regular expression");caseBox=new QCheckBox("Aa");caseBox->setToolTip("Match case");wholeBox=new QCheckBox("Word");wholeBox->setToolTip("Whole word");
+        for(auto *box:{regexBox,caseBox,wholeBox})row->addWidget(box);
+        findField=new QLineEdit;findField->setPlaceholderText("Find");row->addWidget(findField,1);
+        auto navigate=[this](bool backwards){syncSearch();if(!lastFind.isEmpty())findAgain(backwards);};
+        button(row,"Previous",[=]{navigate(true);});button(row,"Next",[=]{navigate(false);});
+        selectButton=button(row,"Find all",[this]{syncSearch();if(lastFind.isEmpty()||current().largeSize)return;auto re=searchPattern(lastFind,lastRegex,lastCase,lastWhole);if(!re.isValid())return;auto *e=current().editor;auto matches=e->matches(re);if(!matches.isEmpty()){e->selectMatches(matches);closeSearch();}});
+        button(row,"×",[this]{closeSearch();});
+        replaceRow=new QWidget;auto *r=new QHBoxLayout(replaceRow);r->setContentsMargins(0,0,0,0);r->setSpacing(4);outer->addWidget(replaceRow);
+        replaceField=new QLineEdit;replaceField->setPlaceholderText("Replace");r->addWidget(replaceField,1);
+        button(r,"Replace",[this]{syncSearch();auto *e=current().editor;if(lastFind.isEmpty()||e->isReadOnly()||current().largeSize)return;auto re=searchPattern(lastFind,lastRegex,lastCase,lastWhole);if(!re.isValid())return;auto c=e->textCursor();auto m=re.match(e->toPlainText(),c.selectionStart());if(!m.hasMatch()||m.capturedStart()!=c.selectionStart()||m.capturedEnd()!=c.selectionEnd()){findAgain(false);return;}c.insertText(lastRegex?Editor::expandReplacement(replaceField->text(),m):replaceField->text());e->setTextCursor(c);findAgain(false);countSearch();});
+        button(r,"Replace all",[this]{syncSearch();auto *e=current().editor;if(lastFind.isEmpty()||e->isReadOnly()||current().largeSize)return;auto re=searchPattern(lastFind,lastRegex,lastCase,lastWhole);if(!re.isValid())return;int n=e->replaceAll(re,replaceField->text(),lastRegex);searchTimer->stop();searchMessage->setText(QString("%1 replaced").arg(n));});
+        searchMessage=new QLabel;outer->addWidget(searchMessage);layout->addWidget(searchPanel);searchPanel->hide();
+        searchTimer=new QTimer(searchPanel);searchTimer->setSingleShot(true);connect(searchTimer,&QTimer::timeout,this,[this]{countSearch();});
+        connect(findField,&QLineEdit::textChanged,this,[this]{syncSearch();searchTimer->start(100);});
+        for(auto *box:{regexBox,caseBox,wholeBox})connect(box,&QCheckBox::toggled,this,[this]{syncSearch();countSearch();});
+        connect(findField,&QLineEdit::returnPressed,this,[=]{navigate(false);});
+        auto *allShortcut=new QShortcut(QKeySequence("Alt+Return"),searchPanel);allShortcut->setContext(Qt::WidgetWithChildrenShortcut);connect(allShortcut,&QShortcut::activated,selectButton,&QPushButton::click);
+        auto *esc=new QShortcut(QKeySequence(Qt::Key_Escape),searchPanel);esc->setContext(Qt::WidgetWithChildrenShortcut);connect(esc,&QShortcut::activated,this,[this]{closeSearch();});
+    }
+    void findReplace(bool replace=false){
+        auto *e=current().editor;bool large=current().largeSize;
+        if(!searchPanel->isVisible()&&e->textCursor().hasSelection()&&!e->textCursor().selectedText().contains(QChar::ParagraphSeparator))findField->setText(e->textCursor().selectedText());
+        if(large){regexBox->setChecked(false);wholeBox->setChecked(false);caseBox->setChecked(true);}
+        for(auto *box:{regexBox,caseBox,wholeBox})box->setEnabled(!large);
+        selectButton->setEnabled(!large);replaceRow->setVisible(replace&&!large);searchPanel->show();countSearch();findField->setFocus();findField->selectAll();
     }
     void theme() {
         qApp->setStyle("Fusion");
@@ -625,7 +648,7 @@ public:
         auto *strip=new QWidget;strip->setObjectName("tabStrip");auto *bar=new QHBoxLayout(strip);bar->setContentsMargins(0,0,0,0);bar->setSpacing(0);
         tabs->setMovable(true);tabs->setExpanding(false);tabs->setElideMode(Qt::ElideRight);tabs->setUsesScrollButtons(true);tabs->setTabsClosable(false);tabs->setDrawBase(false);
         bar->addWidget(tabs,1);auto *plus=new QToolButton;plus->setText("+");plus->setAutoRaise(true);plus->setFixedSize(28,26);bar->addWidget(plus);bar->addWidget(controls);
-        layout->addWidget(strip);layout->addWidget(stack,1);
+        layout->addWidget(strip);layout->addWidget(stack,1);setupSearch(layout);
         connect(plus,&QToolButton::clicked,this,[this]{add();});
         connect(tabs,&QTabBar::tabMoved,this,[this](int from,int to){
             auto *active=stack->currentWidget();auto d=docs.takeAt(from);docs.insert(to,d);QSignalBlocker block(stack);stack->removeWidget(d.editor);stack->insertWidget(to,d.editor);stack->setCurrentWidget(active);updateUi();schedule();
@@ -657,7 +680,7 @@ public:
         action(view,"Zoom in",QKeySequence("Ctrl++"),[this]{fontSize=qMin(40,fontSize+1);for(auto &d:docs){auto f=d.editor->font();f.setPointSize(fontSize);d.editor->setFont(f);d.editor->showNumbers(lineNumbers);}persist();});
         action(view,"Zoom out",QKeySequence("Ctrl+-"),[this]{fontSize=qMax(7,fontSize-1);for(auto &d:docs){auto f=d.editor->font();f.setPointSize(fontSize);d.editor->setFont(f);d.editor->showNumbers(lineNumbers);}persist();});
         action(edit,"Select all occurrences",QKeySequence("Alt+F3"),[this]{current().editor->selectOccurrences();});
-        action(edit,"Replace",QKeySequence("Ctrl+H"),[this]{findReplace();});
+        action(edit,"Replace",QKeySequence("Ctrl+H"),[this]{findReplace(true);});
         action(edit,"Go to line",QKeySequence("Ctrl+G"),[this]{bool ok;int n=QInputDialog::getInt(this,"Go to line","Line",current().editor->textCursor().blockNumber()+1,1,current().editor->document()->blockCount(),1,&ok);if(ok){current().editor->clearCursors();current().editor->setTextCursor(QTextCursor(current().editor->document()->findBlockByNumber(n-1)));}});
         action(edit,"Select all",QKeySequence::SelectAll,[this]{current().editor->clearCursors();current().editor->selectAll();});
         action(file,"Next document",QKeySequence("Ctrl+Tab"),[this]{stack->setCurrentIndex((stack->currentIndex()+1)%docs.size());current().editor->setFocus();updateUi();schedule();});
@@ -715,6 +738,13 @@ public:
         qint64 at=2LL*1024*1024*1024;f.seek(at);QByteArray text(pageBytes,'a');if(f.write(text)!=text.size())return false;f.flush();openPath(f.fileName());auto &d=current();if(!loadPage(d,at)||!enablePageEdit(d))return false;
         d.editor->moveCursor(QTextCursor::Start);d.editor->insertPlainText("XYZ");if(!saveMapped(d))return false;
         QFile check(d.path);return check.open(QIODevice::ReadOnly)&&check.size()==3LL*1024*1024*1024+3&&check.seek(at)&&check.read(5)=="XYZaa";
+    }
+    bool searchPanelSmoke(){
+        show();add({},"cat dog cat","Search test");findReplace(true);if(!searchPanel->isVisible()||!replaceRow->isVisible()||QApplication::activeModalWidget())return false;
+        findField->setText("cat");replaceField->setText("fox");countSearch();if(qEnvironmentVariableIsSet("MYTED_SEARCH_SCREENSHOT")){QApplication::processEvents();grab().save(qEnvironmentVariable("MYTED_SEARCH_SCREENSHOT"));}for(auto *b:replaceRow->findChildren<QPushButton*>())if(b->text()=="Replace all")b->click();
+        if(current().editor->toPlainText()!="fox dog fox")return false;
+        findField->setText("fox");selectButton->click();if(searchPanel->isVisible()||current().editor->extra.size()!=1)return false;
+        findReplace(false);if(replaceRow->isVisible())return false;closeSearch();return !searchPanel->isVisible();
     }
     bool mappedEditSmoke(){
         QTemporaryFile f;if(!f.open())return false;QByteArray chunk(1024*1024,'a');for(int i=0;i<33;++i)if(f.write(chunk)!=chunk.size())return false;f.flush();openPath(f.fileName());auto &d=current();if(!enablePageEdit(d))return false;d.editor->moveCursor(QTextCursor::Start);d.editor->insertPlainText("XYZ");if(loadPage(d,pageBytes))return false;if(!saveMapped(d))return false;QFile check(d.path);if(!check.open(QIODevice::ReadOnly))return false;return check.size()==33LL*1024*1024+3&&check.read(5)=="XYZaa"&&check.seek(check.size()-3)&&check.readAll()=="aaa";
@@ -845,7 +875,7 @@ extern "C" int run_ui(int argc,char **argv) { QApplication app(argc,argv);app.se
         }
         QMessageBox::warning(nullptr,"MyTed","MyTed is already running, or its recovery folder is unavailable.");return 2;
     }
-    Window w;if(qEnvironmentVariableIsSet("MYTED_SPARSE_EDIT_SMOKE"))return w.sparseEditSmoke()?0:98;if(qEnvironmentVariableIsSet("MYTED_MAPPED_EDIT_SMOKE"))return w.mappedEditSmoke()?0:97;if(qEnvironmentVariableIsSet("MYTED_LARGE_SMOKE"))return w.largeSmoke()?0:85;if(qEnvironmentVariableIsSet("MYTED_ARCHIVE_SMOKE"))return w.archiveSmoke()?0:84;if(qEnvironmentVariableIsSet("MYTED_INTERACTION_SMOKE"))return w.interactionSmoke()?0:83;if(qEnvironmentVariableIsSet("MYTED_REFRESH_CHECK"))return w.refreshFixture()?0:82;if(qEnvironmentVariableIsSet("MYTED_DIALOG_SCREENSHOT"))return w.dialogSmoke()?0:55;if(qEnvironmentVariableIsSet("MYTED_RECOVERY_CHECK"))return w.recoveryFixture()?0:33;if(qEnvironmentVariableIsSet("MYTED_CRASH_FIXTURE")){w.crashFixture();return app.exec();}if(qEnvironmentVariableIsSet("MYTED_LAYOUT_SMOKE"))return w.layoutSmoke()?0:21;
+    Window w;if(qEnvironmentVariableIsSet("MYTED_SEARCH_SMOKE"))return w.searchPanelSmoke()?0:99;if(qEnvironmentVariableIsSet("MYTED_SPARSE_EDIT_SMOKE"))return w.sparseEditSmoke()?0:98;if(qEnvironmentVariableIsSet("MYTED_MAPPED_EDIT_SMOKE"))return w.mappedEditSmoke()?0:97;if(qEnvironmentVariableIsSet("MYTED_LARGE_SMOKE"))return w.largeSmoke()?0:85;if(qEnvironmentVariableIsSet("MYTED_ARCHIVE_SMOKE"))return w.archiveSmoke()?0:84;if(qEnvironmentVariableIsSet("MYTED_INTERACTION_SMOKE"))return w.interactionSmoke()?0:83;if(qEnvironmentVariableIsSet("MYTED_REFRESH_CHECK"))return w.refreshFixture()?0:82;if(qEnvironmentVariableIsSet("MYTED_DIALOG_SCREENSHOT"))return w.dialogSmoke()?0:55;if(qEnvironmentVariableIsSet("MYTED_RECOVERY_CHECK"))return w.recoveryFixture()?0:33;if(qEnvironmentVariableIsSet("MYTED_CRASH_FIXTURE")){w.crashFixture();return app.exec();}if(qEnvironmentVariableIsSet("MYTED_LAYOUT_SMOKE"))return w.layoutSmoke()?0:21;
     QLocalServer server;server.setSocketOptions(QLocalServer::UserAccessOption);QLocalServer::removeServer(endpoint);
     if(server.listen(endpoint))QObject::connect(&server,&QLocalServer::newConnection,&w,[&]{
         while(auto *socket=server.nextPendingConnection()){
