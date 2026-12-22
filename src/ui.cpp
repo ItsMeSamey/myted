@@ -23,7 +23,9 @@ extern "C" void rope_reset(void *,const ushort *,size_t);
 extern "C" bool rope_edit(void *,size_t,size_t,const ushort *,size_t);
 extern "C" ushort *rope_text(const void *,size_t *);
 extern "C" void rope_text_free(ushort *,size_t);
-extern "C" char *rope_replace_batch(const char *,const int *,size_t,const char *);
+struct EditSpan {int start,end,offset,len,caret,primary;};
+extern "C" size_t edit_plan(EditSpan *,size_t,int,const ushort *,size_t,bool);
+extern "C" ushort *edit_assemble(const EditSpan *,size_t,const ushort *,size_t,const ushort *,size_t);
 static QByteArray take(char *p) { QByteArray s(p); release_string(p); return s; }
 
 extern "C" char *decode_file(const char *,size_t);
@@ -290,15 +292,7 @@ public:
     }
     void selectLine(){each([](QTextCursor &c){int start=c.selectionStart(),end=c.selectionEnd();auto doc=c.document();auto first=doc->findBlock(start),last=doc->findBlock(end);if(c.hasSelection()&&end==last.position()&&last!=first)last=last.previous();c.setPosition(first.position());c.setPosition(last.next().isValid()?last.next().position():last.position()+last.length()-1,QTextCursor::KeepAnchor);});}
     void duplicate(){if(isReadOnly())return;each([](QTextCursor &c){if(c.hasSelection()){auto text=c.selectedText().replace(QChar::ParagraphSeparator,'\n');c.setPosition(c.selectionEnd());c.insertText(text);}else{auto text=c.block().text();c.movePosition(QTextCursor::EndOfBlock);c.insertText("\n"+text);}});}
-    void pasteAll(){
-        if(isReadOnly())return;
-        auto text=QApplication::clipboard()->text();auto parts=text.split('\n');if(parts.size()>1&&parts.last().isEmpty())parts.removeLast();
-        if(parts.size()!=extra.size()+1){insertAll(text);return;}
-        auto all=extra;all.append(textCursor());std::sort(all.begin(),all.end(),[](auto a,auto b){return a.selectionStart()<b.selectionStart();});
-        // Overlapping selections use the normal merged replacement path.
-        for(int i=1;i<all.size();++i)if(all[i].selectionStart()<all[i-1].selectionEnd()){insertAll(text);return;}
-        auto primary=textCursor();int index=all.indexOf(primary);primary.beginEditBlock();for(int i=all.size()-1;i>=0;--i)all[i].insertText(parts[i]);primary.endEditBlock();primary=all.takeAt(index);extra=all;setTextCursor(primary);paintCursors();
-    }
+    void pasteAll(){insertAll(QApplication::clipboard()->text(),true);}
     void selectOccurrences() {
         auto c=textCursor();if(!c.hasSelection())c.select(QTextCursor::WordUnderCursor);
         if(c.hasSelection())selectMatches(matches(QRegularExpression(QRegularExpression::escape(c.selectedText()))));
@@ -310,35 +304,49 @@ public:
         for(auto &c:all)fn(c);
         primary.endEditBlock();primary=all.takeAt(index);extra.clear();QSet<QPair<int,int>> seen;seen.insert({primary.anchor(),primary.position()});for(auto c:all){QPair<int,int> key{c.anchor(),c.position()};if(!seen.contains(key)){seen.insert(key);extra.append(c);}}setTextCursor(primary);paintCursors();
     }
-    void insertAll(const QString &value) {
+    void insertAll(QString value,bool paste=false) {
         if(isReadOnly())return;
-
-        auto primary=textCursor();auto all=extra;all.append(primary);
-        struct Range{int start,end;bool primary;};
-        QList<Range> ranges;for(auto c:all)ranges.append({c.selectionStart(),c.selectionEnd(),c==primary});
-        std::sort(ranges.begin(),ranges.end(),[](auto a,auto b){return a.start<b.start||(a.start==b.start&&a.end<b.end);});
-        QList<Range> merged;for(auto r:ranges){if(!merged.isEmpty()&&r.start<=merged.last().end&&(r.start<merged.last().end||r.start==merged.last().start)){auto &last=merged.last();last.end=qMax(last.end,r.end);last.primary|=r.primary;}else merged.append(r);}
-        if(merged.size()<32){
-            clearCursors();all.clear();QList<QTextCursor> cursors;int index=0;
-            for(auto r:merged){QTextCursor c(document());c.setPosition(r.start);c.setPosition(r.end,QTextCursor::KeepAnchor);if(r.primary)index=cursors.size();cursors.append(c);}
-            primary.beginEditBlock();for(int i=cursors.size()-1;i>=0;--i)cursors[i].insertText(value);primary.endEditBlock();
-            primary=cursors.takeAt(index);extra=cursors;setTextCursor(primary);paintCursors();return;
-        }
-        auto original=toPlainText();QString result;int first=merged.first().start,last=merged.last().end,at=first;
-        QList<int> positions;int primaryIndex=0,delta=0;
-        for(auto r:merged){positions.append(r.start+delta+value.size());if(r.primary)primaryIndex=positions.size()-1;delta+=value.size()-(r.end-r.start);}
-        if(merged.size()>=128&&!original.contains(QChar(0))&&!value.contains(QChar(0))){
-            QList<int> offsets;for(auto r:merged){offsets.append(r.start-first);offsets.append(r.end-first);}
-            auto segment=original.mid(first,last-first).toUtf8();auto replacement=value.toUtf8();
-            result=QString::fromUtf8(take(rope_replace_batch(segment.constData(),offsets.constData(),merged.size(),replacement.constData())));
+        value.replace("\r\n","\n").replace('\r','\n');
+        QList<EditSpan> edits;
+        edits.reserve(extra.size()+1);
+        auto add=[&](const QTextCursor &c){edits.append(EditSpan{c.selectionStart(),c.selectionEnd(),0,0,0,0});};
+        add(textCursor());
+        for(const auto &c:std::as_const(extra))add(c);
+        auto n=edit_plan(edits.data(),edits.size(),document()->characterCount()-1,value.utf16(),value.size(),paste);
+        if(!n)return;
+        edits.resize(n);
+        auto c=textCursor();
+        if(n<32){
+            clearCursors();
+            c.beginEditBlock();
+            for(auto it=edits.crbegin();it!=edits.crend();++it){
+                c.setPosition(it->start);
+                c.setPosition(it->end,QTextCursor::KeepAnchor);
+                c.insertText(value.mid(it->offset,it->len));
+            }
+            c.endEditBlock();
         }else{
-            result.reserve(last-first+delta);
-            for(auto r:merged){result+=QStringView(original).mid(at,r.start-at);result+=value;at=r.end;}
+            int first=edits.first().start,last=edits.last().end;
+            auto original=toPlainText();
+            auto *data=edit_assemble(edits.constData(),n,original.utf16()+first,last-first,value.utf16(),value.size());
+            if(!data)return;
+            int len=edits.last().caret-first;
+            auto result=QString::fromUtf16(reinterpret_cast<const char16_t*>(data),len);
+            rope_text_free(data,len);
+            clearCursors();
+            if(last-first>262144&&n>128){
+                c=QTextCursor();
+                replaceDocument(original.left(first)+result+original.mid(last),first);
+            }else{
+                c.setPosition(first);
+                c.setPosition(last,QTextCursor::KeepAnchor);
+                c.beginEditBlock();c.insertText(result);c.endEditBlock();
+            }
         }
-        clearCursors();all.clear();primary=QTextCursor(document());primary.setPosition(first);primary.setPosition(last,QTextCursor::KeepAnchor);
-        if(last-first>262144&&merged.size()>128){int pos=primary.position();primary=QTextCursor();replaceDocument(original.left(first)+result+original.mid(last),pos);}
-        else{primary.beginEditBlock();primary.insertText(result);primary.endEditBlock();}
-        for(int i=0;i<positions.size();++i){QTextCursor c(document());c.setPosition(positions[i]);if(i==primaryIndex)setTextCursor(c);else extra.append(c);}
+        for(const auto &edit:std::as_const(edits)){
+            QTextCursor cursor(document());cursor.setPosition(edit.caret);
+            if(edit.primary)setTextCursor(cursor);else extra.append(cursor);
+        }
         paintCursors();
     }
     void deleteAll(bool backwards,bool word){

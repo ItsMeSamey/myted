@@ -179,22 +179,7 @@ mod tests {
     }
 }
 
-// Batch edits use Qt's UTF-16 offsets, converted by JumpRope itself.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rope_replace_batch(
-    text: *const c_char,
-    ranges: *const i32,
-    count: usize,
-    value: *const c_char,
-) -> *mut c_char {
-    let mut rope = jumprope::JumpRope::from(unsafe { input(text) });
-    let value = unsafe { input(value) };
-    let ranges = unsafe { std::slice::from_raw_parts(ranges, count * 2) };
-    for r in ranges.chunks_exact(2).rev() {
-        rope.replace_at_wchar(r[0] as usize..r[1] as usize, value);
-    }
-    output(rope.to_string())
-}
+mod edit;
 
 #[unsafe(no_mangle)]
 pub extern "C" fn rope_new() -> *mut jumprope::JumpRope {
