@@ -62,7 +62,15 @@ class Highlight : public QSyntaxHighlighter {
     struct Span {int start,length;QColor color;};
     std::shared_ptr<void> cache{syntax_cache_new(),syntax_cache_free};
     QList<Span> spans;int appliedStart=0,appliedEnd=0;QTimer timer;QFutureWatcher<QByteArray> worker;quint64 generation=0,running=0;bool pending=false;int requestedStart=0,runningStart=0,coveredStart=-1,coveredEnd=-1;
-    void applyResult(const QByteArray &bytes){auto result=QJsonDocument::fromJson(bytes).object();spans.clear();language=result["language"].toString("Plain Text");for(auto v:result["spans"].toArray()){auto a=v.toArray();spans.append({runningStart+a[0].toInt(),a[1].toInt(),QColor(a[2].toString())});}std::sort(spans.begin(),spans.end(),[](auto a,auto b){return a.start<b.start;});if(document()->characterCount()>8*1024*1024){auto update=[this](int a,int b){for(auto block=document()->findBlock(a);block.isValid()&&block.position()<b;block=block.next())rehighlightBlock(block);};update(appliedStart,appliedEnd);update(coveredStart,coveredEnd);appliedStart=coveredStart;appliedEnd=coveredEnd;}else rehighlight();if(changed)changed();}
+    void applyResult(const QByteArray &bytes){auto result=QJsonDocument::fromJson(bytes).object();spans.clear();language=result["language"].toString("Plain Text");for(auto v:result["spans"].toArray()){auto a=v.toArray();spans.append({runningStart+a[0].toInt(),a[1].toInt(),QColor(a[2].toString())});}std::sort(spans.begin(),spans.end(),[](auto a,auto b){return a.start<b.start;});if(document()->characterCount()>8*1024*1024){
+        auto update=[this](int a,int b){if(b<=a)return;for(auto block=document()->findBlock(a);block.isValid()&&block.position()<b;block=block.next()){
+            QList<QTextLayout::FormatRange> formats;int start=block.position(),end=start+block.length()-1;
+            auto it=std::lower_bound(spans.begin(),spans.end(),start,[](auto span,int pos){return span.start+span.length<=pos;});
+            for(;it!=spans.end()&&it->start<end;++it){int lo=qMax(start,it->start),hi=qMin(end,it->start+it->length);if(hi>lo){QTextCharFormat f;f.setForeground(it->color);formats.append({lo-start,hi-lo,f});}}
+            block.layout()->setFormats(formats);
+        }document()->markContentsDirty(a,b-a);};
+        update(appliedStart,appliedEnd);update(coveredStart,coveredEnd);appliedStart=coveredStart;appliedEnd=coveredEnd;
+    }else rehighlight();if(changed)changed();}
 public:
     QString path,overrideLanguage,language="Plain Text";std::function<void()> changed;
     bool dark=true;
@@ -855,7 +863,8 @@ public:
     bool manyLinesSmoke(){
         QElapsedTimer elapsed;elapsed.start();add({},QString("let value = 123; // sample text\n").repeated(300000),"large.rs");
         fprintf(stderr,"300k lines load: %lld ms\n",(long long)elapsed.elapsed());auto *e=current().editor;
-        return e->document()->blockCount()==300001&&e->toPlainText().endsWith("sample text\n");
+        if(e->document()->blockCount()!=300001||!e->toPlainText().endsWith("sample text\n"))return false;
+        show();QApplication::processEvents();fprintf(stderr,"300k shown: %lld ms\n",(long long)elapsed.elapsed());e->highlight->overrideLanguage="Rust";auto block=e->document()->findBlockByNumber(290000);e->highlight->viewportAt(block.position());e->highlight->refresh();e->highlight->waitForHighlight();fprintf(stderr,"300k highlighted: %lld ms\n",(long long)elapsed.elapsed());return !block.layout()->formats().isEmpty();
     }
     bool viewportSyntaxSmoke(){
         show();add({},(QString("let value = 123; // ")+QString(1000,'a')+"\n").repeated(9000),"large.rs");auto *e=current().editor;e->highlight->overrideLanguage="Rust";e->highlight->refresh();e->highlight->waitForHighlight();
