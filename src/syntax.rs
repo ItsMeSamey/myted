@@ -14,6 +14,24 @@ fn detect(path: &str, text: &str) -> &'static str {
     let explicit = match ext.as_str() {
         "json" | "json5" | "jsonl" | "ndjson" => "JSON",
         "rs" => "Rust",
+        "ts" | "mts" | "cts" => "TypeScript",
+        "tsx" => "TSX",
+        "jsx" => "JavaScript",
+        "c" | "h" => "C",
+        "cpp" | "cc" | "cxx" | "hpp" | "hh" => "C++",
+        "go" => "Go",
+        "java" => "Java",
+        "lua" => "Lua",
+        "zig" => "Zig",
+        "kt" | "kts" => "Kotlin",
+        "sql" => "SQL",
+        "ini" | "cfg" | "conf" | "env" | "properties" => "INI",
+        "csv" | "tsv" => "CSV",
+        "diff" | "patch" => "Diff",
+        "md" | "markdown" => "Markdown",
+        "srt" | "vtt" => "Subtitles",
+        "log" => "Log",
+        "dockerfile" => "Dockerfile",
         "py" => "Python",
         "js" | "mjs" | "cjs" => "JavaScript",
         "html" | "htm" => "HTML",
@@ -24,6 +42,19 @@ fn detect(path: &str, text: &str) -> &'static str {
         "xml" | "svg" => "XML",
         _ => "",
     };
+    if let Some(name) = path.strip_prefix("syntax:") {
+        return language_names()
+            .into_iter()
+            .find(|n| *n == name)
+            .unwrap_or("Plain Text");
+    }
+    match name.to_ascii_lowercase().as_str() {
+        "dockerfile" | "containerfile" => return "Dockerfile",
+        "makefile" | "gnumakefile" => return "Makefile",
+        ".env" | ".gitconfig" => return "INI",
+        "cmakelists.txt" => return "CMake",
+        _ => {}
+    }
     if !explicit.is_empty() {
         return explicit;
     }
@@ -61,6 +92,70 @@ fn detect(path: &str, text: &str) -> &'static str {
     if t.starts_with("def ") || t.starts_with("from ") && t.contains(" import ") {
         return "Python";
     }
+    let lower = t.to_ascii_lowercase();
+    if t.starts_with("package main") || t.starts_with("func ") {
+        return "Go";
+    }
+    if t.starts_with("pub const ") || t.starts_with("const ") && t.contains("@import(") {
+        return "Zig";
+    }
+    if t.starts_with("fun ") || t.starts_with("data class ") {
+        return "Kotlin";
+    }
+    if t.starts_with("interface ") || t.starts_with("type ") && t.contains('=') {
+        return "TypeScript";
+    }
+    if t.starts_with("#include") {
+        return if t.contains("iostream") || t.contains("std::") {
+            "C++"
+        } else {
+            "C"
+        };
+    }
+    if t.starts_with("public class ") || t.starts_with("import java.") {
+        return "Java";
+    }
+    if t.starts_with("local ") || t.starts_with("function ") && t.contains("\nend") {
+        return "Lua";
+    }
+    if [
+        "select ",
+        "insert into ",
+        "create table ",
+        "update ",
+        "delete from ",
+        "with ",
+    ]
+    .iter()
+    .any(|p| lower.starts_with(p))
+        && (lower.contains(" from ")
+            || lower.contains("table ")
+            || lower.contains(" into ")
+            || lower.contains(" set "))
+    {
+        return "SQL";
+    }
+    if t.starts_with("diff --git") || t.starts_with("--- a/") {
+        return "Diff";
+    }
+    if t.starts_with("WEBVTT") || t.contains(" --> ") && t.contains(':') {
+        return "Subtitles";
+    }
+    if t.starts_with("FROM ") && (t.contains("\nRUN ") || t.contains("\nCOPY ")) {
+        return "Dockerfile";
+    }
+    if t.starts_with('[') && t.contains('=') {
+        return "TOML";
+    }
+    let rows: Vec<_> = t.lines().take(6).collect();
+    if rows.len() >= 2
+        && [',', '\t'].iter().any(|&sep| {
+            let n = rows[0].matches(sep).count();
+            n > 0 && rows.iter().all(|r| r.matches(sep).count() == n)
+        })
+    {
+        return "CSV";
+    }
     if t.starts_with("const ")
         || t.starts_with("function ")
         || t.starts_with("let ") && t.contains("=>")
@@ -90,8 +185,50 @@ fn grammar(name: &str) -> Option<tree_sitter::Language> {
         "HTML" => tree_sitter_html::LANGUAGE.into(),
         "CSS" => tree_sitter_css::LANGUAGE.into(),
         "Bash" => tree_sitter_bash::LANGUAGE.into(),
+        "TypeScript" => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
+        "TSX" => tree_sitter_typescript::LANGUAGE_TSX.into(),
+        "C" => tree_sitter_c::LANGUAGE.into(),
+        "C++" => tree_sitter_cpp::LANGUAGE.into(),
+        "Go" => tree_sitter_go::LANGUAGE.into(),
+        "Java" => tree_sitter_java::LANGUAGE.into(),
+        "Lua" => tree_sitter_lua::LANGUAGE.into(),
+        "Zig" => tree_sitter_zig::LANGUAGE.into(),
+        "Kotlin" => tree_sitter_kotlin_ng::LANGUAGE.into(),
+        "TOML" => tree_sitter_toml_ng::LANGUAGE.into(),
+        "YAML" => tree_sitter_yaml::LANGUAGE.into(),
         _ => return None,
     })
+}
+pub fn language_names() -> Vec<&'static str> {
+    let mut names: Vec<_> = SYNTAX.syntaxes().iter().map(|s| s.name.as_str()).collect();
+    names.extend([
+        "JSON",
+        "Rust",
+        "Python",
+        "JavaScript",
+        "HTML",
+        "CSS",
+        "Bash",
+        "TypeScript",
+        "TSX",
+        "C",
+        "C++",
+        "Go",
+        "Java",
+        "Lua",
+        "Zig",
+        "Kotlin",
+        "TOML",
+        "YAML",
+        "CSV",
+        "INI",
+        "Subtitles",
+        "Log",
+        "Dockerfile",
+    ]);
+    names.sort_unstable();
+    names.dedup();
+    names
 }
 pub fn highlight(path: &str, text: &str, dark: bool) -> serde_json::Value {
     let name = detect(path, text);
@@ -201,5 +338,38 @@ mod tests {
         assert_eq!(detect("", "fn main() {}"), "Rust");
         assert_eq!(highlight("", "{\"a\":1}", true)["engine"], "tree-sitter");
         assert_eq!(detect("x.py", ""), "Python");
+        for (path, text, name) in [
+            ("", "package main\nfunc main() {}", "Go"),
+            ("", "const std = @import(\"std\");", "Zig"),
+            ("", "fun main() {}", "Kotlin"),
+            ("", "SELECT * FROM users", "SQL"),
+            ("", "a,b\n1,2", "CSV"),
+            ("x.ts", "const x: number = 1", "TypeScript"),
+            ("x.kt", "fun main() {}", "Kotlin"),
+            ("x.zig", "const x = 1;", "Zig"),
+            ("x.toml", "x = 1", "TOML"),
+            ("x.yaml", "x: 1", "YAML"),
+        ] {
+            assert_eq!(detect(path, text), name);
+        }
+        for name in [
+            "TypeScript",
+            "TSX",
+            "C",
+            "C++",
+            "Go",
+            "Java",
+            "Lua",
+            "Zig",
+            "Kotlin",
+            "TOML",
+            "YAML",
+        ] {
+            assert_eq!(
+                highlight(&format!("syntax:{name}"), "x = 1", true)["engine"],
+                "tree-sitter",
+                "{name}"
+            );
+        }
     }
 }

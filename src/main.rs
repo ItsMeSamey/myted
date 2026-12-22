@@ -275,3 +275,7 @@ pub unsafe extern "C" fn syntax_highlight(
 ) -> *mut c_char {
     output(syntax::highlight(unsafe { input(path) }, unsafe { input(text) }, dark).to_string())
 }
+#[unsafe(no_mangle)]
+pub extern "C" fn syntax_languages() -> *mut c_char {
+    output(serde_json::to_string(&syntax::language_names()).unwrap())
+}

@@ -51,15 +51,16 @@ static QByteArray fingerprint(const QString &path){
     QFile f(path);if(!f.open(QIODevice::ReadOnly))return {};
     QCryptographicHash hash(QCryptographicHash::Sha256);if(!hash.addData(&f))return {};return hash.result();
 }
+extern "C" char *syntax_languages();
 extern "C" char *syntax_highlight(const char *,const char *,bool);
 class Highlight : public QSyntaxHighlighter {
     struct Span {int start,length;QColor color;};
     QList<Span> spans;QTimer timer;
 public:
-    QString path,language="Plain Text";std::function<void()> changed;
+    QString path,overrideLanguage,language="Plain Text";std::function<void()> changed;
     bool dark=true;
     Highlight(QTextDocument *d):QSyntaxHighlighter(d){timer.setSingleShot(true);timer.setInterval(180);connect(&timer,&QTimer::timeout,this,[this]{refresh();});connect(d,&QTextDocument::contentsChange,this,[this](int,int removed,int added){if(removed||added)timer.start();});timer.start();}
-    void refresh(){if(!document())return;auto text=document()->toPlainText();spans.clear();if(text.size()<=1024*1024){auto result=QJsonDocument::fromJson(take(syntax_highlight(path.toUtf8().constData(),text.toUtf8().constData(),dark))).object();language=result["language"].toString("Plain Text");for(auto v:result["spans"].toArray()){auto a=v.toArray();spans.append({a[0].toInt(),a[1].toInt(),QColor(a[2].toString())});}std::sort(spans.begin(),spans.end(),[](auto a,auto b){return a.start<b.start;});}else language="Plain Text (large file)";rehighlight();if(changed)changed();}
+    void refresh(){if(!document())return;auto text=document()->toPlainText();spans.clear();if(text.size()<=1024*1024){auto result=QJsonDocument::fromJson(take(syntax_highlight((overrideLanguage.isEmpty()?path:"syntax:"+overrideLanguage).toUtf8().constData(),text.toUtf8().constData(),dark))).object();language=result["language"].toString("Plain Text");for(auto v:result["spans"].toArray()){auto a=v.toArray();spans.append({a[0].toInt(),a[1].toInt(),QColor(a[2].toString())});}std::sort(spans.begin(),spans.end(),[](auto a,auto b){return a.start<b.start;});}else language="Plain Text (large file)";rehighlight();if(changed)changed();}
     void highlightBlock(const QString &s) override {int start=currentBlock().position(),end=start+s.size();auto it=std::lower_bound(spans.begin(),spans.end(),start,[](auto a,int b){return a.start+a.length<=b;});for(;it!=spans.end()&&it->start<end;++it){int a=qMax(start,it->start),b=qMin(end,it->start+it->length);if(b>a)setFormat(a-start,b-a,it->color);}}
 };
 
@@ -446,8 +447,8 @@ class Window : public QMainWindow {
     QStringList closedPaths;
     QJsonArray archived;
     static constexpr int Keep=1001;
-    QJsonObject snapshot(const Doc &d){if(d.largeSize)return {{"path",d.path},{"name",d.name},{"large",true},{"offset",QString::number(d.offset)},{"dirty",d.editor->document()->isModified()},{"text",d.editor->document()->isModified()?d.editor->toPlainText():QString()},{"original",QString::fromLatin1(d.pageOriginal.toBase64())},{"history",d.editor->historyJson()}};return {{"path",d.path},{"name",d.name},{"text",d.editor->toPlainText()},{"dirty",d.editor->document()->isModified()},{"cursor",d.editor->textCursor().position()},{"encoding",d.encoding},{"newline",d.newline},{"baseline",QString::fromLatin1(d.baseline.toHex())},{"history",d.editor->historyJson()}};}
-    void reopenArchived(int i){auto o=archived.at(i).toObject();archived.removeAt(i);if(o["large"].toBool()){restoreMapped(o);persist();return;}add(o["path"].toString(),o["text"].toString(),o["name"].toString(),o["dirty"].toBool(),o["cursor"].toInt(),o["encoding"].toString("UTF-8"),o["newline"].toString("LF"),QByteArray::fromHex(o["baseline"].toString().toLatin1()));current().editor->loadHistory(o["history"].toObject());persist();}
+    QJsonObject snapshot(const Doc &d){if(d.largeSize)return {{"path",d.path},{"name",d.name},{"large",true},{"offset",QString::number(d.offset)},{"dirty",d.editor->document()->isModified()},{"text",d.editor->document()->isModified()?d.editor->toPlainText():QString()},{"original",QString::fromLatin1(d.pageOriginal.toBase64())},{"history",d.editor->historyJson()},{"syntax",d.editor->highlight->overrideLanguage}};return {{"path",d.path},{"name",d.name},{"text",d.editor->toPlainText()},{"dirty",d.editor->document()->isModified()},{"cursor",d.editor->textCursor().position()},{"encoding",d.encoding},{"newline",d.newline},{"baseline",QString::fromLatin1(d.baseline.toHex())},{"history",d.editor->historyJson()},{"syntax",d.editor->highlight->overrideLanguage}};}
+    void reopenArchived(int i){auto o=archived.at(i).toObject();archived.removeAt(i);if(o["large"].toBool()){restoreMapped(o);persist();return;}add(o["path"].toString(),o["text"].toString(),o["name"].toString(),o["dirty"].toBool(),o["cursor"].toInt(),o["encoding"].toString("UTF-8"),o["newline"].toString("LF"),QByteArray::fromHex(o["baseline"].toString().toLatin1()));current().editor->loadHistory(o["history"].toObject());current().editor->highlight->overrideLanguage=o["syntax"].toString();current().editor->highlight->refresh();persist();}
     Doc &current() { return docs[stack->currentIndex()]; }
     void updateUi() {
         if(searchTimer&&searchPanel->isVisible())searchTimer->start(100);
@@ -729,6 +730,8 @@ public:
         historyTree->viewport()->installEventFilter(this);historyGraph=historyTree;
         auto *historyTimer=new QTimer(historyDock);historyTimer->setInterval(350);connect(historyTimer,&QTimer::timeout,this,[this,historyDock,historyTree]{if(!docs.isEmpty()){auto signature=QString::number(reinterpret_cast<quintptr>(current().editor))+":"+current().editor->historySignature();if(historyTree->property("revisionSignature").toString()!=signature){historyTree->setProperty("revisionSignature",signature);current().editor->showHistory(historyDock,historyTree);}}});connect(historyDock,&QDockWidget::visibilityChanged,historyTimer,[historyTimer](bool visible){if(visible)historyTimer->start();else historyTimer->stop();});
         connect(stack,&QStackedWidget::currentChanged,this,[this,historyDock,historyTree]{if(historyDock->isVisible()&&!docs.isEmpty())current().editor->showHistory(historyDock,historyTree);});
+        auto *syntaxMenu=view->addMenu("Syntax");auto *automatic=syntaxMenu->addAction("Automatic");connect(automatic,&QAction::triggered,this,[this]{current().editor->highlight->overrideLanguage.clear();current().editor->highlight->refresh();persist();});syntaxMenu->addSeparator();
+        for(auto v:QJsonDocument::fromJson(take(syntax_languages())).array()){auto name=v.toString();auto *a=syntaxMenu->addAction(name);connect(a,&QAction::triggered,this,[this,name]{current().editor->highlight->overrideLanguage=name;current().editor->highlight->refresh();persist();});}
         action(view,"Edit mapped page",QKeySequence("Ctrl+Shift+E"),[this]{enablePageEdit(current());});
         action(view,"Next file page",QKeySequence("Ctrl+PgDown"),[this]{auto &d=current();if(d.largeSize&&d.pageEnd<d.largeSize){d.pageHistory.append(d.offset);loadPage(d,d.pageEnd);}});
         action(view,"Previous file page",QKeySequence("Ctrl+PgUp"),[this]{auto &d=current();if(d.largeSize)loadPage(d,d.pageHistory.isEmpty()?qMax(qint64(0),d.offset-pageBytes):d.pageHistory.takeLast());});
@@ -769,7 +772,7 @@ public:
                     if(hash!=baseline){QString fresh,enc,nl;if(f.error()==QFileDevice::NoError&&decodeText(bytes,fresh,enc,nl)){text=fresh;encoding=enc;newline=nl;baseline=hash;}}
                 }
             }
-            add(path,text,o["name"].toString(),dirty,o["cursor"].toInt(),encoding,newline,baseline);current().editor->loadHistory(o["history"].toObject());
+            add(path,text,o["name"].toString(),dirty,o["cursor"].toInt(),encoding,newline,baseline);current().editor->loadHistory(o["history"].toObject());current().editor->highlight->overrideLanguage=o["syntax"].toString();current().editor->highlight->refresh();
         }
         if(docs.isEmpty()) add();
         stack->setCurrentIndex(qBound(0,root.value("active").toInt(),int(docs.size())-1));restoring=false;theme();updateUi();menuBar()->hide();
@@ -811,7 +814,8 @@ public:
     }
     bool syntaxSmoke(){
         show();add({},"{\n  \"name\": \"value\",\n  \"count\": 42\n}","Scratch");auto *e=current().editor;e->highlight->refresh();QApplication::processEvents();if(e->highlight->language!="JSON"||e->document()->findBlockByNumber(1).layout()->formats().isEmpty())return false;
-        if(qEnvironmentVariableIsSet("MYTED_SYNTAX_SCREENSHOT"))grab().save(qEnvironmentVariable("MYTED_SYNTAX_SCREENSHOT"));return true;
+        if(qEnvironmentVariableIsSet("MYTED_SYNTAX_SCREENSHOT"))grab().save(qEnvironmentVariable("MYTED_SYNTAX_SCREENSHOT"));
+        return true;
     }
     bool historyGraphSmoke(){
         show();add({},"Initial text","History test");auto *e=current().editor;e->moveCursor(QTextCursor::End);e->insertPlainText(" A");e->undo();e->moveCursor(QTextCursor::End);e->insertPlainText(" B");auto *dock=qobject_cast<QDockWidget*>(historyGraph->parentWidget());if(!dock)return false;e->showHistory(dock,historyGraph);QApplication::processEvents();if(qEnvironmentVariableIsSet("MYTED_HISTORY_SCREENSHOT"))grab().save(qEnvironmentVariable("MYTED_HISTORY_SCREENSHOT"));return historyGraph->scene()->items().size()==8;
