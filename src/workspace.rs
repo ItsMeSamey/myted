@@ -181,6 +181,17 @@ impl Workspace {
             }
             return Ok(json!({"normalize":true}));
         }
+        if same && !v.dirty && !normalize && !overwrite {
+            // Preserve external-change checks, but avoid encoding, replacing
+            // the inode, forcing fsync, or checkpointing an unchanged buffer.
+            return Ok(
+                if document::matches_baseline(Path::new(&path), &t.baseline) {
+                    json!({"unchanged": true})
+                } else {
+                    json!({"conflict": true})
+                },
+            );
+        }
         let expected = (same && !overwrite).then_some(t.baseline.as_str());
         let text = String::from_utf16_lossy(&v.history.text);
         let bytes = encoding::encode(&text, &t.encoding, &t.newline);
@@ -525,6 +536,51 @@ mod tests {
             ..Default::default()
         }
     }
+    #[test]
+    fn clean_save_keeps_file_inode_and_still_reports_external_edits() {
+        use std::{fs, os::unix::fs::MetadataExt};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("draft.txt");
+        fs::write(&path, "on disk").unwrap();
+        let path = path.to_str().unwrap();
+        let mut w = Workspace::default();
+        let opened = w.open(path).unwrap();
+        w.register(serde_json::from_value(opened).unwrap());
+        w.structural_change = false;
+        let before = fs::metadata(path).unwrap();
+        let mut history = History::new();
+        history.text = "on disk".encode_utf16().collect();
+        let pager = Pager::default();
+        let view = Live {
+            history: &mut history,
+            pager: &pager,
+            syntax: "",
+            dirty: false,
+        };
+        assert_eq!(
+            w.save_file(0, path, &view, false, false).unwrap()["unchanged"],
+            true
+        );
+        let after = fs::metadata(path).unwrap();
+        assert_eq!(
+            (after.ino(), after.modified().unwrap()),
+            (before.ino(), before.modified().unwrap())
+        );
+        assert!(!w.structural_change);
+
+        fs::write(path, "external").unwrap();
+        assert_eq!(
+            w.save_file(0, path, &view, false, false).unwrap()["conflict"],
+            true
+        );
+        assert_eq!(fs::read_to_string(path).unwrap(), "external");
+
+        let copy = dir.path().join("copy.txt");
+        w.save_file(0, copy.to_str().unwrap(), &view, false, false)
+            .unwrap();
+        assert_eq!(fs::read_to_string(copy).unwrap(), "on disk");
+    }
+
     #[test]
     fn failed_background_checkpoint_retries_with_latest_text() {
         let dir = tempfile::tempdir().unwrap();

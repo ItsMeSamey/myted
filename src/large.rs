@@ -49,8 +49,8 @@ fn read_window(f: &File, offset: u64, out: &mut [u8]) -> io::Result<()> {
 }
 
 pub fn page(path: &Path, offset: u64) -> io::Result<(u64, u64, Vec<u8>)> {
-    let f = File::open(path)?;
-    let size = f.metadata()?.len();
+    let (f, meta) = crate::document::open_regular(path)?;
+    let size = meta.len();
     if size == 0 {
         return Ok((0, 0, vec![]));
     }
@@ -86,8 +86,8 @@ pub fn search(
     backwards: bool,
     mut progress: impl FnMut(u64, u64) -> bool,
 ) -> io::Result<Option<u64>> {
-    let mut f = File::open(path)?;
-    let size = f.metadata()?.len();
+    let (mut f, meta) = crate::document::open_regular(path)?;
+    let size = meta.len();
     let origin = origin.min(size);
     if needle.is_empty() || needle.len() > PAGE {
         return Ok(None);
@@ -205,8 +205,7 @@ pub fn replace_page(
 ) -> io::Result<()> {
     use std::{io::Write, os::unix::fs::MetadataExt};
     let changed = || io::Error::other("File changed on disk");
-    let mut source = File::open(path)?;
-    let baseline = source.metadata()?;
+    let (mut source, baseline) = crate::document::open_regular(path)?;
     let end = offset
         .checked_add(original.len() as u64)
         .filter(|&e| e <= size)

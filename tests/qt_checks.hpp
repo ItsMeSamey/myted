@@ -1,4 +1,5 @@
 #pragma once
+#include <sys/stat.h>
 // Compiled into the same binary as the desktop application. Tests are only
 // entered via explicit MYTED_* switches in an isolated state directory.
 class QtChecks final : public Window {
@@ -393,6 +394,21 @@ public:
             return false;
         e->redo();
         if (e->document()->isModified())
+            return false;
+        // Exercise the real GUI Save path after redo returns to the saved
+        // revision. It must not replace either the file or recovery checkpoint.
+        const auto recovery = QDir(qEnvironmentVariable("XDG_STATE_HOME")).filePath("myted/session.json");
+        auto statPath = [](const QString &p, struct stat &result) {
+            return ::stat(QFile::encodeName(p).constData(), &result) == 0;
+        };
+        auto sameVersion = [](const struct stat &a, const struct stat &b) {
+            return a.st_dev == b.st_dev && a.st_ino == b.st_ino && a.st_size == b.st_size &&
+                   a.st_mtim.tv_sec == b.st_mtim.tv_sec && a.st_mtim.tv_nsec == b.st_mtim.tv_nsec;
+        };
+        struct stat before{}, after{}, recoveryBefore{}, recoveryAfter{};
+        if (!statPath(path, before) || !statPath(recovery, recoveryBefore) || !save() ||
+            e->document()->isModified() || !statPath(path, after) || !statPath(recovery, recoveryAfter) ||
+            !sameVersion(before, after) || !sameVersion(recoveryBefore, recoveryAfter))
             return false;
         e->insertAll(" draft");
         closeDoc(QMessageBox::Cancel);

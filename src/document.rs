@@ -2,18 +2,29 @@ use crate::encoding;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    fs::{self, File},
+    fs::{self, File, Metadata, OpenOptions},
     io::{self, Read, Write},
+    os::unix::fs::OpenOptionsExt,
     path::Path,
 };
 
 const LIMIT: u64 = 32 * 1024 * 1024;
-pub fn read(path: &Path) -> io::Result<Value> {
-    let f = File::open(path)?;
-    let meta = f.metadata()?;
+/// Validate the actual descriptor, not a separate path lookup. O_NONBLOCK
+/// lets us reject a FIFO even if nothing has opened its writer end.
+pub(crate) fn open_regular(path: &Path) -> io::Result<(File, Metadata)> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(path)?;
+    let meta = file.metadata()?;
     if !meta.is_file() {
         return Err(io::Error::other("Expected a regular file"));
     }
+    Ok((file, meta))
+}
+
+pub fn read(path: &Path) -> io::Result<Value> {
+    let (f, meta) = open_regular(path)?;
     if meta.len() > LIMIT {
         return Ok(json!({"large":true}));
     }
@@ -51,11 +62,21 @@ pub fn refresh(doc: &mut Value) {
     }
 }
 fn fingerprint(path: &Path) -> io::Result<String> {
-    let mut file = File::open(path)?;
+    let (file, meta) = open_regular(path)?;
+    if meta.len() > LIMIT {
+        return Err(io::Error::other("File exceeds ordinary document size"));
+    }
     let mut hash = Sha256::new();
-    io::copy(&mut file, &mut hash)?;
+    if io::copy(&mut file.take(LIMIT + 1), &mut hash)? > LIMIT {
+        return Err(io::Error::other("File exceeds ordinary document size"));
+    }
     Ok(format!("{:x}", hash.finalize()))
 }
+
+pub(crate) fn matches_baseline(path: &Path, expected: &str) -> bool {
+    fingerprint(path).ok().as_deref() == Some(expected)
+}
+
 pub fn save(path: &Path, bytes: &[u8], expected: Option<&str>) -> io::Result<Value> {
     let parent = path
         .parent()
@@ -70,7 +91,7 @@ pub fn save(path: &Path, bytes: &[u8], expected: Option<&str>) -> io::Result<Val
     }
     temp.as_file().sync_all()?;
     if let Some(hash) = expected
-        && fingerprint(path).ok().as_deref() != Some(hash)
+        && !matches_baseline(path, hash)
     {
         return Ok(json!({"conflict":true}));
     }
@@ -81,6 +102,31 @@ pub fn save(path: &Path, bytes: &[u8], expected: Option<&str>) -> io::Result<Val
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn special_file_open_and_fingerprint_do_not_wait_for_a_writer() {
+        use std::{ffi::CString, os::unix::ffi::OsStrExt, sync::mpsc, time::Duration};
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("no-writer");
+        let path = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: valid nul-terminated path in a private temporary directory.
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+        let (done, result) = mpsc::channel();
+        std::thread::spawn(move || {
+            let rejected = [
+                read(&fifo).is_err(),
+                fingerprint(&fifo).is_err(),
+                crate::large::page(&fifo, 0).is_err(),
+                crate::large::search(&fifo, b"needle", 0, false, |_, _| true).is_err(),
+                crate::large::replace_page(&fifo, 0, 0, b"", b"x").is_err(),
+            ];
+            done.send(rejected).unwrap();
+        });
+        assert_eq!(
+            result.recv_timeout(Duration::from_secs(1)).unwrap(),
+            [true; 5]
+        );
+    }
+
     #[test]
     fn changed_files_are_protected() {
         let dir = tempfile::tempdir().unwrap();

@@ -7,8 +7,8 @@ arch=('x86_64')
 url='https://github.com/ItsMeSamey/myted'
 license=('MIT')
 options=('!debug' '!lto')
-depends=('qt6-base>=6.9' 'glibc' 'libgcc' 'libstdc++')
-makedepends=('rust' 'gcc' 'pkgconf' 'pcre2')
+depends=('qt6-base>=6.9' 'glibc' 'libgcc' 'libstdc++' 'pcre2')
+makedepends=('rust' 'gcc' 'pkgconf')
 optdepends=('curl: download optional syntax grammars'
             'tar: extract optional syntax grammars'
             'gcc: compile optional Tree-sitter grammars'
@@ -35,6 +35,7 @@ check() {
     state=$(mktemp -d "$srcdir/test.XXXXXX")
     QT_QPA_PLATFORM=offscreen XDG_STATE_HOME="$state" MYTED_SMOKE=1 "$srcdir/target/release/myted"
     QT_QPA_PLATFORM=offscreen XDG_STATE_HOME="$state" MYTED_SCROLL_END_SMOKE=1 "$srcdir/target/release/myted"
+    QT_QPA_PLATFORM=offscreen XDG_STATE_HOME="$state" TMPDIR="$state" MYTED_FILE_SMOKE=1 "$srcdir/target/release/myted"
     rm -rf "$state"
 }
 
