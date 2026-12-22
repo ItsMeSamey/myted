@@ -266,3 +266,12 @@ pub unsafe extern "C" fn history_apply(
     }
     Box::into_raw(text) as *mut u16
 }
+mod syntax;
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn syntax_highlight(
+    path: *const c_char,
+    text: *const c_char,
+    dark: bool,
+) -> *mut c_char {
+    output(syntax::highlight(unsafe { input(path) }, unsafe { input(text) }, dark).to_string())
+}
