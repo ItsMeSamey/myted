@@ -911,6 +911,12 @@ static int smoke() {
     e.clearCursors();e.setPlainText("a\nb");e.moveCursor(QTextCursor::Start);e.addVertical(true);e.duplicate();if(e.toPlainText()!="a\na\nb\nb")return 111;
     e.clearCursors();
     e.setPlainText("root");e.moveCursor(QTextCursor::End);e.insertPlainText(" A");e.undo();e.moveCursor(QTextCursor::End);e.insertPlainText(" B");auto tree=e.historyJson();if(tree["nodes"].toArray().size()!=3)return 112;e.jumpHistory(1);if(e.toPlainText()!="root A")return 113;e.jumpHistory(2);if(e.toPlainText()!="root B")return 114;{Editor restored;restored.setPlainText("root B");restored.loadHistory(tree);restored.jumpHistory(1);if(restored.toPlainText()!="root A")return 115;}if(tree["nodes"].toArray()[1].toObject()["offset"].toInt(-1)!=4)return 116;
+    {Editor random;random.setPlainText("");QStringList versions{QString()};quint32 seed=42;auto next=[&]{seed=seed*1664525u+1013904223u;return seed;};
+    for(int i=0;i<300;++i){auto old=random.toPlainText();auto c=random.textCursor();int pos=int(next()%quint32(old.size()+1));if(pos<old.size()&&old[pos].isLowSurrogate())--pos;c.setPosition(pos);random.setTextCursor(c);
+        if(i%3==0&&pos<old.size()){c.movePosition(QTextCursor::NextCharacter,QTextCursor::KeepAnchor);c.removeSelectedText();}else c.insertText(i%2?QString("x"):QString::fromUtf8(QByteArray::fromHex("f09f9880")));
+        versions.append(random.toPlainText());if(random.toPlainText()!=random.document()->toRawText().replace(QChar::ParagraphSeparator,'\n'))return 118;
+    }
+    for(int i=0;i<versions.size();++i){random.jumpHistory(i);if(random.toPlainText()!=versions[i])return 119;}}
     e.setPlainText("hello hello");
     auto c=e.textCursor();c.setPosition(0);e.setTextCursor(c);e.addNext();
     QKeyEvent key(QEvent::KeyPress,Qt::Key_X,Qt::NoModifier,"x");
@@ -967,7 +973,8 @@ static int smoke() {
     QString t,enc,nl;if(decodeText(QByteArray::fromHex("ff"),t,enc,nl))return 19;
     return 0;
 }
-extern "C" int run_ui(int argc,char **argv) { QApplication app(argc,argv);app.setApplicationName("MyTed");QFontDatabase::setApplicationEmojiFontFamilies({"Noto Color Emoji"});app.setDesktopFileName("myted");if(qEnvironmentVariableIsSet("MYTED_SMOKE"))return smoke();if(qEnvironmentVariableIsSet("MYTED_BENCH"))return benchmark();auto state=qEnvironmentVariable("XDG_STATE_HOME");if(state.isEmpty())state=QDir::homePath()+"/.local/state";
+static void initIconResource(){Q_INIT_RESOURCE(myted);}
+extern "C" int run_ui(int argc,char **argv) { QApplication app(argc,argv);app.setApplicationName("MyTed");QFontDatabase::setApplicationEmojiFontFamilies({"Noto Color Emoji"});app.setDesktopFileName("myted");initIconResource();app.setWindowIcon(QIcon(":/myted.svg"));if(qEnvironmentVariableIsSet("MYTED_SMOKE"))return smoke();if(qEnvironmentVariableIsSet("MYTED_BENCH"))return benchmark();auto state=qEnvironmentVariable("XDG_STATE_HOME");if(state.isEmpty())state=QDir::homePath()+"/.local/state";
     if(!QFileInfo::exists(state+"/myted")&&QFileInfo::exists(state+"/mytext"))QDir().rename(state+"/mytext",state+"/myted");
     QDir().mkpath(state+"/myted");QLockFile lock(state+"/myted/session.lock");
     auto endpoint=state+"/myted/instance.sock";

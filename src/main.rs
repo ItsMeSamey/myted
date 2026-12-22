@@ -54,28 +54,35 @@ fn output(s: String) -> *mut c_char {
 unsafe fn input<'a>(p: *const c_char) -> &'a str {
     unsafe { CStr::from_ptr(p) }.to_str().unwrap_or("")
 }
+static RECOVERY_BLOCKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+fn load_at(path: &std::path::Path) -> std::io::Result<String> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(String::new()),
+        Err(e) => return Err(e),
+    };
+    if let Ok(data) = std::str::from_utf8(&bytes) {
+        if serde_json::from_str::<serde_json::Value>(data).is_ok_and(|v| v.get("documents").is_some_and(|d| d.is_array())) {
+            return Ok(data.to_owned());
+        }
+    }
+    let backup = path.with_extension(format!("corrupt-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos()));
+    fs::rename(path, backup)?;
+    Ok(String::new())
+}
 #[unsafe(no_mangle)]
 pub extern "C" fn session_load() -> *mut c_char {
-    let path = session_path();
-    let data = fs::read_to_string(&path).unwrap_or_default();
-    if !data.is_empty() && serde_json::from_str::<serde_json::Value>(&data).is_err() {
-        let backup = path.with_extension(format!(
-            "corrupt-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos()
-        ));
-        if fs::rename(&path, backup).is_err() {
-            return output(data);
+    match load_at(&session_path()) {
+        Ok(data) => output(data),
+        Err(_) => {
+            RECOVERY_BLOCKED.store(true, std::sync::atomic::Ordering::Relaxed);
+            output(String::new())
         }
-        return output(String::new());
     }
-    output(data)
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn session_save(p: *const c_char) -> bool {
-    save_at(&session_path(), unsafe { input(p) }).is_ok()
+    !RECOVERY_BLOCKED.load(std::sync::atomic::Ordering::Relaxed) && save_at(&session_path(), unsafe { input(p) }).is_ok()
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn complete(text: *const c_char, prefix: *const c_char) -> *mut c_char {
@@ -114,6 +121,19 @@ mod tests {
     #[test]
     fn short_prefix() {
         assert!(suggestions("hello", "h").is_empty());
+    }
+    #[test]
+    fn corrupt_recovery() {
+        let dir=std::env::temp_dir().join(format!("myted-corrupt-test-{}",std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path=dir.join("session.json");
+        for bytes in [&b"\xffinvalid"[..],&b"{broken"[..],&b"[]"[..]] {
+            fs::write(&path,bytes).unwrap();
+            assert_eq!(load_at(&path).unwrap(),"");
+            assert!(!path.exists());
+            assert!(fs::read_dir(&dir).unwrap().any(|e|fs::read(e.unwrap().path()).unwrap()==bytes));
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
     #[test]
     fn recovery() {

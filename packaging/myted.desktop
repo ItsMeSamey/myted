@@ -1,9 +1,12 @@
 [Desktop Entry]
 Type=Application
 Name=MyTed
-Comment=Compact plain text editor
+GenericName=Text Editor
+Comment=Edit text, notes and large files
 Exec=myted %F
-Icon=accessories-text-editor
+Icon=myted
 Terminal=false
 Categories=Utility;TextEditor;
-MimeType=text/plain;text/markdown;application/json;
+Keywords=text;editor;notes;scratch;
+MimeType=text/plain;text/markdown;application/json;text/csv;text/html;text/xml;application/xml;
+StartupWMClass=MyTed
