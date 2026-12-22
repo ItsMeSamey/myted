@@ -548,6 +548,19 @@ class Window : public QMainWindow {
         if(preview){dialog.show();QApplication::processEvents();dialog.grab().save(qEnvironmentVariable("MYTED_DIALOG_SCREENSHOT"));return dialog.width()==360&&dialog.height()<160?1:0;}
         return dialog.exec();
     }
+    bool renameScratch(int index,QString name){
+        if(index<0||index>=docs.size()||!docs[index].path.isEmpty())return false;
+        name=name.trimmed();if(name.isEmpty()||name.contains('\n')||name.contains('\r'))return false;
+        auto old=docs[index].name;docs[index].name=name;updateUi();
+        if(!persist()){docs[index].name=old;updateUi();return false;}return true;
+    }
+    void beginRename(int index){
+        if(index<0||index>=docs.size()||!docs[index].path.isEmpty())return;
+        auto *editor=docs[index].editor;auto *field=new QLineEdit(docs[index].name,tabs);field->setMaxLength(256);field->setGeometry(tabs->tabRect(index).adjusted(2,1,-20,-1));field->show();field->setFocus();field->selectAll();
+        auto *cancel=new QShortcut(QKeySequence(Qt::Key_Escape),field);cancel->setContext(Qt::WidgetShortcut);connect(cancel,&QShortcut::activated,field,&QWidget::deleteLater);
+        connect(field,&QLineEdit::returnPressed,this,[this,field,editor]{for(int i=0;i<docs.size();++i)if(docs[i].editor==editor){renameScratch(i,field->text());break;}field->deleteLater();});
+        connect(field,&QLineEdit::editingFinished,field,&QWidget::deleteLater);
+    }
     void closeDoc(int testAnswer=0) {
         bool keep=current().path.isEmpty();
         if(!keep&&current().editor->document()->isModified()){
@@ -662,6 +675,9 @@ public:
         }
         auto *body=new QWidget;auto *layout=new QVBoxLayout(body);layout->setContentsMargins(0,0,0,0);layout->setSpacing(0);
         auto *strip=new QWidget;strip->setObjectName("tabStrip");auto *bar=new QHBoxLayout(strip);bar->setContentsMargins(0,0,0,0);bar->setSpacing(0);
+        tabs->setContextMenuPolicy(Qt::CustomContextMenu);
+        connect(tabs,&QTabBar::customContextMenuRequested,this,[this](QPoint point){int i=tabs->tabAt(point);if(i<0||i>=docs.size()||!docs[i].path.isEmpty())return;QMenu menu(this);auto *rename=menu.addAction("Rename scratch buffer");if(menu.exec(tabs->mapToGlobal(point))==rename)beginRename(i);});
+        connect(tabs,&QTabBar::tabBarDoubleClicked,this,[this](int i){beginRename(i);});
         tabs->setMovable(true);tabs->setExpanding(false);tabs->setElideMode(Qt::ElideRight);tabs->setUsesScrollButtons(true);tabs->setTabsClosable(false);tabs->setDrawBase(false);
         bar->addWidget(tabs,1);auto *plus=new QToolButton;plus->setText("+");plus->setAutoRaise(true);plus->setFixedSize(28,26);bar->addWidget(plus);bar->addWidget(controls);
         layout->addWidget(strip);layout->addWidget(stack,1);setupSearch(layout);
@@ -681,6 +697,7 @@ public:
         action(view,"Next file page",QKeySequence("Ctrl+PgDown"),[this]{auto &d=current();if(d.largeSize&&d.pageEnd<d.largeSize){d.pageHistory.append(d.offset);loadPage(d,d.pageEnd);}});
         action(view,"Previous file page",QKeySequence("Ctrl+PgUp"),[this]{auto &d=current();if(d.largeSize)loadPage(d,d.pageHistory.isEmpty()?qMax(qint64(0),d.offset-pageBytes):d.pageHistory.takeLast());});
         action(view,"Go to byte offset",QKeySequence("Ctrl+Shift+G"),[this]{auto &d=current();if(!d.largeSize)return;bool ok;auto value=QInputDialog::getText(this,"Go to byte","Byte offset",QLineEdit::Normal,QString::number(d.offset),&ok);if(ok){bool valid;auto n=value.toLongLong(&valid);if(valid)loadPage(d,n);}});
+        action(file,"Rename scratch buffer",QKeySequence("F2"),[this]{beginRename(stack->currentIndex());});
         action(file,"Save all",QKeySequence("Ctrl+Alt+S"),[this]{auto *active=stack->currentWidget();for(int i=0;i<docs.size();++i){if(!docs[i].editor->document()->isModified())continue;stack->setCurrentIndex(i);updateUi();if(!save())break;}stack->setCurrentWidget(active);updateUi();schedule();});
         action(file,"Recover closed buffers...",QKeySequence("Ctrl+Shift+O"),[this]{QStringList names;for(auto v:archived)names<<v.toObject()["name"].toString();if(names.isEmpty())return;QDialog dialog(this);dialog.setWindowTitle("Closed buffers");auto *layout=new QVBoxLayout(&dialog);auto *list=new QListWidget;list->addItems(names);layout->addWidget(list);auto *open=new QPushButton("Reopen");layout->addWidget(open);connect(open,&QPushButton::clicked,&dialog,&QDialog::accept);connect(list,&QListWidget::itemDoubleClicked,&dialog,&QDialog::accept);if(dialog.exec()==QDialog::Accepted&&list->currentRow()>=0)reopenArchived(list->currentRow());});
         action(file,"Reopen closed file",QKeySequence("Ctrl+Shift+T"),[this]{if(!archived.isEmpty())reopenArchived(archived.size()-1);else if(!closedPaths.isEmpty())openPath(closedPaths.takeLast());});
@@ -767,7 +784,7 @@ public:
     }
     bool largeSmoke(){QTemporaryFile f;if(!f.open()||!f.resize(qint64(3)*1024*1024*1024))return false;f.seek(8*1024*1024-3);f.write("boundary fixture");f.seek(qint64(2)*1024*1024*1024);f.write("large fixture");f.flush();openPath(f.fileName());auto &d=current();if(!d.largeSize||!d.editor->isReadOnly())return false;if(!findLarge("boundary fixture",true)||d.offset!=8*1024*1024-3)return false;return loadPage(d,qint64(2)*1024*1024*1024)&&d.editor->toPlainText().startsWith("large fixture")&&d.editor->toPlainText().size()<=pageBytes;}
     bool archiveSmoke(){
-        add({},"scratch contents","Scratch",true);closeDoc();if(archived.isEmpty())return false;reopenArchived(archived.size()-1);if(current().editor->toPlainText()!="scratch contents")return false;
+        add({},"scratch contents","Scratch",true);if(!renameScratch(stack->currentIndex(),"Named notes"))return false;closeDoc();if(archived.isEmpty())return false;reopenArchived(archived.size()-1);if(current().editor->toPlainText()!="scratch contents"||current().name!="Named notes")return false;
         QTemporaryFile f;if(!f.open())return false;f.write("disk");f.flush();openPath(f.fileName());current().editor->insertPlainText("draft");closeDoc(Keep);openPath(f.fileName());if(current().editor->toPlainText()!="draftdisk")return false;f.seek(0);return f.readAll()=="disk";
     }
     bool interactionSmoke(){
