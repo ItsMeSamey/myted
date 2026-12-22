@@ -29,6 +29,7 @@ static QByteArray take(char *p) { QByteArray s(p); release_string(p); return s; 
 extern "C" char *decode_file(const char *,size_t);
 extern "C" char *encode_file(const char *,size_t,const char *,const char *,size_t *);
 extern "C" void free_bytes(char *,size_t);
+extern "C" bool large_replace(const char *,quint64,quint64,const char *,size_t,const char *,size_t);
 extern "C" char *large_page(const char *,quint64,quint64 *,quint64 *,size_t *);
 extern "C" qint64 large_search(const char *,const char *,size_t,quint64,bool,bool(*)(void *,quint64,quint64),void *);
 static bool decodeText(const QByteArray &bytes,QString &text,QString &encoding,QString &newline){
@@ -570,14 +571,9 @@ class Window : public QMainWindow {
     }
     bool saveMapped(Doc &d){
         if(!d.editor->document()->isModified())return true;
-        QFile source(d.path);if(!source.open(QIODevice::ReadOnly)||source.size()!=d.largeSize||QFileInfo(d.path).lastModified()!=d.mappedModified||!source.seek(d.offset)||source.read(d.pageOriginal.size())!=d.pageOriginal){status->setText("File changed on disk; page not saved");return false;}
-        QSaveFile target(d.path);if(!target.open(QIODevice::WriteOnly)||!source.seek(0))return false;
-        auto copy=[&](qint64 count){while(count>0){auto data=source.read(qMin(count,qint64(1024*1024)));if(data.isEmpty())return false;
-            if(std::all_of(data.cbegin(),data.cend(),[](char c){return c==0;})){if(!target.seek(target.pos()+data.size()))return false;}
-            else if(target.write(data)!=data.size())return false;
-            count-=data.size();}return true;};
+        if(QFileInfo(d.path).lastModified()!=d.mappedModified){status->setText("File changed on disk; page not saved");return false;}
         auto replacement=encodeText(d.editor->toPlainText(),"UTF-8",d.newline);
-        if(!copy(d.offset)||target.write(replacement)!=replacement.size()||!source.seek(d.pageEnd)||!copy(d.largeSize-d.pageEnd)||!target.resize(d.largeSize-d.pageOriginal.size()+replacement.size())||QFileInfo(d.path).lastModified()!=d.mappedModified||!target.commit()){status->setText("Large file save failed");return false;}
+        if(!large_replace(d.path.toUtf8().constData(),d.largeSize,d.offset,d.pageOriginal.constData(),d.pageOriginal.size(),replacement.constData(),replacement.size())){status->setText("Large file save failed or file changed on disk");return false;}
         d.editor->markSaved();d.editor->setReadOnly(true);d.largeSize=QFileInfo(d.path).size();d.pageEnd=d.offset+replacement.size();d.pageOriginal=replacement;d.mappedModified=QFileInfo(d.path).lastModified();persist();updateUi();return true;
     }
     void restoreMapped(const QJsonObject &o){

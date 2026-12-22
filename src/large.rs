@@ -101,3 +101,87 @@ mod tests {
         std::fs::remove_file(p).unwrap();
     }
 }
+
+// Copy a range without allocating disk blocks for zero-filled chunks.
+fn copy_range(source: &mut File, target: &mut File, mut count: u64) -> io::Result<()> {
+    use std::io::Write;
+    let mut buf = vec![0; 1024 * 1024];
+    while count > 0 {
+        let n = count.min(buf.len() as u64) as usize;
+        source.read_exact(&mut buf[..n])?;
+        if buf[..n].iter().all(|&b| b == 0) {
+            target.seek(SeekFrom::Current(n as i64))?;
+        } else {
+            target.write_all(&buf[..n])?;
+        }
+        count -= n as u64;
+    }
+    Ok(())
+}
+pub fn replace_page(
+    path: &Path,
+    size: u64,
+    offset: u64,
+    original: &[u8],
+    replacement: &[u8],
+) -> io::Result<()> {
+    use std::{io::Write, os::unix::fs::MetadataExt};
+    let changed = || io::Error::other("File changed on disk");
+    let mut source = File::open(path)?;
+    let baseline = source.metadata()?;
+    let end = offset
+        .checked_add(original.len() as u64)
+        .filter(|&e| e <= size)
+        .ok_or_else(changed)?;
+    if baseline.len() != size {
+        return Err(changed());
+    }
+    source.seek(SeekFrom::Start(offset))?;
+    let mut check = vec![0; original.len()];
+    source.read_exact(&mut check)?;
+    if check != original {
+        return Err(changed());
+    }
+    let parent = path.parent().ok_or_else(changed)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    source.seek(SeekFrom::Start(0))?;
+    copy_range(&mut source, tmp.as_file_mut(), offset)?;
+    tmp.write_all(replacement)?;
+    source.seek(SeekFrom::Start(end))?;
+    copy_range(&mut source, tmp.as_file_mut(), size - end)?;
+    let final_len = size
+        .checked_sub(original.len() as u64)
+        .and_then(|n| n.checked_add(replacement.len() as u64))
+        .ok_or_else(changed)?;
+    tmp.as_file().set_len(final_len)?;
+    tmp.as_file().set_permissions(baseline.permissions())?;
+    tmp.as_file().sync_all()?;
+    let current = std::fs::metadata(path)?;
+    if current.dev() != baseline.dev()
+        || current.ino() != baseline.ino()
+        || current.len() != baseline.len()
+        || current.mtime() != baseline.mtime()
+        || current.mtime_nsec() != baseline.mtime_nsec()
+        || current.ctime() != baseline.ctime()
+        || current.ctime_nsec() != baseline.ctime_nsec()
+    {
+        return Err(changed());
+    }
+    tmp.persist(path).map_err(|e| e.error)?;
+    File::open(parent)?.sync_all()?;
+    Ok(())
+}
+#[cfg(test)]
+mod replace_tests {
+    use super::*;
+    #[test]
+    fn replace_and_conflict() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("file");
+        std::fs::write(&p, b"abc123xyz").unwrap();
+        assert!(replace_page(&p, 9, 3, b"wrong", b"new").is_err());
+        assert_eq!(std::fs::read(&p).unwrap(), b"abc123xyz");
+        replace_page(&p, 9, 3, b"123", b"longer").unwrap();
+        assert_eq!(std::fs::read(&p).unwrap(), b"abclongerxyz");
+    }
+}

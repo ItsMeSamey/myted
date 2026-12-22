@@ -396,3 +396,22 @@ pub unsafe extern "C" fn large_search(
     .and_then(|v| i64::try_from(v).ok())
     .unwrap_or(-1)
 }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn large_replace(
+    path: *const c_char,
+    size: u64,
+    offset: u64,
+    original: *const u8,
+    original_len: usize,
+    replacement: *const u8,
+    replacement_len: usize,
+) -> bool {
+    large::replace_page(
+        std::path::Path::new(unsafe { input(path) }),
+        size,
+        offset,
+        unsafe { std::slice::from_raw_parts(original, original_len) },
+        unsafe { std::slice::from_raw_parts(replacement, replacement_len) },
+    )
+    .is_ok()
+}
