@@ -91,30 +91,27 @@ class Editor : public QPlainTextEdit {
             if(!rope_edit(rope,pos,removed,text.utf16(),text.size()))resetRope();
         });
     }
-    struct History {QTextDocument *doc;int cursor;};
-    QList<History> previous,next;
+    struct Revision {int parent=-1,preferred=-1;QByteArray text;QDateTime time;QList<QPair<int,int>> cursors;};
+    QList<Revision> revisions;
+    int revision=-1,savedRevision=-1;
     bool switching=false;
-    static constexpr qsizetype historyBudget=64*1024*1024;
-    void trimHistory(){
-        qsizetype bytes=0;for(auto h:previous)bytes+=qsizetype(h.doc->characterCount())*2;
-        while(previous.size()>8||(previous.size()>1&&bytes>historyBudget)){
-            auto h=previous.takeFirst();bytes-=qsizetype(h.doc->characterCount())*2;h.doc->deleteLater();
-        }
+    QByteArray packedText() const {return qCompress(rawText().toUtf8(),1);}
+    QList<QPair<int,int>> cursorState() const {QList<QPair<int,int>> out;auto all=extra;all.prepend(textCursor());for(auto c:all)out.append({c.anchor(),c.position()});return out;}
+    void recordRevision(){
+        if(switching)return;
+        auto text=packedText();if(revision>=0&&revisions[revision].text==text)return;
+        int parent=revision;revision=revisions.size();revisions.append({parent,-1,text,QDateTime::currentDateTime(),cursorState()});if(parent>=0)revisions[parent].preferred=revision;
     }
-    void clearHistory(QList<History> &history){for(auto h:history)h.doc->deleteLater();history.clear();}
-    void attachDocument(QTextDocument *doc,int position){
-        switching=true;highlight->setDocument(nullptr);setDocument(doc);bindRope();highlight->setDocument(doc);
-        auto c=textCursor();c.setPosition(qBound(0,position,doc->characterCount()-1));setTextCursor(c);updateGutter();emit textChanged();switching=false;
+    void restoreRevision(int index){
+        if(index<0||index>=revisions.size()||index==revision)return;
+        revisions[revision].cursors=cursorState();switching=true;clearCursors();revision=index;
+        QPlainTextEdit::setPlainText(QString::fromUtf8(qUncompress(revisions[index].text)));resetRope();
+        QList<QTextCursor> all;for(auto pair:revisions[index].cursors){QTextCursor c(document());c.setPosition(qBound(0,pair.first,document()->characterCount()-1));c.setPosition(qBound(0,pair.second,document()->characterCount()-1),QTextCursor::KeepAnchor);all.append(c);}selectMatches(all);
+        document()->setModified(revision!=savedRevision);switching=false;emit textChanged();
     }
     void replaceDocument(const QString &text,int pos){
-        auto *fresh=new QTextDocument(documentOwner);fresh->setDocumentLayout(new QPlainTextDocumentLayout(fresh));fresh->setDefaultFont(document()->defaultFont());fresh->setDocumentMargin(document()->documentMargin());
-        fresh->setPlainText(text);fresh->setModified(true);clearHistory(next);previous.append({document(),pos});trimHistory();attachDocument(fresh,pos);
+        switching=true;clearCursors();QPlainTextEdit::setPlainText(text);resetRope();auto c=textCursor();c.setPosition(qBound(0,pos,document()->characterCount()-1));setTextCursor(c);document()->setModified(true);switching=false;recordRevision();emit textChanged();
     }
-    void swapHistory(QList<History> &from,QList<History> &to){
-        if(from.isEmpty())return;
-        clearCursors();to.append({document(),textCursor().position()});auto h=from.takeLast();attachDocument(h.doc,h.cursor);
-    }
-
     QObject *documentOwner=new QObject(this);
     bool numbers=true;
     int gutterWidth() const {return numbers?fontMetrics().horizontalAdvance('9')*qMax(2,QString::number(blockCount()).size())+12:0;}
@@ -141,6 +138,12 @@ protected:
         for(auto c:extra)if(!c.hasSelection()){auto r=cursorRect(c);p.drawLine(r.topLeft(),r.bottomLeft());}
     }
 public:
+    void setPlainText(const QString &text){switching=true;clearCursors();QPlainTextEdit::setPlainText(text);resetRope();revisions.clear();revision=-1;savedRevision=-1;switching=false;recordRevision();savedRevision=revision;}
+    QJsonObject historyJson() const {QJsonArray nodes;for(auto r:revisions){QJsonArray cursors;for(auto c:r.cursors)cursors.append(QJsonArray{c.first,c.second});nodes.append(QJsonObject{{"parent",r.parent},{"preferred",r.preferred},{"text",QString::fromLatin1(r.text.toBase64())},{"time",r.time.toString(Qt::ISODateWithMs)},{"cursors",cursors}});}return {{"nodes",nodes},{"current",revision},{"saved",savedRevision}};}
+    void loadHistory(const QJsonObject &o){auto nodes=o["nodes"].toArray();int active=o["current"].toInt(-1);if(active<0||active>=nodes.size())return;QList<Revision> loaded;for(int i=0;i<nodes.size();++i){auto n=nodes[i].toObject();int parent=n["parent"].toInt(-1),preferred=n["preferred"].toInt(-1);if(parent>=i||parent< -1||preferred>=nodes.size()||preferred< -1)return;QList<QPair<int,int>> cursors;for(auto v:n["cursors"].toArray()){auto a=v.toArray();if(a.size()==2)cursors.append({a[0].toInt(),a[1].toInt()});}loaded.append({parent,preferred,QByteArray::fromBase64(n["text"].toString().toLatin1()),QDateTime::fromString(n["time"].toString(),Qt::ISODateWithMs),cursors});}if(loaded[active].text!=packedText())return;revisions=loaded;revision=active;savedRevision=o["saved"].toInt(-1);}
+    void showHistory(QWidget *panel,QTreeWidget *tree){tree->clear();QList<QTreeWidgetItem*> items;for(int i=0;i<revisions.size();++i){auto r=revisions[i];auto *item=new QTreeWidgetItem(QStringList{QString("%1%2").arg(i).arg(i==revision?"  ●":""),r.time.toString("HH:mm:ss.zzz"),QString::number(r.text.size())+" B compressed"});item->setData(0,Qt::UserRole,i);if(r.parent>=0)items[r.parent]->addChild(item);else tree->addTopLevelItem(item);items.append(item);if(i==revision)tree->setCurrentItem(item);}tree->expandAll();panel->show();}
+    QString historySignature() const {return QString::number(revision)+":"+QString::number(revisions.size());}
+    void jumpHistory(int i){restoreRevision(i);}
     QString toPlainText() const {size_t len=0;auto *data=rope_text(rope,&len);auto text=QString::fromUtf16(reinterpret_cast<const char16_t*>(data),len);rope_text_free(data,len);return text;}
     ~Editor() override {QObject::disconnect(ropeConnection);rope_free(rope);}
     void showNumbers(bool enabled){numbers=enabled;updateGutter();}
@@ -163,7 +166,7 @@ public:
         connect(this,&QPlainTextEdit::updateRequest,this,[this](const QRect &,int){gutter->update();});
         connect(this,&QPlainTextEdit::cursorPositionChanged,this,[this]{gutter->update();});
         updateGutter();
-        connect(this,&QPlainTextEdit::textChanged,this,[this]{if(!switching)clearHistory(next);});
+        connect(this,&QPlainTextEdit::textChanged,this,[this]{recordRevision();});
         words = new QStringListModel(this); completer = new QCompleter(words, this);
         completer->setWidget(this); completer->setCaseSensitivity(Qt::CaseInsensitive);
         connect(completer, QOverload<const QString &>::of(&QCompleter::activated), this, [this](const QString &word) {
@@ -201,9 +204,9 @@ public:
         if(all.isEmpty()) return;
         extra=all; auto first=extra.takeFirst();setTextCursor(first);paintCursors();
     }
-    void undo(){clearCursors();if(document()->isUndoAvailable()){switching=true;QPlainTextEdit::undo();switching=false;}else swapHistory(previous,next);}
-    void redo(){clearCursors();if(document()->isRedoAvailable()){switching=true;QPlainTextEdit::redo();switching=false;}else swapHistory(next,previous);}
-    void markSaved(){for(auto h:previous)h.doc->setModified(true);for(auto h:next)h.doc->setModified(true);document()->setModified(false);}
+    void undo(){if(revision>=0)restoreRevision(revisions[revision].parent);}
+    void redo(){if(revision>=0)restoreRevision(revisions[revision].preferred);}
+    void markSaved(){savedRevision=revision;document()->setModified(false);}
     void addVertical(bool down){
         auto all=extra;all.prepend(textCursor());auto edge=all.first();
         for(auto c:all)if(down?c.position()>edge.position():c.position()<edge.position())edge=c;
@@ -433,8 +436,8 @@ class Window : public QMainWindow {
     QStringList closedPaths;
     QJsonArray archived;
     static constexpr int Keep=1001;
-    QJsonObject snapshot(const Doc &d){if(d.largeSize)return {{"path",d.path},{"name",d.name},{"large",true},{"offset",QString::number(d.offset)},{"dirty",d.editor->document()->isModified()},{"text",d.editor->document()->isModified()?d.editor->toPlainText():QString()},{"original",QString::fromLatin1(d.pageOriginal.toBase64())}};return {{"path",d.path},{"name",d.name},{"text",d.editor->toPlainText()},{"dirty",d.editor->document()->isModified()},{"cursor",d.editor->textCursor().position()},{"encoding",d.encoding},{"newline",d.newline},{"baseline",QString::fromLatin1(d.baseline.toHex())}};}
-    void reopenArchived(int i){auto o=archived.at(i).toObject();archived.removeAt(i);if(o["large"].toBool()){restoreMapped(o);persist();return;}add(o["path"].toString(),o["text"].toString(),o["name"].toString(),o["dirty"].toBool(),o["cursor"].toInt(),o["encoding"].toString("UTF-8"),o["newline"].toString("LF"),QByteArray::fromHex(o["baseline"].toString().toLatin1()));persist();}
+    QJsonObject snapshot(const Doc &d){if(d.largeSize)return {{"path",d.path},{"name",d.name},{"large",true},{"offset",QString::number(d.offset)},{"dirty",d.editor->document()->isModified()},{"text",d.editor->document()->isModified()?d.editor->toPlainText():QString()},{"original",QString::fromLatin1(d.pageOriginal.toBase64())}};return {{"path",d.path},{"name",d.name},{"text",d.editor->toPlainText()},{"dirty",d.editor->document()->isModified()},{"cursor",d.editor->textCursor().position()},{"encoding",d.encoding},{"newline",d.newline},{"baseline",QString::fromLatin1(d.baseline.toHex())},{"history",d.editor->historyJson()}};}
+    void reopenArchived(int i){auto o=archived.at(i).toObject();archived.removeAt(i);if(o["large"].toBool()){restoreMapped(o);persist();return;}add(o["path"].toString(),o["text"].toString(),o["name"].toString(),o["dirty"].toBool(),o["cursor"].toInt(),o["encoding"].toString("UTF-8"),o["newline"].toString("LF"),QByteArray::fromHex(o["baseline"].toString().toLatin1()));current().editor->loadHistory(o["history"].toObject());persist();}
     Doc &current() { return docs[stack->currentIndex()]; }
     void updateUi() {
         if(searchTimer&&searchPanel->isVisible())searchTimer->start(100);
@@ -710,6 +713,11 @@ public:
         auto *file=menuBar()->addMenu("File");auto *edit=menuBar()->addMenu("Edit");auto *view=menuBar()->addMenu("View");
         auto action=[this](QMenu *m,QString name,QKeySequence key,auto fn){auto *a=m->addAction(name);a->setShortcut(key);addAction(a);connect(a,&QAction::triggered,this,fn);};
         action(file,"New",QKeySequence::New,[this]{add();});action(file,"Open...",QKeySequence::Open,[this]{open();});action(file,"Save",QKeySequence::Save,[this]{save();});action(file,"Save as...",QKeySequence::SaveAs,[this]{save(true);});action(file,"Close document",QKeySequence::Close,[this]{closeDoc();});
+        auto *historyDock=new QDockWidget("Edit history",this);historyDock->setMinimumWidth(220);auto *historyTree=new QTreeWidget;historyTree->setHeaderLabels({"Revision","Time","Storage"});historyTree->setAlternatingRowColors(true);historyTree->setUniformRowHeights(true);historyDock->setWidget(historyTree);addDockWidget(Qt::RightDockWidgetArea,historyDock);historyDock->hide();
+        action(view,"Edit history",QKeySequence("Ctrl+Shift+H"),[this,historyDock,historyTree]{if(historyDock->isVisible())historyDock->hide();else current().editor->showHistory(historyDock,historyTree);});
+        connect(historyTree,&QTreeWidget::itemDoubleClicked,this,[this,historyDock,historyTree](QTreeWidgetItem *item,int){current().editor->jumpHistory(item->data(0,Qt::UserRole).toInt());current().editor->showHistory(historyDock,historyTree);});
+        auto *historyTimer=new QTimer(historyDock);historyTimer->setInterval(350);connect(historyTimer,&QTimer::timeout,this,[this,historyDock,historyTree]{if(!docs.isEmpty()){auto signature=QString::number(reinterpret_cast<quintptr>(current().editor))+":"+current().editor->historySignature();if(historyTree->property("revisionSignature").toString()!=signature){historyTree->setProperty("revisionSignature",signature);current().editor->showHistory(historyDock,historyTree);}}});connect(historyDock,&QDockWidget::visibilityChanged,historyTimer,[historyTimer](bool visible){if(visible)historyTimer->start();else historyTimer->stop();});
+        connect(stack,&QStackedWidget::currentChanged,this,[this,historyDock,historyTree]{if(historyDock->isVisible()&&!docs.isEmpty())current().editor->showHistory(historyDock,historyTree);});
         action(view,"Edit mapped page",QKeySequence("Ctrl+Shift+E"),[this]{enablePageEdit(current());});
         action(view,"Next file page",QKeySequence("Ctrl+PgDown"),[this]{auto &d=current();if(d.largeSize&&d.pageEnd<d.largeSize){d.pageHistory.append(d.offset);loadPage(d,d.pageEnd);}});
         action(view,"Previous file page",QKeySequence("Ctrl+PgUp"),[this]{auto &d=current();if(d.largeSize)loadPage(d,d.pageHistory.isEmpty()?qMax(qint64(0),d.offset-pageBytes):d.pageHistory.takeLast());});
@@ -719,7 +727,7 @@ public:
         action(file,"Recover closed buffers...",QKeySequence("Ctrl+Shift+O"),[this]{QStringList names;for(auto v:archived)names<<v.toObject()["name"].toString();if(names.isEmpty())return;QDialog dialog(this);dialog.setWindowTitle("Closed buffers");auto *layout=new QVBoxLayout(&dialog);auto *list=new QListWidget;list->addItems(names);layout->addWidget(list);auto *open=new QPushButton("Reopen");layout->addWidget(open);connect(open,&QPushButton::clicked,&dialog,&QDialog::accept);connect(list,&QListWidget::itemDoubleClicked,&dialog,&QDialog::accept);if(dialog.exec()==QDialog::Accepted&&list->currentRow()>=0)reopenArchived(list->currentRow());});
         action(file,"Reopen closed file",QKeySequence("Ctrl+Shift+T"),[this]{if(!archived.isEmpty())reopenArchived(archived.size()-1);else if(!closedPaths.isEmpty())openPath(closedPaths.takeLast());});
         action(view,"Reset zoom",QKeySequence("Ctrl+0"),[this]{fontSize=10;for(auto &d:docs){auto f=d.editor->font();f.setPointSize(fontSize);d.editor->setFont(f);d.editor->showNumbers(lineNumbers);}persist();});
-        action(edit,"Undo",QKeySequence::Undo,[this]{current().editor->clearCursors();current().editor->undo();});action(edit,"Redo",QKeySequence::Redo,[this]{current().editor->clearCursors();current().editor->redo();});action(edit,"Find / replace",QKeySequence::Find,[this]{findReplace();});action(edit,"Add next occurrence",QKeySequence("Ctrl+D"),[this]{current().editor->addNext();});action(edit,"Suggest word",QKeySequence("Ctrl+Space"),[this]{current().editor->suggest();});
+        action(edit,"Undo",QKeySequence::Undo,[this]{current().editor->undo();});action(edit,"Redo",QKeySequence::Redo,[this]{current().editor->redo();});action(edit,"Find / replace",QKeySequence::Find,[this]{findReplace();});action(edit,"Add next occurrence",QKeySequence("Ctrl+D"),[this]{current().editor->addNext();});action(edit,"Suggest word",QKeySequence("Ctrl+Space"),[this]{current().editor->suggest();});
         action(edit,"Find next",QKeySequence("F3"),[this]{findAgain(false);});
         action(edit,"Find previous",QKeySequence("Shift+F3"),[this]{findAgain(true);});
         action(edit,"Add cursor above",QKeySequence("Ctrl+Alt+Up"),[this]{current().editor->addVertical(false);});
@@ -750,7 +758,7 @@ public:
                     if(hash!=baseline){QString fresh,enc,nl;if(f.error()==QFileDevice::NoError&&decodeText(bytes,fresh,enc,nl)){text=fresh;encoding=enc;newline=nl;baseline=hash;}}
                 }
             }
-            add(path,text,o["name"].toString(),dirty,o["cursor"].toInt(),encoding,newline,baseline);
+            add(path,text,o["name"].toString(),dirty,o["cursor"].toInt(),encoding,newline,baseline);current().editor->loadHistory(o["history"].toObject());
         }
         if(docs.isEmpty()) add();
         stack->setCurrentIndex(qBound(0,root.value("active").toInt(),int(docs.size())-1));restoring=false;theme();updateUi();menuBar()->hide();
@@ -872,6 +880,7 @@ static int smoke() {
     e.selectLine();if(!e.textCursor().hasSelection()||!e.extra.first().hasSelection())return 110;
     e.clearCursors();e.setPlainText("a\nb");e.moveCursor(QTextCursor::Start);e.addVertical(true);e.duplicate();if(e.toPlainText()!="a\na\nb\nb")return 111;
     e.clearCursors();
+    e.setPlainText("root");e.moveCursor(QTextCursor::End);e.insertPlainText(" A");e.undo();e.moveCursor(QTextCursor::End);e.insertPlainText(" B");auto tree=e.historyJson();if(tree["nodes"].toArray().size()!=3)return 112;e.jumpHistory(1);if(e.toPlainText()!="root A")return 113;e.jumpHistory(2);if(e.toPlainText()!="root B")return 114;{Editor restored;restored.setPlainText("root B");restored.loadHistory(tree);restored.jumpHistory(1);if(restored.toPlainText()!="root A")return 115;}
     e.setPlainText("hello hello");
     auto c=e.textCursor();c.setPosition(0);e.setTextCursor(c);e.addNext();
     QKeyEvent key(QEvent::KeyPress,Qt::Key_X,Qt::NoModifier,"x");
