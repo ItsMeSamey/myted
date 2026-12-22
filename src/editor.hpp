@@ -2,6 +2,7 @@
 #include "highlight.hpp"
 class Editor : public QPlainTextEdit {
     QWidget *gutter;
+    QTimer caretHold;
     void *rope = rope_new();
     QMetaObject::Connection ropeConnection;
     int changeCount = 0, changePos = 0, changeRemoved = 0;
@@ -72,6 +73,7 @@ class Editor : public QPlainTextEdit {
     }
     void restoreRevision(int index) {
         auto cursors = cursorState();
+        auto before = searchSnapshot();
         size_t len = 0;
         char *json = nullptr;
         auto *text = history_jump(history, index, cursors.constData(), cursors.size() / 2, &len, &json);
@@ -80,8 +82,25 @@ class Editor : public QPlainTextEdit {
         auto state = QJsonDocument::fromJson(take(json)).object();
         switching = true;
         clearCursors();
-        QPlainTextEdit::setPlainText(QString::fromUtf16(reinterpret_cast<const char16_t *>(text), len));
-        resetRope();
+        auto after = QString::fromUtf16(reinterpret_cast<const char16_t *>(text), len);
+        // Preserve unchanged blocks and their syntax formats across history jumps.
+        qsizetype start = 0, tail = 0;
+        while (start < before.size() && start < after.size() && before[start] == after[start])
+            ++start;
+        if (start && ((start < before.size() && before[start].isLowSurrogate()) ||
+                      (start < after.size() && after[start].isLowSurrogate())))
+            --start;
+        while (tail < before.size() - start && tail < after.size() - start &&
+               before[before.size() - tail - 1] == after[after.size() - tail - 1])
+            ++tail;
+        if (tail && before[before.size() - tail].isLowSurrogate())
+            --tail;
+        if (start != before.size() || start != after.size()) {
+            QTextCursor edit(document());
+            edit.setPosition(start);
+            edit.setPosition(before.size() - tail, QTextCursor::KeepAnchor);
+            edit.insertText(after.mid(start, after.size() - start - tail));
+        }
         applyRanges(QJsonObject{{"ranges", state["cursors"]}});
         document()->setModified(state["modified"].toBool());
         switching = false;
@@ -167,6 +186,12 @@ protected:
     }
     void paintEvent(QPaintEvent *e) override {
         QPlainTextEdit::paintEvent(e);
+        if (caretHold.isActive() && hasFocus() && !isReadOnly()) {
+            QPainter p(viewport());
+            auto r = cursorRect();
+            r.setWidth(qMax(1, cursorWidth()));
+            p.fillRect(r, palette().color(QPalette::Text));
+        }
         if (extra.isEmpty())
             return;
         QPainter p(viewport());
@@ -313,6 +338,7 @@ public:
     QStringListModel *words;
     Editor() {
         setFrameShape(QFrame::NoFrame);
+        setCenterOnScroll(true);
         setTabStopDistance(32);
         document()->setDocumentMargin(2);
         QFont editorFont("Noto Sans Mono", 10);
@@ -356,7 +382,13 @@ public:
             else
                 gutter->update(0, rect.y(), gutter->width(), rect.height());
         });
-        connect(this, &QPlainTextEdit::cursorPositionChanged, this, [this] { gutter->update(); });
+        caretHold.setSingleShot(true);
+        connect(&caretHold, &QTimer::timeout, this, [this] { viewport()->update(cursorRect()); });
+        connect(this, &QPlainTextEdit::cursorPositionChanged, this, [this] {
+            gutter->update();
+            caretHold.start(qMax(500, QApplication::cursorFlashTime()));
+            viewport()->update(cursorRect());
+        });
         updateGutter();
         connect(this, &QPlainTextEdit::textChanged, this, [this] { recordRevision(); });
         words = new QStringListModel(this);

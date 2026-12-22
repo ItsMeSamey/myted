@@ -50,6 +50,23 @@ public:
         return check.open(QIODevice::ReadOnly) && check.size() == 3LL * 1024 * 1024 * 1024 + 3 &&
                check.seek(at) && check.read(5) == "XYZaa";
     }
+    bool scrollEndSmoke() {
+        Editor e;
+        e.resize(640, 480);
+        e.show();
+        for (const auto &text : {QString("first\nlast"), QString("line\n").repeated(100), QString("only")}) {
+            e.setPlainText(text);
+            QApplication::processEvents();
+            auto *bar = e.verticalScrollBar();
+            bar->setValue(bar->maximum());
+            QApplication::processEvents();
+            QTextCursor end(e.document());
+            end.movePosition(QTextCursor::End);
+            if (qAbs(e.cursorRect(end).top()) > 4 || e.toPlainText() != text)
+                return false;
+        }
+        return true;
+    }
     bool scrollSmoke() {
         show();
         auto count = qEnvironmentVariableIntValue("MYTED_SCROLL_LINES");
@@ -149,6 +166,29 @@ public:
         return true;
     }
     bool historyGraphSmoke() {
+        Editor syntax;
+        syntax.highlight->overrideLanguage = "Rust";
+        syntax.setPlainText("let first = 1;\nlet middle = 2;\nlet last = 3;");
+        syntax.highlight->refresh();
+        syntax.highlight->waitForHighlight();
+        auto first = syntax.document()->firstBlock();
+        auto last = syntax.document()->lastBlock();
+        auto firstFormats = first.layout()->formats(), lastFormats = last.layout()->formats();
+        if (firstFormats.isEmpty() || lastFormats.isEmpty())
+            return false;
+        QTextCursor edit(syntax.document()->findBlockByNumber(1));
+        edit.insertText("// ");
+        auto changed = syntax.toPlainText();
+        syntax.undo();
+        if (syntax.toPlainText() != "let first = 1;\nlet middle = 2;\nlet last = 3;" ||
+            syntax.document()->firstBlock().layout()->formats() != firstFormats ||
+            syntax.document()->lastBlock().layout()->formats() != lastFormats)
+            return false;
+        syntax.redo();
+        if (syntax.toPlainText() != changed ||
+            syntax.document()->firstBlock().layout()->formats() != firstFormats ||
+            syntax.document()->lastBlock().layout()->formats() != lastFormats)
+            return false;
         show();
         add({}, "Initial text", "History test");
         auto *e = current().editor;
@@ -860,6 +900,8 @@ static int smoke() {
     return 0;
 }
 static std::optional<int> runWindowChecks(QApplication &app) {
+    if (qEnvironmentVariableIsSet("MYTED_SCROLL_END_SMOKE"))
+        return QtChecks().scrollEndSmoke() ? 0 : 136;
     if (qEnvironmentVariableIsSet("MYTED_SCROLL_SMOKE"))
         return QtChecks().scrollSmoke() ? 0 : 135;
     if (qEnvironmentVariableIsSet("MYTED_PAGE_HISTORY_SMOKE"))
