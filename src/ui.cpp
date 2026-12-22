@@ -26,28 +26,15 @@ extern "C" void rope_text_free(ushort *,size_t);
 extern "C" char *rope_replace_batch(const char *,const int *,size_t,const char *);
 static QByteArray take(char *p) { QByteArray s(p); release_string(p); return s; }
 
-static bool decodeText(QByteArray bytes,QString &text,QString &encoding,QString &newline){
-        encoding="UTF-8";auto format=QStringConverter::Utf8;
-        if(bytes.startsWith(QByteArray::fromHex("0000feff"))){format=QStringConverter::Utf32BE;encoding="UTF-32BE";bytes.remove(0,4);}
-        else if(bytes.startsWith(QByteArray::fromHex("fffe0000"))){format=QStringConverter::Utf32LE;encoding="UTF-32LE";bytes.remove(0,4);}
-        else if(bytes.startsWith(QByteArray::fromHex("efbbbf"))){encoding="UTF-8 BOM";bytes.remove(0,3);}
-        else if(bytes.startsWith(QByteArray::fromHex("fffe"))){format=QStringConverter::Utf16LE;encoding="UTF-16LE";bytes.remove(0,2);}
-        else if(bytes.startsWith(QByteArray::fromHex("feff"))){format=QStringConverter::Utf16BE;encoding="UTF-16BE";bytes.remove(0,2);}
-        QStringDecoder decoder(format,QStringConverter::Flag::Stateless);text=decoder(bytes);
-        if(decoder.hasError()||text.contains(QChar(0))||text.contains(QChar::ParagraphSeparator)||text.contains(QChar::LineSeparator))return false;
-        auto rest=text;bool crlf=rest.contains("\r\n");rest.remove("\r\n");bool cr=rest.contains('\r'),lf=rest.contains('\n');
-        newline=(int(crlf)+int(cr)+int(lf)>1)?"Mixed":crlf?"CRLF":cr?"CR":"LF";
-    return true;
+extern "C" char *decode_file(const char *,size_t);
+extern "C" char *encode_file(const char *,size_t,const char *,const char *,size_t *);
+extern "C" void free_bytes(char *,size_t);
+static bool decodeText(const QByteArray &bytes,QString &text,QString &encoding,QString &newline){
+    auto *decoded=decode_file(bytes.constData(),bytes.size());if(!decoded)return false;
+    auto result=QJsonDocument::fromJson(take(decoded)).object();text=result["text"].toString();encoding=result["encoding"].toString();newline=result["newline"].toString();return !encoding.isEmpty();
 }
-static QByteArray encodeText(QString text,const QString &encoding,const QString &newline){
-if(newline=="CRLF")text.replace("\n","\r\n");else if(newline=="CR")text.replace("\n","\r");
-        QByteArray bytes;
-        if(encoding=="UTF-8 BOM")bytes=QByteArray::fromHex("efbbbf")+text.toUtf8();
-        else if(encoding.startsWith("UTF-16")||encoding.startsWith("UTF-32")){
-            auto format=encoding=="UTF-16LE"?QStringConverter::Utf16LE:encoding=="UTF-16BE"?QStringConverter::Utf16BE:encoding=="UTF-32LE"?QStringConverter::Utf32LE:QStringConverter::Utf32BE;
-            QStringEncoder encoder(format,QStringConverter::Flag::WriteBom);bytes=encoder(text);
-        }else bytes=text.toUtf8();
-    return bytes;
+static QByteArray encodeText(const QString &text,const QString &encoding,const QString &newline){
+    auto utf8=text.toUtf8();size_t len=0;auto *data=encode_file(utf8.constData(),utf8.size(),encoding.toUtf8().constData(),newline.toUtf8().constData(),&len);QByteArray bytes(data,len);free_bytes(data,len);return bytes;
 }
 static QByteArray fingerprint(const QString &path){
     QFile f(path);if(!f.open(QIODevice::ReadOnly))return {};

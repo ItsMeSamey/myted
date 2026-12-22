@@ -54,6 +54,7 @@ fn output(s: String) -> *mut c_char {
 unsafe fn input<'a>(p: *const c_char) -> &'a str {
     unsafe { CStr::from_ptr(p) }.to_str().unwrap_or("")
 }
+static LAST_SESSION: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 static RECOVERY_BLOCKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 fn load_at(path: &std::path::Path) -> std::io::Result<String> {
     let bytes = match fs::read(path) {
@@ -81,7 +82,12 @@ fn load_at(path: &std::path::Path) -> std::io::Result<String> {
 #[unsafe(no_mangle)]
 pub extern "C" fn session_load() -> *mut c_char {
     match load_at(&session_path()) {
-        Ok(data) => output(data),
+        Ok(data) => {
+            if let Ok(mut last) = LAST_SESSION.lock() {
+                *last = Some(data.clone());
+            }
+            output(data)
+        }
         Err(_) => {
             RECOVERY_BLOCKED.store(true, std::sync::atomic::Ordering::Relaxed);
             output(String::new())
@@ -90,8 +96,22 @@ pub extern "C" fn session_load() -> *mut c_char {
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn session_save(p: *const c_char) -> bool {
-    !RECOVERY_BLOCKED.load(std::sync::atomic::Ordering::Relaxed)
-        && save_at(&session_path(), unsafe { input(p) }).is_ok()
+    if RECOVERY_BLOCKED.load(std::sync::atomic::Ordering::Relaxed) {
+        return false;
+    }
+    let data = unsafe { input(p) };
+    let Ok(mut last) = LAST_SESSION.lock() else {
+        return false;
+    };
+    let path = session_path();
+    if last.as_deref() == Some(data) && path.is_file() {
+        return true;
+    }
+    if save_at(&path, data).is_err() {
+        return false;
+    }
+    *last = Some(data.to_owned());
+    true
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn complete(text: *const c_char, prefix: *const c_char) -> *mut c_char {
@@ -304,4 +324,32 @@ pub unsafe extern "C" fn syntax_cached(
         )
         .to_string(),
     )
+}
+mod encoding;
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn decode_file(bytes: *const u8, len: usize) -> *mut c_char {
+    let Some(d) = encoding::decode(unsafe { std::slice::from_raw_parts(bytes, len) }) else {
+        return std::ptr::null_mut();
+    };
+    output(serde_json::json!({"text":d.text,"encoding":d.encoding,"newline":d.newline}).to_string())
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn encode_file(
+    text: *const u8,
+    len: usize,
+    encoding: *const c_char,
+    newline: *const c_char,
+    out_len: *mut usize,
+) -> *mut u8 {
+    let text = String::from_utf8_lossy(unsafe { std::slice::from_raw_parts(text, len) });
+    let bytes = encoding::encode(&text, unsafe { input(encoding) }, unsafe { input(newline) })
+        .into_boxed_slice();
+    unsafe {
+        *out_len = bytes.len();
+    }
+    Box::into_raw(bytes) as *mut u8
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn free_bytes(p: *mut u8, len: usize) {
+    drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(p, len)) });
 }
