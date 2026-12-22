@@ -4,7 +4,7 @@ A compact Linux text editor for notes, everyday editing and large files. MyTed u
 
 ## Install
 
-You need Rust with Cargo (edition 2024), a C++17 compiler, Qt 6 development tools including `qmake6` and `rcc`, PCRE2, pkg-config and Python 3. Use Qt 6.9 or later for emoji font fallback.
+You need Rust with Cargo (edition 2024), a C++17 compiler, Qt 6 development tools including `qmake6` and `rcc`, PCRE2 and pkg-config. Use Qt 6.9 or later for emoji font fallback.
 
 ```sh
 git clone https://github.com/ItsMeSamey/myted.git
@@ -17,7 +17,7 @@ The installer registers the desktop entry and icon under the user data directory
 
 ### Syntax highlighting
 
-Install optional syntax definitions and parsers separately. The installer uses curl, verifies pinned SHA-256 checksums and builds native parsers with the system C compiler.
+Install optional syntax definitions and parsers separately. The Rust grammar installer uses curl and tar, verifies pinned SHA-256 checksums and builds native parsers with the system C compiler.
 
 ```sh
 myted-grammars syntect rust python json
