@@ -2,6 +2,7 @@
 name = "myted"
 version = "0.1.0"
 edition = "2024"
+license = "MIT"
 
 [dependencies]
 jumprope = { version = "1.1.2", features = ["wchar_conversion"] }
@@ -13,6 +14,11 @@ tempfile = "3.27.0"
 tree-sitter = "0.27.3"
 libloading = "0.8.9"
 pcre2 = "0.2"
+serde = { version = "1.0.230", features = ["derive"] }
+flate2 = "1.1.11"
+base64 = "0.23.1"
+sha2 = "0.10.9"
+unicode-segmentation = "1.14.0"
 
 [build-dependencies]
 cc = "1"

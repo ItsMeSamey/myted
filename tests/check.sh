@@ -4,6 +4,8 @@ cd "$(dirname "$0")/.."
 cargo test --offline
 cargo build --release --offline
 export QT_QPA_PLATFORM=offscreen
+# Keep the offscreen platform independent of desktop integration plugins.
+unset QT_QPA_PLATFORMTHEME
 mkdir -p .tmp
 export XDG_STATE_HOME="$(mktemp -d "$PWD/.tmp/test.XXXXXX")"
 pid=
@@ -27,7 +29,7 @@ MYTED_LAYOUT_SMOKE=1 "$bin"
 MYTED_INTERACTION_SMOKE=1 "$bin"
 MYTED_DIALOG_SCREENSHOT="$XDG_STATE_HOME/dialog.png" "$bin"
 MYTED_CRASH_FIXTURE=1 "$bin" & pid=$!
-for i in $(seq 1 100); do grep -q 'unsaved recovery fixture' "$XDG_STATE_HOME/myted/session.json" 2>/dev/null && break; sleep .1; done
+for i in $(seq 1 100); do [ -s "$XDG_STATE_HOME/myted/session.patch" ] && break; sleep .1; done
 kill -KILL "$pid"; wait "$pid" 2>/dev/null || :; pid=
 MYTED_RECOVERY_CHECK=1 "$bin"
 printf 'IPC fixture\n' > "$XDG_STATE_HOME/file.txt"

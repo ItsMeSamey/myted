@@ -23,6 +23,13 @@ pub fn page(path: &Path, offset: u64) -> io::Result<(u64, u64, Vec<u8>)> {
     while b < bytes.len() && bytes[b] & 0xc0 == 0x80 {
         b += 1;
     }
+    // A CRLF pair must never straddle two independently editable pages.
+    if a > 0 && bytes[a] == 10 && bytes[a - 1] == 13 {
+        a -= 1
+    }
+    if b < bytes.len() && bytes[b] == 10 && bytes[b - 1] == 13 {
+        b += 1
+    }
     Ok((start + a as u64, size, bytes[a..b].to_vec()))
 }
 // Bounded buffered reads avoid SIGBUS when another process truncates a mapped file.

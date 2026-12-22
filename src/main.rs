@@ -17,20 +17,11 @@ fn session_path() -> PathBuf {
 }
 fn save_at(path: &std::path::Path, data: &str) -> std::io::Result<()> {
     fs::create_dir_all(path.parent().unwrap())?;
-    let tmp = path.with_extension("tmp");
     use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-    let mut f = fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&tmp)?;
-    use std::os::unix::fs::PermissionsExt;
-    f.set_permissions(fs::Permissions::from_mode(0o600))?;
-    f.write_all(data.as_bytes())?;
-    f.sync_all()?;
-    fs::rename(tmp, path)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
+    tmp.write_all(data.as_bytes())?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(path)?;
     fs::File::open(path.parent().unwrap())?.sync_all()
 }
 fn suggestions(text: &str, prefix: &str) -> Vec<String> {
@@ -54,7 +45,6 @@ fn output(s: String) -> *mut c_char {
 unsafe fn input<'a>(p: *const c_char) -> &'a str {
     unsafe { CStr::from_ptr(p) }.to_str().unwrap_or("")
 }
-static LAST_SESSION: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 static RECOVERY_BLOCKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 fn load_at(path: &std::path::Path) -> std::io::Result<String> {
     let bytes = match fs::read(path) {
@@ -79,40 +69,7 @@ fn load_at(path: &std::path::Path) -> std::io::Result<String> {
     fs::rename(path, backup)?;
     Ok(String::new())
 }
-#[unsafe(no_mangle)]
-pub extern "C" fn session_load() -> *mut c_char {
-    match load_at(&session_path()) {
-        Ok(data) => {
-            if let Ok(mut last) = LAST_SESSION.lock() {
-                *last = Some(data.clone());
-            }
-            output(data)
-        }
-        Err(_) => {
-            RECOVERY_BLOCKED.store(true, std::sync::atomic::Ordering::Relaxed);
-            output(String::new())
-        }
-    }
-}
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn session_save(p: *const c_char) -> bool {
-    if RECOVERY_BLOCKED.load(std::sync::atomic::Ordering::Relaxed) {
-        return false;
-    }
-    let data = unsafe { input(p) };
-    let Ok(mut last) = LAST_SESSION.lock() else {
-        return false;
-    };
-    let path = session_path();
-    if last.as_deref() == Some(data) && path.is_file() {
-        return true;
-    }
-    if save_at(&path, data).is_err() {
-        return false;
-    }
-    *last = Some(data.to_owned());
-    true
-}
+mod session;
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn complete(text: *const c_char, prefix: *const c_char) -> *mut c_char {
     output(
@@ -183,51 +140,6 @@ mod edit;
 
 mod buffer;
 mod history;
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn history_delta(
-    old: *const u16,
-    old_len: usize,
-    new: *const u16,
-    new_len: usize,
-    offset: *mut usize,
-    removed: *mut usize,
-    inserted: *mut usize,
-) {
-    let delta = history::diff(
-        unsafe { std::slice::from_raw_parts(old, old_len) },
-        unsafe { std::slice::from_raw_parts(new, new_len) },
-    );
-    unsafe {
-        *offset = delta.offset;
-        *removed = delta.removed;
-        *inserted = delta.inserted.len();
-    }
-}
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn history_apply(
-    text: *const u16,
-    len: usize,
-    offset: usize,
-    removed: usize,
-    insert: *const u16,
-    insert_len: usize,
-    out_len: *mut usize,
-) -> *mut u16 {
-    let mut text = unsafe { std::slice::from_raw_parts(text, len) }.to_vec();
-    let delta = history::Delta {
-        offset,
-        removed,
-        inserted: unsafe { std::slice::from_raw_parts(insert, insert_len) }.to_vec(),
-    };
-    if !history::apply(&mut text, delta) {
-        return std::ptr::null_mut();
-    }
-    let text = text.into_boxed_slice();
-    unsafe {
-        *out_len = text.len();
-    }
-    Box::into_raw(text) as *mut u16
-}
 mod syntax;
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn syntax_highlight(
@@ -296,26 +208,6 @@ pub unsafe extern "C" fn free_bytes(p: *mut u8, len: usize) {
 }
 mod large;
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn large_page(
-    path: *const c_char,
-    offset: u64,
-    start: *mut u64,
-    size: *mut u64,
-    len: *mut usize,
-) -> *mut u8 {
-    let Ok((a, b, bytes)) = large::page(std::path::Path::new(unsafe { input(path) }), offset)
-    else {
-        return std::ptr::null_mut();
-    };
-    let bytes = bytes.into_boxed_slice();
-    unsafe {
-        *start = a;
-        *size = b;
-        *len = bytes.len();
-    }
-    Box::into_raw(bytes) as *mut u8
-}
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn large_search(
     path: *const c_char,
     needle: *const u8,
@@ -337,23 +229,7 @@ pub unsafe extern "C" fn large_search(
     .and_then(|v| i64::try_from(v).ok())
     .unwrap_or(-1)
 }
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn large_replace(
-    path: *const c_char,
-    size: u64,
-    offset: u64,
-    original: *const u8,
-    original_len: usize,
-    replacement: *const u8,
-    replacement_len: usize,
-) -> bool {
-    large::replace_page(
-        std::path::Path::new(unsafe { input(path) }),
-        size,
-        offset,
-        unsafe { std::slice::from_raw_parts(original, original_len) },
-        unsafe { std::slice::from_raw_parts(replacement, replacement_len) },
-    )
-    .is_ok()
-}
+mod commands;
+mod document;
+mod pager;
 mod search;
