@@ -181,7 +181,7 @@ protected:
         for(auto c:extra)if(!c.hasSelection()){auto r=cursorRect(c);p.drawLine(r.topLeft(),r.bottomLeft());}
     }
 public:
-    void setPlainText(const QString &text){switching=true;clearCursors();QPlainTextEdit::setPlainText(text);resetRope();revisions.clear();revision=-1;savedRevision=-1;switching=false;recordRevision();savedRevision=revision;}
+    void setPlainText(const QString &text){switching=true;clearCursors();document()->setUndoRedoEnabled(false);QPlainTextEdit::setPlainText(text);resetRope();revisions.clear();revision=-1;savedRevision=-1;switching=false;recordRevision();savedRevision=revision;}
     QJsonObject historyJson() const {QJsonArray nodes;for(int i=0;i<revisions.size();++i){auto r=revisions[i];if(i==revision)r.cursors=cursorState();QJsonArray cursors;for(auto c:r.cursors)cursors.append(QJsonArray{c.first,c.second});nodes.append(QJsonObject{{"parent",r.parent},{"preferred",r.preferred},{"text",QString::fromLatin1(r.text.toBase64())},{"time",r.time.toString(Qt::ISODateWithMs)},{"cursors",cursors},{"offset",r.offset},{"removed",r.removed}});}return {{"nodes",nodes},{"current",revision},{"saved",savedRevision}};}
     void loadHistory(const QJsonObject &o){auto nodes=o["nodes"].toArray();int active=o["current"].toInt(-1);if(active<0||active>=nodes.size())return;QList<Revision> loaded;for(int i=0;i<nodes.size();++i){auto n=nodes[i].toObject();int parent=n["parent"].toInt(-1),preferred=n["preferred"].toInt(-1);if(parent>=i||parent< -1||preferred>=nodes.size()||preferred< -1)return;QList<QPair<int,int>> cursors;for(auto v:n["cursors"].toArray()){auto a=v.toArray();if(a.size()==2)cursors.append({a[0].toInt(),a[1].toInt()});}loaded.append({parent,preferred,QByteArray::fromBase64(n["text"].toString().toLatin1()),QDateTime::fromString(n["time"].toString(),Qt::ISODateWithMs),cursors,n["offset"].toInt(-1),n["removed"].toInt()});}auto old=revisions;revisions=loaded;if(revisionText(active)!=rawText()){revisions=old;return;}revision=active;historyText=rawText();savedRevision=qBound(-1,o["saved"].toInt(-1),int(revisions.size())-1);}
     void showHistory(QWidget *panel,QGraphicsView *view){
@@ -210,7 +210,7 @@ public:
     Editor() {
         setFrameShape(QFrame::NoFrame); setTabStopDistance(32);document()->setDocumentMargin(2);
         QFont editorFont("Noto Sans Mono",10);editorFont.setStyleHint(QFont::Monospace);setFont(editorFont); setLineWrapMode(QPlainTextEdit::WidgetWidth);
-        document()->setParent(documentOwner);bindRope();highlight = new Highlight(document());highlight->setParent(this);
+        document()->setParent(documentOwner);document()->setUndoRedoEnabled(false);bindRope();highlight = new Highlight(document());highlight->setParent(this);
         gutter=new QWidget(this);gutter->installEventFilter(this);
         connect(this,&QPlainTextEdit::blockCountChanged,this,[this]{updateGutter();});
         connect(this,&QPlainTextEdit::updateRequest,this,[this](const QRect &,int dy){gutter->update();if(dy)highlight->viewportAt(firstVisibleBlock().position());});
@@ -494,7 +494,7 @@ class Window : public QMainWindow {
         if (docs.isEmpty()) return;
         auto &d = current(); auto c = d.editor->textCursor();
         setWindowTitle(d.name + (d.editor->document()->isModified() ? " *" : "") + " - MyTed");
-        QTextBoundaryFinder boundaries(QTextBoundaryFinder::Grapheme,c.block().text().left(c.positionInBlock()));int col=1;while(boundaries.toNextBoundary()!=-1)++col;
+        int col=c.positionInBlock()+1;if(col<65536){QTextBoundaryFinder boundaries(QTextBoundaryFinder::Grapheme,c.block().text().left(c.positionInBlock()));col=1;while(boundaries.toNextBoundary()!=-1)++col;}
         status->setText(QString("Ln %1, Col %2   |   %3 words   |   %4").arg(c.blockNumber()+1).arg(col).arg(wordCounts.value(d.editor)).arg(d.encoding)+(c.hasSelection()?QString("   |   %1 selected").arg(c.selectionEnd()-c.selectionStart()):QString())+"   |   "+d.newline+"   |   "+d.editor->highlight->language);
         if(d.largeSize)status->setText(QString(d.editor->isReadOnly()?"Read-only | Bytes":"Editing page | Bytes") + QString(" %1–%2 / %3 | Ctrl+PgUp/PgDown") .arg(d.offset).arg(d.pageEnd).arg(d.largeSize));
 
@@ -852,6 +852,11 @@ public:
         d.editor->moveCursor(QTextCursor::Start);d.editor->insertPlainText("XYZ");if(!saveMapped(d))return false;
         QFile check(d.path);return check.open(QIODevice::ReadOnly)&&check.size()==3LL*1024*1024*1024+3&&check.seek(at)&&check.read(5)=="XYZaa";
     }
+    bool manyLinesSmoke(){
+        QElapsedTimer elapsed;elapsed.start();add({},QString("let value = 123; // sample text\n").repeated(300000),"large.rs");
+        fprintf(stderr,"300k lines load: %lld ms\n",(long long)elapsed.elapsed());auto *e=current().editor;
+        return e->document()->blockCount()==300001&&e->toPlainText().endsWith("sample text\n");
+    }
     bool viewportSyntaxSmoke(){
         show();add({},(QString("let value = 123; // ")+QString(1000,'a')+"\n").repeated(9000),"large.rs");auto *e=current().editor;e->highlight->overrideLanguage="Rust";e->highlight->refresh();e->highlight->waitForHighlight();
         if(e->document()->characterCount()<=8*1024*1024)return false;
@@ -1028,7 +1033,7 @@ extern "C" int run_ui(int argc,char **argv) { QApplication app(argc,argv);app.se
         }
         QMessageBox::warning(nullptr,"MyTed","MyTed is already running, or its recovery folder is unavailable.");return 2;
     }
-    Window w;if(qEnvironmentVariableIsSet("MYTED_VIEWPORT_SYNTAX_SMOKE"))return w.viewportSyntaxSmoke()?0:121;if(qEnvironmentVariableIsSet("MYTED_SYNTAX_SMOKE"))return w.syntaxSmoke()?0:120;if(qEnvironmentVariableIsSet("MYTED_HISTORY_SMOKE"))return w.historyGraphSmoke()?0:117;if(qEnvironmentVariableIsSet("MYTED_SEARCH_SMOKE"))return w.searchPanelSmoke()?0:99;if(qEnvironmentVariableIsSet("MYTED_SPARSE_EDIT_SMOKE"))return w.sparseEditSmoke()?0:98;if(qEnvironmentVariableIsSet("MYTED_MAPPED_EDIT_SMOKE"))return w.mappedEditSmoke()?0:97;if(qEnvironmentVariableIsSet("MYTED_LARGE_SMOKE"))return w.largeSmoke()?0:85;if(qEnvironmentVariableIsSet("MYTED_ARCHIVE_SMOKE"))return w.archiveSmoke()?0:84;if(qEnvironmentVariableIsSet("MYTED_INTERACTION_SMOKE"))return w.interactionSmoke()?0:83;if(qEnvironmentVariableIsSet("MYTED_REFRESH_CHECK"))return w.refreshFixture()?0:82;if(qEnvironmentVariableIsSet("MYTED_DIALOG_SCREENSHOT"))return w.dialogSmoke()?0:55;if(qEnvironmentVariableIsSet("MYTED_RECOVERY_CHECK"))return w.recoveryFixture()?0:33;if(qEnvironmentVariableIsSet("MYTED_CRASH_FIXTURE")){w.crashFixture();return app.exec();}if(qEnvironmentVariableIsSet("MYTED_LAYOUT_SMOKE"))return w.layoutSmoke()?0:21;
+    Window w;if(qEnvironmentVariableIsSet("MYTED_MANY_LINES_SMOKE"))return w.manyLinesSmoke()?0:122;if(qEnvironmentVariableIsSet("MYTED_VIEWPORT_SYNTAX_SMOKE"))return w.viewportSyntaxSmoke()?0:121;if(qEnvironmentVariableIsSet("MYTED_SYNTAX_SMOKE"))return w.syntaxSmoke()?0:120;if(qEnvironmentVariableIsSet("MYTED_HISTORY_SMOKE"))return w.historyGraphSmoke()?0:117;if(qEnvironmentVariableIsSet("MYTED_SEARCH_SMOKE"))return w.searchPanelSmoke()?0:99;if(qEnvironmentVariableIsSet("MYTED_SPARSE_EDIT_SMOKE"))return w.sparseEditSmoke()?0:98;if(qEnvironmentVariableIsSet("MYTED_MAPPED_EDIT_SMOKE"))return w.mappedEditSmoke()?0:97;if(qEnvironmentVariableIsSet("MYTED_LARGE_SMOKE"))return w.largeSmoke()?0:85;if(qEnvironmentVariableIsSet("MYTED_ARCHIVE_SMOKE"))return w.archiveSmoke()?0:84;if(qEnvironmentVariableIsSet("MYTED_INTERACTION_SMOKE"))return w.interactionSmoke()?0:83;if(qEnvironmentVariableIsSet("MYTED_REFRESH_CHECK"))return w.refreshFixture()?0:82;if(qEnvironmentVariableIsSet("MYTED_DIALOG_SCREENSHOT"))return w.dialogSmoke()?0:55;if(qEnvironmentVariableIsSet("MYTED_RECOVERY_CHECK"))return w.recoveryFixture()?0:33;if(qEnvironmentVariableIsSet("MYTED_CRASH_FIXTURE")){w.crashFixture();return app.exec();}if(qEnvironmentVariableIsSet("MYTED_LAYOUT_SMOKE"))return w.layoutSmoke()?0:21;
     QLocalServer server;server.setSocketOptions(QLocalServer::UserAccessOption);QLocalServer::removeServer(endpoint);
     if(server.listen(endpoint))QObject::connect(&server,&QLocalServer::newConnection,&w,[&]{
         while(auto *socket=server.nextPendingConnection()){

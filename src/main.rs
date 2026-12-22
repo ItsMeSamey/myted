@@ -207,11 +207,12 @@ pub unsafe extern "C" fn rope_edit(
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rope_text(p: *const jumprope::JumpRope, len: *mut usize) -> *mut u16 {
-    let text: Box<[u16]> = unsafe { &*p }
-        .to_string()
-        .encode_utf16()
-        .collect::<Vec<_>>()
-        .into_boxed_slice();
+    let rope = unsafe { &*p };
+    let mut text = Vec::with_capacity(rope.len_wchars());
+    for chunk in rope.substrings() {
+        text.extend(chunk.encode_utf16());
+    }
+    let text = text.into_boxed_slice();
     unsafe { *len = text.len() };
     Box::into_raw(text) as *mut u16
 }
