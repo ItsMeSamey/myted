@@ -1,5 +1,6 @@
 #pragma once
 #include "highlight.hpp"
+#include "history_graph.hpp"
 #include <QVarLengthArray>
 class Editor : public QPlainTextEdit {
     QWidget *gutter;
@@ -41,6 +42,8 @@ class Editor : public QPlainTextEdit {
     void *history = history_new();
     void *pager = pager_new();
     bool switching = false;
+    quint64 graphEpoch=0;
+    void notifyHistory(){if(historyChanged)historyChanged();}
     QVarLengthArray<int,16> cursorState() const {
         QVarLengthArray<int,16> out;const auto current=textCursor();
         out.reserve(2*(extra.size()+1));out.append(current.anchor());out.append(current.position());
@@ -63,6 +66,7 @@ class Editor : public QPlainTextEdit {
         };
         if (!direct || !record(inserted, changePos, changeRemoved))
             record(rawText(), -1, 0);
+        notifyHistory();
     }
     void restoreRevision(int index) {
         auto cursors = cursorState();
@@ -194,7 +198,7 @@ protected:
         QPlainTextEdit::resizeEvent(e);
         updateGutter();
         if (!extra.isEmpty())
-            paintCursors();
+            paintCursors(false);
     }
     void paintEvent(QPaintEvent *e) override {
         QPlainTextEdit::paintEvent(e);
@@ -223,7 +227,7 @@ public:
         document()->setUndoRedoEnabled(false);
         QPlainTextEdit::setPlainText(QString(text).replace(QChar::LineSeparator, '\n'));
         history_free(history);
-        history = history_new();
+        history = history_new();++graphEpoch;
         switching = false;
         recordRevision();
     }
@@ -250,59 +254,14 @@ public:
         if (o.isEmpty() ||
             !history_load(history, QJsonDocument(o).toJson(QJsonDocument::Compact).constData()))
             return;
+        ++graphEpoch;notifyHistory();
         auto active = o["nodes"].toArray().at(o["current"].toInt()).toObject();
         applyRanges(QJsonObject{{"ranges", active["cursors"]}});
     }
-    void showHistory(QWidget *panel, QGraphicsView *view) {
-        auto info = QJsonDocument::fromJson(take(history_info(history, true))).object();
-        auto revisions = info["nodes"].toArray();
-        int revision = info["current"].toInt(), savedRevision = info["saved"].toInt();
-        auto *scene = view->scene();
-        scene->clear();
-        auto point = [&](int i) {
-            return QPointF(16 + revisions[i].toArray()[2].toInt() * 20, 18 + i * 29);
-        };
-        for (int i = 0; i < revisions.size(); ++i) {
-            int parent = revisions[i].toArray()[0].toInt();
-            if (parent < 0)
-                continue;
-            auto a = point(parent), b = point(i);
-            QPainterPath path(a);
-            path.cubicTo(a.x(), b.y() - 12, b.x(), a.y() + 12, b.x(), b.y());
-            scene->addPath(path, QPen(QColor("#8293a5"), 1.5));
-        }
-        for (int i = 0; i < revisions.size(); ++i) {
-            auto p = point(i);
-            QPainterPath marker;
-            if (i == revision) {
-                marker.moveTo(-5, -7);
-                marker.lineTo(6, 0);
-                marker.lineTo(-5, 7);
-                marker.closeSubpath();
-            } else
-                marker.addRoundedRect(QRectF(-4, -4, 8, 8), 1.5, 1.5);
-            auto *item = scene->addPath(
-                marker, QPen(Qt::NoPen),
-                i == revision ? QBrush(highlight->dark ? QColor("#f3bd76") : QColor("#8a4c12"))
-                              : palette().midlight());
-            item->setPos(p);
-            item->setData(0, i);
-            auto time = revisions[i].toArray()[1].toString().mid(11, 8);
-            auto *label = scene->addSimpleText(
-                QString("%1   %2%3").arg(i).arg(time).arg(i == savedRevision ? "  saved" : ""));
-            auto f = font();
-            f.setBold(i == revision);
-            label->setFont(f);
-            label->setBrush(palette().color(QPalette::Text));
-            label->setPos(18 + info["width"].toInt() * 20, p.y() - label->boundingRect().height() / 2);
-            label->setData(0, i);
-        }
-        scene->setSceneRect(scene->itemsBoundingRect().adjusted(-8, -8, 8, 8));
-        if (revision >= 0)
-            view->ensureVisible(QRectF(point(revision), QSizeF(10, 10)));
-        panel->show();
+    void showHistory(QWidget *panel, HistoryGraph *view) {
+        view->sync(this,graphEpoch,history,font(),palette(),highlight->dark);panel->show();
     }
-    QString historySignature() const { return QString::fromUtf8(take(history_info(history, false))); }
+    std::function<void()> historyChanged;
     void jumpHistory(int i) {
         if (!isReadOnly())
             restoreRevision(i);
@@ -367,17 +326,16 @@ public:
             frame->setObjectName("mytedScrollFrame");
             frame->setSingleShot(true);
             frame->setTimerType(Qt::PreciseTimer);
-            connect(bar, &QScrollBar::sliderPressed, this, [bar] {
-                bar->setTracking(false);
+            auto last=std::make_shared<QElapsedTimer>();
+            auto commit=[bar,last]{if(bar->value()!=bar->sliderPosition()){last->start();bar->triggerAction(QAbstractSlider::SliderMove);}};
+            connect(bar,&QScrollBar::sliderPressed,this,[bar,last]{bar->setTracking(false);last->invalidate();});
+            connect(bar,&QScrollBar::sliderMoved,this,[bar,frame,last,commit]{
+                if(!bar->isSliderDown()||bar->value()==bar->sliderPosition())return;
+                const qint64 interval=qint64(qMax(1,int(1000/qBound(30.,bar->screen()->refreshRate(),240.))))*1000000;
+                if(!last->isValid()||last->nsecsElapsed()>=interval){frame->stop();commit();return;}
+                if(!frame->isActive())frame->start(qMax(1,int((interval-last->nsecsElapsed()+999999)/1000000)));
             });
-            connect(bar, &QScrollBar::sliderMoved, this, [bar, frame] {
-                if (bar->isSliderDown() && bar->value() != bar->sliderPosition() && !frame->isActive())
-                    frame->start(int(1000 / qBound(30., bar->screen()->refreshRate(), 240.)));
-            });
-            connect(frame, &QTimer::timeout, this, [bar] {
-                if (bar->value() != bar->sliderPosition())
-                    bar->triggerAction(QAbstractSlider::SliderMove);
-            });
+            connect(frame,&QTimer::timeout,this,commit);
             connect(bar, &QScrollBar::sliderReleased, this, [bar, frame] {
                 frame->stop();
                 bar->setValue(bar->sliderPosition());
@@ -387,7 +345,7 @@ public:
         connect(verticalScrollBar(), &QScrollBar::valueChanged, this, [this] {
             highlight->viewportAt(firstVisibleBlock().position());
             if (!extra.isEmpty())
-                paintCursors();
+                paintCursors(false);
         });
         connect(this, &QPlainTextEdit::blockCountChanged, this, [this] { updateGutter(); });
         connect(this, &QPlainTextEdit::updateRequest, this, [this](const QRect &rect, int dy) {
@@ -443,27 +401,25 @@ public:
     }
     std::function<void()> cursorCountChanged;
     qsizetype lastCount = 0;
-    void paintCursors() {
-        if (lastCount != extra.size()) {
-            lastCount = extra.size();
-            if (cursorCountChanged)
-                cursorCountChanged();
-        }
-        QList<QTextEdit::ExtraSelection> selections;
-        if (!extra.isEmpty()) {
-            auto [lo, hi] = visibleRange();
-            for (auto range : std::as_const(extra)) {
-                if (!range.hasSelection() || qMax(range.anchor, range.pos) < lo ||
-                    qMin(range.anchor, range.pos) > hi)
-                    continue;
-                QTextEdit::ExtraSelection s;
-                s.cursor = cursor(range);
-                s.format.setBackground(palette().highlight());
-                selections.append(s);
+    void paintCursors(bool repaint=true) {
+        if(lastCount!=extra.size()){lastCount=extra.size();if(cursorCountChanged)cursorCountChanged();}
+        // Caret-only multicursors do not need selection allocation on a scroll.
+        // Rebuild Qt selections only if the visible selected anchors changed;
+        // Qt already scrolls existing pixels and paints exposed strips.
+        const auto previous=extraSelections();const bool any=std::any_of(extra.begin(),extra.end(),[](auto c){return c.hasSelection();});
+        if(any){auto [lo,hi]=visibleRange();qsizetype n=0;bool changed=false;
+            auto visible=[&](auto c){return c.hasSelection()&&qMax(c.anchor,c.pos)>=lo&&qMin(c.anchor,c.pos)<=hi;};
+            for(auto c:std::as_const(extra))if(visible(c)){
+                if(n>=previous.size()||previous[n].cursor.anchor()!=c.anchor||previous[n].cursor.position()!=c.pos||previous[n].format.background()!=palette().highlight())changed=true;
+                ++n;
             }
-        }
-        setExtraSelections(selections);
-        viewport()->update();
+            if(changed||n!=previous.size()){
+                QList<QTextEdit::ExtraSelection> selections;selections.reserve(n);
+                for(auto c:std::as_const(extra))if(visible(c)){QTextEdit::ExtraSelection s;s.cursor=cursor(c);s.format.setBackground(palette().highlight());selections.append(s);}
+                setExtraSelections(selections);
+            }
+        }else if(!previous.isEmpty())setExtraSelections({});
+        if(repaint)viewport()->update();
     }
     void addNext() {
         auto c = textCursor();
@@ -494,7 +450,7 @@ public:
     void undo() { jumpHistory(-2); }
     void redo() { jumpHistory(-3); }
     void markSaved() {
-        history_saved(history);
+        history_saved(history);notifyHistory();
         document()->setModified(false);
     }
     void addVertical(bool down) {

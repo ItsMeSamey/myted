@@ -1,0 +1,25 @@
+pkgbase = itsmesamey.myted
+	pkgdesc = Compact native text editor with branching history and large-file support
+	pkgver = 0.1.0
+	pkgrel = 7
+	url = https://github.com/ItsMeSamey/myted
+	arch = x86_64
+	license = MIT
+	makedepends = rust
+	makedepends = gcc
+	makedepends = pkgconf
+	depends = qt6-base>=6.9
+	depends = glibc
+	depends = libgcc
+	depends = libstdc++
+	depends = pcre2
+	optdepends = curl: download optional syntax grammars
+	optdepends = tar: extract optional syntax grammars
+	optdepends = gcc: compile optional Tree-sitter grammars
+	optdepends = noto-fonts: default editor font
+	optdepends = noto-fonts-emoji: emoji rendering
+	conflicts = myted
+	options = !debug
+	options = !lto
+
+pkgname = itsmesamey.myted

@@ -115,10 +115,13 @@ public:
                 count, changes, frames[45], frames[85], frames.last(), bar->value(), target);
         if (bar->value() != target || changes < 10 || changes > 92 || !bar->hasTracking())
             return false;
-        e->highlight->refresh();
-        e->highlight->waitForHighlight();
-        auto visible = e->cursorForPosition(QPoint(1, 1)).block();
-        return !visible.layout()->formats().isEmpty();
+        e->highlight->refresh();e->highlight->waitForHighlight();
+        auto visible=e->cursorForPosition(QPoint(1,1)).block();if(visible.layout()->formats().isEmpty())return false;
+        bar->setValue(0);QApplication::processEvents();const auto targetBlock=e->document()->findBlockByNumber(count/2);const int position=targetBlock.position();
+        e->extra={{position,position+3},{position+6,position+6}};e->paintCursors();if(!e->extraSelections().isEmpty())return false;
+        bar->setValue(count/2);QApplication::processEvents();auto shown=e->extraSelections();if(shown.size()!=1||shown[0].cursor.selectionStart()!=position)return false;
+        bar->setValue(0);QApplication::processEvents();if(!e->extraSelections().isEmpty())return false;
+        bar->setValue(count/2);QApplication::processEvents();return e->extraSelections().size()==1;
     }
     bool manyLinesSmoke() {
         QElapsedTimer elapsed;
@@ -212,7 +215,37 @@ public:
         QApplication::processEvents();
         if (qEnvironmentVariableIsSet("MYTED_HISTORY_SCREENSHOT"))
             grab().save(qEnvironmentVariable("MYTED_HISTORY_SCREENSHOT"));
-        return historyGraph->scene()->items().size() == 8;
+        if(historyGraph->count()!=3||historyGraph->parentRow(1)!=0||historyGraph->parentRow(2)!=0||historyGraph->hit(historyGraph->viewportPoint(1))!=1)return false;
+        auto at=historyGraph->viewportPoint(1);QMouseEvent jump(QEvent::MouseButtonDblClick,at,at,Qt::LeftButton,Qt::LeftButton,Qt::NoModifier);QApplication::sendEvent(historyGraph->viewport(),&jump);
+        if(e->toPlainText()!="Initial text A")return false;
+        dock->hide();if(historyGraph->count()!=0||historyRefresh->isActive())return false;
+        return true;
+    }
+    bool historyPerfSmoke() {
+        show();add({},"A","History perf");auto *e=current().editor;e->highlight->overrideLanguage="Plain Text";
+        constexpr int revisions=10000;QTextCursor c(e->document());
+        for(int i=0;i<revisions;++i){c.select(QTextCursor::Document);c.insertText(i%2?"A":"B");}
+        e->jumpHistory(0);c=QTextCursor(e->document());c.select(QTextCursor::Document);c.insertText("branch");
+        auto *dock=qobject_cast<QDockWidget*>(historyGraph->parentWidget());if(!dock)return false;
+        QElapsedTimer clock;clock.start();e->showHistory(dock,historyGraph);QApplication::processEvents();const auto buildUs=clock.nsecsElapsed()/1000;
+        if(historyGraph->count()!=revisions+2||historyGraph->parentRow(revisions+1)!=0)return false;
+        const auto imports=historyGraph->rowsImported(),refresh=historyGraph->refreshCount();QList<qint64> steps;
+        auto *bar=historyGraph->verticalScrollBar();
+        for(int i=0;i<120;++i){const auto start=clock.nsecsElapsed();bar->setValue(int(qint64(bar->maximum())*(i*37%120)/119));resizeDocks({dock},{230+(i%20)*12},Qt::Horizontal);QApplication::processEvents();steps.append((clock.nsecsElapsed()-start)/1000);if(historyGraph->paintedRows()>historyGraph->viewport()->height()/29+6)return false;}
+        bar->setValue(bar->maximum()/2);historyGraph->viewport()->update();QApplication::processEvents();if(historyGraph->crossingEdges()<1)return false;
+        if(imports!=historyGraph->rowsImported()||refresh!=historyGraph->refreshCount()||historyRefresh->isActive())return false;
+        std::sort(steps.begin(),steps.end());fprintf(stderr,"History %zu revisions: build %lld us, resize+scroll p50=%lld us p95=%lld us max=%lld us, visible rows=%d edges=%d crossing=%d; no graph rebuild\n",historyGraph->count(),(long long)buildUs,(long long)steps[60],(long long)steps[114],(long long)steps.last(),historyGraph->paintedRows(),historyGraph->paintedEdges(),historyGraph->crossingEdges());
+        // Baseline uses the previous scene structure and identical node set.
+        QGraphicsScene scene;QGraphicsView old(&scene);old.resize(420,500);old.setRenderHint(QPainter::Antialiasing);old.setAlignment(Qt::AlignTop|Qt::AlignLeft);clock.restart();
+        for(int i=0;i<int(historyGraph->count());++i){int parent=historyGraph->parentRow(i);if(parent>=0){auto a=historyGraph->worldPoint(parent),b=historyGraph->worldPoint(i);QPainterPath path(a);path.cubicTo(a.x(),b.y()-12,b.x(),a.y()+12,b.x(),b.y());scene.addPath(path,QPen(QColor("#8293a5"),1.5));}}
+        for(int i=0;i<int(historyGraph->count());++i){auto pt=historyGraph->worldPoint(i);QPainterPath marker;marker.addRoundedRect(QRectF(-4,-4,8,8),1.5,1.5);auto *item=scene.addPath(marker,QPen(Qt::NoPen),palette().midlight());item->setPos(pt);auto *label=scene.addSimpleText(historyGraph->rowLabel(i));label->setFont(e->font());label->setPos(historyGraph->labelsLeft(),pt.y()-label->boundingRect().height()/2);}
+        scene.setSceneRect(scene.itemsBoundingRect().adjusted(-8,-8,8,8));old.show();QApplication::processEvents();const auto oldBuild=clock.nsecsElapsed()/1000;
+        QList<qint64> before;auto *ob=old.verticalScrollBar();for(int i=0;i<120;++i){const auto start=clock.nsecsElapsed();ob->setValue(int(qint64(ob->maximum())*(i*37%120)/119));old.resize(230+(i%20)*12,500);QApplication::processEvents();before.append((clock.nsecsElapsed()-start)/1000);}
+        std::sort(before.begin(),before.end());fprintf(stderr,"Old per-node scene %lld items: build %lld us, resize+scroll p50=%lld us p95=%lld us max=%lld us\n",(long long)scene.items().size(),(long long)oldBuild,(long long)before[60],(long long)before[114],(long long)before.last());
+        old.hide();HistoryGraph trial;trial.resize(420,500);clock.restart();e->showHistory(&trial,&trial);QApplication::processEvents();auto trialBuild=clock.nsecsElapsed()/1000;QList<qint64> after;
+        auto *tb=trial.verticalScrollBar();for(int i=0;i<120;++i){const auto start=clock.nsecsElapsed();tb->setValue(int(qint64(tb->maximum())*(i*37%120)/119));trial.resize(230+(i%20)*12,500);QApplication::processEvents();after.append((clock.nsecsElapsed()-start)/1000);}
+        std::sort(after.begin(),after.end());fprintf(stderr,"Virtual standalone: build %lld us, resize+scroll p50=%lld us p95=%lld us max=%lld us\n",(long long)trialBuild,(long long)after[60],(long long)after[114],(long long)after.last());
+        dock->hide();return historyGraph->count()==0&&!historyRefresh->isActive();
     }
     bool searchPanelSmoke() {
         show();
@@ -975,6 +1008,7 @@ static std::optional<int> runWindowChecks(QApplication &app) {
         return QtChecks().viewportSyntaxSmoke() ? 0 : 121;
     if (qEnvironmentVariableIsSet("MYTED_SYNTAX_SMOKE"))
         return QtChecks().syntaxSmoke() ? 0 : 120;
+    if(qEnvironmentVariableIsSet("MYTED_HISTORY_PERF_SMOKE"))return QtChecks().historyPerfSmoke()?0:142;
     if (qEnvironmentVariableIsSet("MYTED_HISTORY_SMOKE"))
         return QtChecks().historyGraphSmoke() ? 0 : 117;
     if (qEnvironmentVariableIsSet("MYTED_SEARCH_SMOKE"))

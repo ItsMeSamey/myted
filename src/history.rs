@@ -429,31 +429,50 @@ unsafe extern "C" fn history_export(h: &mut History, c: *const [i32; 2], n: usiz
     }
     super::output(serde_json::to_string(h).unwrap())
 }
+#[repr(C)]
+pub struct HistoryGraphState {
+    count: usize,
+    current: i32,
+    saved: i32,
+}
+#[repr(C)]
+pub struct HistoryGraphRow {
+    parent: i32,
+    time: [u8; 8],
+}
 #[unsafe(no_mangle)]
-extern "C" fn history_info(h: &History, graph: bool) -> *mut c_char {
-    let mut v = serde_json::json!({"current":h.current,"saved":h.saved,"count":h.nodes.len()});
-    if graph {
-        let mut lanes = vec![0usize; h.nodes.len()];
-        let mut used = vec![false; h.nodes.len()];
-        let mut width = 0;
-        for (i, node) in h.nodes.iter().enumerate() {
-            let parent = node.parent as usize;
-            lanes[i] = if node.parent >= 0 && !std::mem::replace(&mut used[parent], true) {
-                lanes[parent]
-            } else {
-                width += 1;
-                width - 1
-            };
-        }
-        v["width"] = width.into();
-        v["nodes"] = h
-            .nodes
-            .iter()
-            .zip(lanes)
-            .map(|(n, lane)| serde_json::json!([n.parent, n.time, lane]))
-            .collect();
+extern "C" fn history_graph_state(h: &History) -> HistoryGraphState {
+    HistoryGraphState {
+        count: h.nodes.len(),
+        current: h.current,
+        saved: h.saved,
     }
-    super::output(v.to_string())
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn history_graph_rows(
+    h: &History,
+    start: usize,
+    out: *mut HistoryGraphRow,
+    capacity: usize,
+) -> usize {
+    if start >= h.nodes.len() || capacity == 0 {
+        return 0;
+    }
+    let count = capacity.min(h.nodes.len() - start);
+    for (i, node) in h.nodes[start..start + count].iter().enumerate() {
+        let mut time = [b' '; 8];
+        let value = node.time.as_bytes();
+        if let Some(bytes) = value.get(11..19) {
+            time.copy_from_slice(bytes);
+        }
+        unsafe {
+            out.add(i).write(HistoryGraphRow {
+                parent: node.parent,
+                time,
+            });
+        }
+    }
+    count
 }
 #[unsafe(no_mangle)]
 unsafe extern "C" fn history_jump(

@@ -208,6 +208,7 @@ class Window : public QMainWindow {
             tabs->addTab(name);
         }
         stack->setCurrentWidget(e);
+        e->historyChanged=[this,e]{if(historyPanel&&historyPanel->isVisible()&&!docs.isEmpty()&&current().editor==e&&!historyRefresh->isActive())historyRefresh->start(16);};
         connect(e, &QPlainTextEdit::textChanged, this, [this] {
             if (searchPanel->isVisible())
                 scheduleCount();
@@ -555,7 +556,9 @@ class Window : public QMainWindow {
         cursor.setPosition(end, QTextCursor::KeepAnchor);
         e->setTextCursor(cursor);
     }
-    QGraphicsView *historyGraph = nullptr;
+    HistoryGraph *historyGraph = nullptr;
+    QDockWidget *historyPanel=nullptr;
+    QTimer *historyRefresh=nullptr;
     QWidget *searchPanel = nullptr, *replaceRow = nullptr;
     QLineEdit *findField = nullptr, *replaceField = nullptr;
     QLabel *searchMessage = nullptr;
@@ -773,6 +776,7 @@ class Window : public QMainWindow {
                 d.editor->setLineWrapMode(prefs.wrap ? QPlainTextEdit::WidgetWidth
                                                      : QPlainTextEdit::NoWrap);
         }
+        if(historyPanel&&historyPanel->isVisible()&&!docs.isEmpty())current().editor->showHistory(historyPanel,historyGraph);
         persist();
     }
     void cycle(bool back) {
@@ -937,43 +941,15 @@ public:
         action(file, "Close document", QKeySequence::Close, [this] { closeDoc(); });
         auto *historyDock = new QDockWidget("Edit history", this);
         historyDock->setMinimumWidth(220);
-        auto *historyTree = new QGraphicsView;
-        historyTree->setScene(new QGraphicsScene(historyTree));
-        historyTree->setRenderHint(QPainter::Antialiasing);
-        historyTree->setAlignment(Qt::AlignTop | Qt::AlignLeft);
-        historyDock->setWidget(historyTree);
-        addDockWidget(Qt::RightDockWidgetArea, historyDock);
-        historyDock->hide();
-        action(view, "Edit history", QKeySequence("Ctrl+Shift+H"), [this, historyDock, historyTree] {
-            if (historyDock->isVisible())
-                historyDock->hide();
-            else
-                current().editor->showHistory(historyDock, historyTree);
-        });
-        historyTree->viewport()->installEventFilter(this);
-        historyGraph = historyTree;
-        auto *historyTimer = new QTimer(historyDock);
-        historyTimer->setInterval(350);
-        connect(historyTimer, &QTimer::timeout, this, [this, historyDock, historyTree] {
-            if (!docs.isEmpty()) {
-                auto signature = QString::number(reinterpret_cast<quintptr>(current().editor)) + ":" +
-                                 current().editor->historySignature();
-                if (historyTree->property("revisionSignature").toString() != signature) {
-                    historyTree->setProperty("revisionSignature", signature);
-                    current().editor->showHistory(historyDock, historyTree);
-                }
-            }
-        });
-        connect(historyDock, &QDockWidget::visibilityChanged, historyTimer, [historyTimer](bool visible) {
-            if (visible)
-                historyTimer->start();
-            else
-                historyTimer->stop();
-        });
-        connect(stack, &QStackedWidget::currentChanged, this, [this, historyDock, historyTree] {
-            if (historyDock->isVisible() && !docs.isEmpty())
-                current().editor->showHistory(historyDock, historyTree);
-        });
+        auto *historyTree = new HistoryGraph;historyDock->setWidget(historyTree);
+        addDockWidget(Qt::RightDockWidgetArea,historyDock);historyDock->hide();
+        historyGraph=historyTree;historyPanel=historyDock;historyRefresh=new QTimer(historyDock);historyRefresh->setSingleShot(true);
+        auto refreshHistory=[this,historyDock,historyTree]{if(historyDock->isVisible()&&!docs.isEmpty())current().editor->showHistory(historyDock,historyTree);};
+        connect(historyRefresh,&QTimer::timeout,this,refreshHistory);
+        action(view,"Edit history",QKeySequence("Ctrl+Shift+H"),[historyDock]{historyDock->setVisible(!historyDock->isVisible());});
+        connect(historyDock,&QDockWidget::visibilityChanged,this,[this,refreshHistory,historyTree](bool visible){if(visible)refreshHistory();else{historyRefresh->stop();historyTree->clear();}});
+        connect(stack,&QStackedWidget::currentChanged,this,[this,refreshHistory]{historyRefresh->stop();refreshHistory();});
+        historyTree->activate=[this](int index){if(!docs.isEmpty())current().editor->jumpHistory(index);};
         auto *syntaxMenu = view->addMenu("Syntax");
         auto *automatic = syntaxMenu->addAction("Automatic");
         connect(automatic, &QAction::triggered, this, [this] {
@@ -1165,15 +1141,6 @@ protected:
         e->acceptProposedAction();
     }
     bool eventFilter(QObject *obj, QEvent *event) override {
-        if (historyGraph && obj == historyGraph->viewport() &&
-            event->type() == QEvent::MouseButtonDblClick) {
-            auto *mouse = static_cast<QMouseEvent *>(event);
-            auto *item = historyGraph->itemAt(mouse->position().toPoint());
-            if (item && item->data(0).isValid()) {
-                current().editor->jumpHistory(item->data(0).toInt());
-                return true;
-            }
-        }
         if (QApplication::activeModalWidget())
             return QMainWindow::eventFilter(obj, event);
         if (event->type() == QEvent::KeyPress) {

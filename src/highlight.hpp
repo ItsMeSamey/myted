@@ -32,20 +32,21 @@ class Highlight : public QObject {
         budget.start();
         auto block = doc->findBlock(nextBlock);
         while (block.isValid() && block.position() < coveredEnd) {
-            QList<QTextLayout::FormatRange> formats;
-            int start = block.position(), end = start + block.length() - 1;
-            auto it = std::lower_bound(spans.begin(), spans.end(), start,
+            const int start = block.position(), end = start + block.length() - 1;
+            const auto first = std::lower_bound(spans.begin(), spans.end(), start,
                                        [](const auto &span, int pos) { return span.start + span.length <= pos; });
-            for (; it != spans.end() && it->start < end; ++it) {
-                int lo = qMax(start, it->start), hi = qMin(end, it->start + it->length);
-                if (hi > lo) {
-                    QTextCharFormat f;
-                    f.setForeground(it->color);
-                    formats.append({lo - start, hi - lo, f});
-                }
+            auto *layout=block.layout();
+            // Most overlapping syntax windows produce identical foreground
+            // ranges. Compare directly before constructing replacement formats.
+            bool same=true;qsizetype j=0;const auto old=layout?layout->formats():QList<QTextLayout::FormatRange>{};
+            for(auto it=first;it!=spans.end()&&it->start<end;++it){int lo=qMax(start,it->start),hi=qMin(end,it->start+it->length);if(hi<=lo)continue;
+                if(j>=old.size()){same=false;break;}
+                const auto &f=old[j++];const auto brush=f.format.foreground();
+                if(f.start!=lo-start||f.length!=hi-lo||f.format.propertyCount()!=1||!f.format.hasProperty(QTextFormat::ForegroundBrush)||brush.style()!=Qt::SolidPattern||brush.color()!=it->color||!brush.transform().isIdentity()){same=false;break;}
             }
-
-            if (auto *layout = block.layout(); layout->formats() != formats) {
+            if(layout&&(!same||j!=old.size())) {
+                QList<QTextLayout::FormatRange> formats;
+                for(auto it=first;it!=spans.end()&&it->start<end;++it){int lo=qMax(start,it->start),hi=qMin(end,it->start+it->length);if(hi>lo){QTextCharFormat f;f.setForeground(it->color);formats.append({lo-start,hi-lo,f});}}
                 // These formats affect only foreground color, not geometry.
                 // Lazily determine the visible block interval only on change.
                 if (!repaint && block.isVisible()) {

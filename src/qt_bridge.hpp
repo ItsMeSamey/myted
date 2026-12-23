@@ -87,7 +87,10 @@ void history_saved(void *);
 bool history_record(void *, const ushort *, size_t, int, size_t, size_t, const char *, const int *, size_t);
 bool history_load(void *, const char *);
 char *history_export(void *, const int *, size_t);
-char *history_info(void *, bool);
+struct HistoryGraphState {size_t count; int current,saved;};
+struct HistoryGraphRow {int parent; char time[8];};
+HistoryGraphState history_graph_state(const void *);
+size_t history_graph_rows(const void *,size_t,HistoryGraphRow *,size_t);
 const ushort *history_jump(void *, int, const int *, size_t, size_t *, char **);
 }
 extern "C" size_t utf16_words(const ushort *, size_t);

@@ -1,5 +1,7 @@
 # MyTed
 
+Arch/AUR package: `itsmesamey.myted`. The executable remains `myted`.
+
 A compact Linux text editor for notes, everyday editing and large files. MyTed uses Rust for the text engine and Qt 6 Widgets for the desktop interface. The project is in alpha.
 
 ## Install
