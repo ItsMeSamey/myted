@@ -1301,7 +1301,10 @@ protected:
                 (key->key()==Qt::Key_Tab||key->key()==Qt::Key_Backtab);
             if(bufferChord&&target&&target->window()==this&&!docs.isEmpty()){
                 key->accept();
-                if(event->type()==QEvent::KeyPress)cycle(key->key()==Qt::Key_Backtab||mods.testFlag(Qt::ShiftModifier));
+                // A queued key sent to a now-hidden (but still open) tab
+                // must not cycle the current tab a second time.
+                if(event->type()==QEvent::KeyPress&&target->isVisible())
+                    cycle(key->key()==Qt::Key_Backtab||mods.testFlag(Qt::ShiftModifier));
                 return true;
             }
         }

@@ -52,6 +52,9 @@ public:
         if(stack->currentIndex()!=n-1)return fail("last buffer setup");
         chord(last,Qt::Key_Tab,Qt::ControlModifier);
         if(stack->currentIndex()!=0||tabs->currentIndex()!=0)return fail("forward wrap");
+        QCoreApplication::postEvent(last,new QKeyEvent(QEvent::KeyPress,Qt::Key_Tab,Qt::ControlModifier));
+        QCoreApplication::sendPostedEvents(last,QEvent::KeyPress);
+        if(stack->currentIndex()!=0)return fail("queued key from hidden buffer cycled active buffer");
         chord(current().editor,Qt::Key_Backtab,Qt::ControlModifier|Qt::ShiftModifier);
         if(stack->currentIndex()!=n-1||current().editor!=last)return fail("reverse Backtab wrap");
         chord(last,Qt::Key_Tab,Qt::ControlModifier|Qt::ShiftModifier);
