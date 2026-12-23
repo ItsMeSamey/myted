@@ -3,7 +3,7 @@ pkgname=itsmesamey.myted
 # The old unnamespaced package owns the same executable paths.
 conflicts=('myted')
 pkgver=0.1.0
-pkgrel=10
+pkgrel=11
 pkgdesc='Compact native text editor with branching history and large-file support'
 arch=('x86_64')
 url='https://github.com/ItsMeSamey/myted'
@@ -42,6 +42,7 @@ check() {
     QT_QPA_PLATFORM=offscreen XDG_STATE_HOME="$metadata_state" MYTED_LITERAL_PERF=1 "$srcdir/target/release/myted"
     rm -rf "$metadata_state"
     QT_QPA_PLATFORM=offscreen XDG_STATE_HOME="$state" MYTED_HISTORY_SMOKE=1 "$srcdir/target/release/myted"
+    QT_QPA_PLATFORM=offscreen XDG_STATE_HOME="$state" MYTED_UNDO_SPLICE_VISUAL=1 "$srcdir/target/release/myted"
     QT_QPA_PLATFORM=offscreen XDG_STATE_HOME="$state" MYTED_HISTORY_PERF_SMOKE=1 "$srcdir/target/release/myted"
     QT_QPA_PLATFORM=offscreen XDG_STATE_HOME="$state" MYTED_SCROLL_END_SMOKE=1 "$srcdir/target/release/myted"
     QT_QPA_PLATFORM=offscreen XDG_STATE_HOME="$state" MYTED_SCROLL_LINES=30000 MYTED_SCROLL_SMOKE=1 "$srcdir/target/release/myted"

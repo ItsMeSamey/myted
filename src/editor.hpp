@@ -69,39 +69,35 @@ class Editor : public QPlainTextEdit {
         notifyHistory();
     }
     void restoreRevision(int index) {
-        auto cursors = cursorState();
-        auto before = searchSnapshot();
-        size_t len = 0;
-        char *json = nullptr;
-        auto *text = history_jump(history, index, cursors.constData(), cursors.size() / 2, &len, &json);
-        if (!text)
+        if (switching)
             return;
-        auto state = QJsonDocument::fromJson(take(json)).object();
+        auto cursors = cursorState();
+        const bool unsynced=changeCount!=0;
+        const auto before=unsynced?rawText():QString();
+        HistoryJump splice{};
+        if(!history_jump(history,index,cursors.constData(),cursors.size()/2,
+                         unsynced?before.utf16():nullptr,before.size(),&splice))
+            return;
+        // Copy only the changed slice before any Qt signal can mutate history.
+        const QString inserted(reinterpret_cast<const QChar*>(splice.data),qsizetype(splice.inserted));
+        auto state = QJsonDocument::fromJson(take(splice.state)).object();
         switching = true;
         clearCursors();
-        auto after = QString::fromUtf16(reinterpret_cast<const char16_t *>(text), len);
-        // Preserve unchanged blocks and their syntax formats across history jumps.
-        qsizetype start = 0, tail = 0;
-        while (start < before.size() && start < after.size() && before[start] == after[start])
-            ++start;
-        if (start && ((start < before.size() && before[start].isLowSurrogate()) ||
-                      (start < after.size() && after[start].isLowSurrogate())))
-            --start;
-        while (tail < before.size() - start && tail < after.size() - start &&
-               before[before.size() - tail - 1] == after[after.size() - tail - 1])
-            ++tail;
-        if (tail && before[before.size() - tail].isLowSurrogate())
-            --tail;
-        if (start != before.size() || start != after.size()) {
+        // The Rust model computes the UTF-16-safe range; unchanged Qt blocks
+        // and their layout/foreground formats remain in place.
+        if (splice.removed || splice.inserted) {
             QTextCursor edit(document());
-            edit.setPosition(start);
-            edit.setPosition(before.size() - tail, QTextCursor::KeepAnchor);
-            edit.insertText(after.mid(start, after.size() - start - tail));
+            edit.setPosition(int(splice.offset));
+            edit.setPosition(int(splice.offset+splice.removed), QTextCursor::KeepAnchor);
+            edit.insertText(inserted);
         }
         applyRanges(QJsonObject{{"ranges", state["cursors"]}});
         document()->setModified(state["modified"].toBool());
-        switching = false;
+        // Notify UI even for cursor-only jumps, without treating the restored
+        // Rust revision as a fresh Qt edit and rescanning the whole document.
         emit textChanged();
+        switching = false;
+        notifyHistory();
     }
     void replaceDocument(const QString &text, int pos) {
         switching = true;
@@ -233,8 +229,10 @@ public:
     }
     QByteArray syntaxName;
     EditorView view() {
-        auto c = cursorState();
-        history_sync(history, c.constData(), c.size() / 2);
+        if (!switching && !changeCount) {
+            auto c = cursorState();
+            history_sync(history, c.constData(), c.size() / 2);
+        }
         syntaxName = highlight->overrideLanguage.toUtf8();
         return {history, pager, syntaxName.constData(), document()->isModified()};
     }
@@ -247,6 +245,8 @@ public:
     }
     quint64 origin(int pos) const { return pager_origin(pager, history, pos); }
     QJsonObject historyJson() const {
+        if (switching || changeCount)
+            return QJsonDocument::fromJson(take(history_export(history, nullptr, 0))).object();
         auto c = cursorState();
         return QJsonDocument::fromJson(take(history_export(history, c.constData(), c.size() / 2))).object();
     }

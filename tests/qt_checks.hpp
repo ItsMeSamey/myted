@@ -1051,7 +1051,83 @@ static int smoke() {
         return 19;
     return 0;
 }
+static bool undoSplicePerf() {
+    Editor editor;
+    editor.setLineWrapMode(QPlainTextEdit::NoWrap);
+    editor.resize(800,500);
+    editor.show();
+    for (int m : {4,16}) {
+        QString text = QStringLiteral("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n").repeated(m*1024*1024/65);
+        editor.setPlainText(text);
+        for (int pos : {8, int(text.size()/2), int(text.size()-8)}) {
+            QTextCursor cursor(editor.document());
+            cursor.setPosition(pos); editor.setTextCursor(cursor);
+            const auto original=editor.textCursor().position();
+            editor.view(); // Sync the parent revision's cursor before the edit.
+            editor.insertPlainText(QStringLiteral("a\U0001F600b\n"));
+            const auto changed=editor.document()->toPlainText();
+            if(editor.toPlainText()!=changed)return false;
+            const auto newpos=editor.textCursor().position();
+            QList<qint64> undo,redo;
+            for(int i=0;i<8;++i) {
+                QElapsedTimer t; t.start(); editor.undo(); undo.append(t.nsecsElapsed()/1000);
+                if (editor.document()->toPlainText()!=text || editor.toPlainText()!=text || editor.textCursor().position()!=original) return false;
+                t.restart(); editor.redo(); redo.append(t.nsecsElapsed()/1000);
+                if (editor.document()->toPlainText()!=changed || editor.toPlainText()!=changed || editor.textCursor().position()!=newpos) return false;
+            }
+            editor.undo();
+            std::sort(undo.begin(),undo.end()); std::sort(redo.begin(),redo.end());
+            fprintf(stderr,"undo/redo %dMi UTF16 units offset=%d: median %lld/%lld us max %lld/%lld us\n",m,pos,(long long)undo[4],(long long)redo[4],(long long)undo.last(),(long long)redo.last());
+        }
+    }
+    return true;
+}
+static bool undoSpliceVisual() {
+    Editor editor;
+    editor.resize(500,220);
+    editor.setCursorWidth(0);
+    editor.show();
+    const QString initial=QStringLiteral("alpha \U0001F600 beta\nsecond line\nthird line\n");
+    editor.setPlainText(initial);
+    QTextCursor cursor(editor.document());cursor.setPosition(6);cursor.setPosition(8,QTextCursor::KeepAnchor);
+    editor.setTextCursor(cursor);editor.view();
+    auto pixels=[&] {
+        editor.highlight->waitForHighlight();
+        QApplication::processEvents();
+        return editor.viewport()->grab().toImage();
+    };
+    const auto originalPixels=pixels();
+    editor.insertPlainText(QStringLiteral("new\U0001F9CA\n"));
+    const auto changed=editor.document()->toPlainText();
+    const auto changedPosition=editor.textCursor().position();
+    const auto changedPixels=pixels();
+    if(originalPixels==changedPixels)return false;
+    editor.undo();
+    if(editor.toPlainText()!=initial||editor.document()->toPlainText()!=initial||
+       editor.textCursor().anchor()!=6||editor.textCursor().position()!=8||pixels()!=originalPixels)return false;
+    editor.redo();
+    if(editor.toPlainText()!=changed||editor.document()->toPlainText()!=changed||
+       editor.textCursor().position()!=changedPosition||pixels()!=changedPixels)return false;
+    // A pending document edit must use the actual Qt text, not a stale model
+    // slice. The older revision remains correct even with signals deferred.
+    editor.blockSignals(true);
+    QTextCursor pending(editor.document());pending.movePosition(QTextCursor::End);pending.insertText("pending");
+    editor.setTextCursor(pending);
+    editor.blockSignals(false);
+    editor.view();
+    const auto retained=editor.historyJson();
+    const auto saved=retained["nodes"].toArray().at(retained["current"].toInt()).toObject()["cursors"].toArray().first().toArray();
+    if(saved[1].toInt()!=changedPosition)return false;
+    editor.undo();
+    if(editor.toPlainText()!=initial||editor.document()->toPlainText()!=initial)return false;
+    editor.redo();
+    return editor.toPlainText()==changed&&editor.document()->toPlainText()==changed;
+}
 static std::optional<int> runWindowChecks(QApplication &app) {
+    if (qEnvironmentVariableIsSet("MYTED_UNDO_SPLICE_VISUAL"))
+        return undoSpliceVisual() ? 0 : 146;
+    if (qEnvironmentVariableIsSet("MYTED_UNDO_SPLICE_PERF"))
+        return undoSplicePerf() ? 0 : 145;
     if (qEnvironmentVariableIsSet("MYTED_SCROLL_END_SMOKE"))
         return QtChecks().scrollEndSmoke() ? 0 : 136;
     if (qEnvironmentVariableIsSet("MYTED_SCROLL_SMOKE"))

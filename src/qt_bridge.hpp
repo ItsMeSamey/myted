@@ -103,7 +103,8 @@ struct HistoryGraphState {size_t count; int current,saved;};
 struct HistoryGraphRow {int parent; char time[8];};
 HistoryGraphState history_graph_state(const void *);
 size_t history_graph_rows(const void *,size_t,HistoryGraphRow *,size_t);
-const ushort *history_jump(void *, int, const int *, size_t, size_t *, char **);
+struct HistoryJump {const ushort *data; size_t offset, removed, inserted; char *state;};
+bool history_jump(void *, int, const int *, size_t, const ushort *, size_t, HistoryJump *);
 }
 extern "C" size_t utf16_words(const ushort *, size_t);
 struct EditSpan {

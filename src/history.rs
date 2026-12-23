@@ -8,26 +8,52 @@ pub struct Delta {
 fn low(c: u16) -> bool {
     (0xdc00..=0xdfff).contains(&c)
 }
-pub fn diff(old: &[u16], new: &[u16]) -> Delta {
-    let mut prefix = old.iter().zip(new).take_while(|(a, b)| a == b).count();
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct EditBounds {
+    offset: usize,
+    removed: usize,
+    inserted: usize,
+}
+fn diff_bounds(old: &[u16], new: &[u16]) -> EditBounds {
+    // Compare large equal chunks through slice equality (memcmp), then locate
+    // the exact UTF-16 boundary within the first differing chunk.
+    const CHUNK: usize = 2048;
+    let limit = old.len().min(new.len());
+    let mut prefix = 0;
+    while limit - prefix >= CHUNK
+        && old[prefix..prefix+CHUNK] == new[prefix..prefix+CHUNK] {
+        prefix += CHUNK;
+    }
+    prefix += old[prefix..].iter().zip(&new[prefix..]).take_while(|(a,b)| a==b).count();
     if prefix > 0
         && (old.get(prefix).is_some_and(|&c| low(c)) || new.get(prefix).is_some_and(|&c| low(c)))
     {
         prefix -= 1;
     }
-    let mut suffix = old[prefix..]
-        .iter()
-        .rev()
-        .zip(new[prefix..].iter().rev())
-        .take_while(|(a, b)| a == b)
-        .count();
+    let mut suffix = 0;
+    while limit-prefix-suffix >= CHUNK
+        && old[old.len()-suffix-CHUNK..old.len()-suffix]
+           == new[new.len()-suffix-CHUNK..new.len()-suffix] {
+        suffix += CHUNK;
+    }
+    suffix += old[prefix..old.len()-suffix].iter().rev()
+        .zip(new[prefix..new.len()-suffix].iter().rev())
+        .take_while(|(a,b)| a==b).count();
     if suffix > 0 && (low(old[old.len() - suffix]) || low(new[new.len() - suffix])) {
         suffix -= 1;
     }
-    Delta {
+    EditBounds {
         offset: prefix,
         removed: old.len() - prefix - suffix,
-        inserted: new[prefix..new.len() - suffix].to_vec(),
+        inserted: new.len() - prefix - suffix,
+    }
+}
+pub fn diff(old: &[u16], new: &[u16]) -> Delta {
+    let b = diff_bounds(old,new);
+    Delta {
+        offset: b.offset,
+        removed: b.removed,
+        inserted: new[b.offset..b.offset+b.inserted].to_vec(),
     }
 }
 pub fn apply(text: &mut Vec<u16>, delta: Delta) -> bool {
@@ -164,6 +190,10 @@ pub(crate) struct History {
     saved: i32,
     #[serde(skip)]
     pub(crate) text: Vec<u16>,
+    // Packed history canonicalizes invalid UTF-16 through lossy UTF-8. Until
+    // the next reconstruction, do not optimize jumps from a lossy live state.
+    #[serde(skip)]
+    retained_lossless: bool,
 }
 impl History {
     pub fn len(&self) -> usize {
@@ -177,6 +207,7 @@ impl History {
             current: -1,
             saved: -1,
             text: vec![],
+            retained_lossless: true,
         }
     }
     fn reconstruct(&self, mut i: usize) -> Option<Vec<u16>> {
@@ -243,6 +274,7 @@ impl History {
             h.nodes[i].depth = depth;
         }
         h.text = h.reconstruct(h.current as usize)?;
+        h.retained_lossless = true;
         Some(h)
     }
     fn record(
@@ -290,9 +322,12 @@ impl History {
         }
         let (offset, removed) = (delta.offset as i32, delta.removed);
         let payload = (depth != 0).then(|| pack(&delta.inserted));
+        let lossless = self.retained_lossless &&
+            char::decode_utf16(delta.inserted.iter().copied()).all(|c|c.is_ok());
         if !apply(&mut self.text, delta) {
             return false;
         }
+        self.retained_lossless = lossless;
         self.current = self.nodes.len() as i32;
         if parent >= 0 {
             self.changed.insert(parent as usize);
@@ -312,7 +347,7 @@ impl History {
         });
         true
     }
-    fn jump(&mut self, target: i32, cursors: Vec<[i32; 2]>) -> Option<()> {
+    fn jump(&mut self, target: i32, cursors: Vec<[i32; 2]>, live_before: Option<&[u16]>) -> Option<EditBounds> {
         let active = self.nodes.get(self.current as usize)?;
         let i = match target {
             -2 => active.parent,
@@ -322,16 +357,50 @@ impl History {
         if i == self.current {
             return None;
         }
-        let parent = self.nodes.get(i as usize)?.parent;
-        self.text = self.reconstruct(i as usize)?;
-        self.changed.insert(self.current as usize);
-        self.nodes[self.current as usize].cursors = cursors;
+        let next = self.nodes.get(i as usize)?;
+        let parent = next.parent;
+        let old_len = self.text.len();
+        // Adjacent redo and insertion-only undo are already fully represented
+        // by the stored delta. No extra inverse history, snapshots or cache.
+        let direct = if live_before.is_none() && self.retained_lossless {
+            if next.parent == self.current && next.offset >= 0 {
+                unpack(&next.text).map(|inserted| Delta {
+                    offset: next.offset as usize, removed: next.removed, inserted,
+                })
+            } else if active.parent == i && active.offset >= 0 && active.removed == 0 {
+                unpack(&active.text).and_then(|inserted| {
+                    let offset=active.offset as usize;
+                    let end=offset.checked_add(inserted.len())?;
+                    (self.text.get(offset..end)==Some(inserted.as_slice())).then_some(Delta{
+                        offset,removed:inserted.len(),inserted:Vec::new(),
+                    })
+                })
+            } else { None }
+        } else { None };
+        let mut edit = None;
+        if let Some(delta) = direct {
+            let b=EditBounds{offset:delta.offset,removed:delta.removed,inserted:delta.inserted.len()};
+            if apply(&mut self.text,delta) { edit=Some(b); }
+        }
+        let bounds = if let Some(b)=edit { b } else {
+            let next_text=self.reconstruct(i as usize)?;
+            let b=diff_bounds(live_before.unwrap_or(&self.text),&next_text);
+            self.text=next_text;
+            self.retained_lossless=true;
+            b
+        };
+        // Pending Qt changes do not belong to the retained revision; their
+        // cursor offsets can even exceed its length. Keep its recorded state.
+        if live_before.is_none() && cursors.iter().flatten().all(|&p| p >= 0 && p as usize <= old_len) {
+            self.changed.insert(self.current as usize);
+            self.nodes[self.current as usize].cursors = cursors;
+        }
         if parent >= 0 {
             self.changed.insert(parent as usize);
             self.nodes[parent as usize].preferred = i
         }
         self.current = i;
-        Some(())
+        Some(bounds)
     }
 }
 
@@ -424,8 +493,15 @@ unsafe extern "C" fn history_load(h: &mut History, json: *const c_char) -> bool 
 }
 #[unsafe(no_mangle)]
 unsafe extern "C" fn history_export(h: &mut History, c: *const [i32; 2], n: usize) -> *mut c_char {
-    if let Some(node) = h.nodes.get_mut(h.current as usize) {
-        node.cursors = unsafe { std::slice::from_raw_parts(c, n) }.to_vec()
+    // A null, empty cursor list exports the existing canonical state, used
+    // while Qt has uncommitted contentsChange notifications.
+    if n != 0 && !c.is_null() {
+        let cursors = unsafe { std::slice::from_raw_parts(c, n) };
+        if let Some(node) = h.nodes.get_mut(h.current as usize)
+            && cursors.iter().flatten().all(|&p| p >= 0 && p as usize <= h.text.len())
+        {
+            node.cursors = cursors.to_vec();
+        }
     }
     super::output(serde_json::to_string(h).unwrap())
 }
@@ -474,23 +550,38 @@ unsafe extern "C" fn history_graph_rows(
     }
     count
 }
+#[repr(C)]
+struct HistoryJump {
+    data: *const u16,
+    offset: usize,
+    removed: usize,
+    inserted: usize,
+    state: *mut c_char,
+}
 #[unsafe(no_mangle)]
 unsafe extern "C" fn history_jump(
     h: &mut History,
     i: i32,
     c: *const [i32; 2],
     n: usize,
-    len: &mut usize,
-    state: &mut *mut c_char,
-) -> *const u16 {
-    if h.jump(i, unsafe { std::slice::from_raw_parts(c, n) }.to_vec())
-        .is_none()
-    {
-        return std::ptr::null();
+    live: *const u16,
+    live_len: usize,
+    out: &mut HistoryJump,
+) -> bool {
+    if (c.is_null() && n != 0) || (live.is_null() && live_len != 0) {
+        return false;
     }
-    *len = h.text.len();
-    *state=super::output(serde_json::json!({"modified":h.current!=h.saved,"cursors":h.nodes[h.current as usize].cursors}).to_string());
-    h.text.as_ptr()
+    let before=if live.is_null(){None}else{Some(unsafe{std::slice::from_raw_parts(live,live_len)})};
+    let cursors = if n == 0 { Vec::new() } else { unsafe { std::slice::from_raw_parts(c,n) }.to_vec() };
+    let Some(b)=h.jump(i,cursors,before) else{return false};
+    *out=HistoryJump{
+        data:h.text[b.offset..b.offset+b.inserted].as_ptr(),
+        offset:b.offset,
+        removed:b.removed,
+        inserted:b.inserted,
+        state:super::output(serde_json::json!({"modified":h.current!=h.saved,"cursors":h.nodes[h.current as usize].cursors}).to_string()),
+    };
+    true
 }
 
 pub fn recovered_text(tree: &serde_json::Value) -> Option<String> {
@@ -500,10 +591,14 @@ pub fn recovered_text(tree: &serde_json::Value) -> Option<String> {
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn history_sync(h: &mut History, c: *const [i32; 2], n: usize) {
+    if n == 0 || c.is_null() {
+        return;
+    }
     let cursors = unsafe { std::slice::from_raw_parts(c, n) };
     let i = h.current as usize;
     if let Some(node) = h.nodes.get_mut(i)
         && node.cursors != cursors
+        && cursors.iter().flatten().all(|&p| p >= 0 && p as usize <= h.text.len())
     {
         node.cursors = cursors.to_vec();
         h.changed.insert(i);
@@ -587,10 +682,85 @@ mod branch_tests {
         for (i, v) in versions.iter().enumerate() {
             assert_eq!(&h.reconstruct(i).unwrap(), v)
         }
-        h.jump(4, vec![]).unwrap();
+        h.jump(4, vec![], None).unwrap();
         assert!(h.record(&[65], -1, 0, 1, String::new(), vec![]));
-        h.jump(-2, vec![]).unwrap();
-        h.jump(-3, vec![]).unwrap();
+        h.jump(-2, vec![], None).unwrap();
+        h.jump(-3, vec![], None).unwrap();
         assert_eq!(h.text, [65]);
+    }
+    #[test]
+    fn history_jump_splices_match_reconstruction() {
+        fn check(h: &mut History, target: i32, live: Option<&[u16]>) {
+            let resolved = match target {-2=>h.nodes[h.current as usize].parent,
+                -3=>h.nodes[h.current as usize].preferred,i=>i};
+            let mut ui=live.unwrap_or(&h.text).to_vec();
+            let oracle=h.reconstruct(resolved as usize).unwrap();
+            let old=h.current;
+            let bounds=h.jump(target,vec![[0,0]],live).unwrap();
+            assert_eq!(h.current,resolved);
+            assert_eq!(h.nodes[old as usize].cursors,[[0,0]]);
+            assert_eq!(h.text,oracle);
+            assert!(apply(&mut ui,Delta{offset:bounds.offset,removed:bounds.removed,
+                inserted:h.text[bounds.offset..bounds.offset+bounds.inserted].to_vec()}));
+            assert_eq!(ui,oracle);
+            assert_eq!(h.nodes[h.nodes[resolved as usize].parent.max(0) as usize].preferred,
+                if h.nodes[resolved as usize].parent>=0 {resolved} else {h.nodes[0].preferred});
+        }
+        let mut h=History::new();
+        let root:Vec<u16>="0123456789😀\n".repeat(900).encode_utf16().collect();
+        assert!(h.record(&root,-1,0,root.len(),String::new(),vec![[0,0]]));
+        for j in 0..130 {
+            let offset=if j%3==0 {0} else {h.text.len()};
+            let data:Vec<u16>="z🧊\n".encode_utf16().collect();
+            assert!(h.record(&data,offset as i32,0,h.text.len()+data.len(),String::new(),vec![[0,0]]));
+        }
+        for _ in 0..130 {check(&mut h,-2,None);}
+        for _ in 0..130 {check(&mut h,-3,None);}
+        check(&mut h,4,None);
+        // Replacement and deletion require full reconstruction on undo.
+        assert!(h.record(&[b'Q' as u16],0,3,h.text.len()-2,String::new(),vec![[0,0]]));
+        let branch=h.current;
+        check(&mut h,-2,None);check(&mut h,-3,None);
+        assert!(h.record(&[],0,1,h.text.len()-1,String::new(),vec![[0,0]]));
+        check(&mut h,-2,None);check(&mut h,-3,None);
+        check(&mut h,70,None);
+        check(&mut h,branch,None);
+        let live:Vec<_>="pending different text 😃".encode_utf16().collect();
+        check(&mut h,-2,Some(&live));
+        let kept=h.nodes[h.current as usize].cursors.clone();
+        let previous=h.current;
+        h.jump(branch,vec![[i32::MAX,i32::MAX]],Some(&live)).unwrap();
+        assert_eq!(h.nodes[previous as usize].cursors,kept);
+        let mut h=History::validated(&serde_json::to_string(&h).unwrap()).unwrap();
+        check(&mut h,100,None);
+        // A prior lossy UTF-16 payload must not leak into the direct path.
+        let mut bad=History::new();
+        assert!(bad.record(&[0xd800],-1,0,1,String::new(),vec![[0,0]]));
+        assert!(bad.record(&[65],1,0,2,String::new(),vec![[0,0]]));
+        assert!(!bad.retained_lossless);
+        // The fallback splice replaces the invalid standalone surrogate.
+        let b=bad.jump(-2,vec![[0,0]],None).unwrap();
+        assert_eq!(bad.text,[0xfffd]);assert_eq!(b.offset,0);
+        check(&mut bad,-3,None);
+    }
+    #[test]
+    fn history_jump_empty_ffi_cursor_list_and_invalid_lengths() {
+        let mut h=History::new();
+        assert!(h.record(&[65],-1,0,1,String::new(),vec![[0,0]]));
+        assert!(h.record(&[66],1,0,2,String::new(),vec![[1,1]]));
+        let mut out=HistoryJump{data:std::ptr::null(),offset:0,removed:0,inserted:0,state:std::ptr::null_mut()};
+        unsafe {
+            assert!(!history_jump(&mut h,-2,std::ptr::null(),1,std::ptr::null(),0,&mut out));
+            assert!(!history_jump(&mut h,-2,std::ptr::null(),0,std::ptr::null(),1,&mut out));
+            assert_eq!(h.current,1);
+            assert!(history_jump(&mut h,-2,std::ptr::null(),0,std::ptr::null(),0,&mut out));
+            crate::release_string(out.state);
+        }
+        assert_eq!((out.offset,out.removed,out.inserted),(1,1,0));
+        assert_eq!(h.text,[65]);
+        let old=h.nodes[0].cursors.clone();
+        h.jump(-3,vec![[i32::MAX,i32::MAX]],None).unwrap();
+        assert_eq!(h.nodes[0].cursors,old);
+        assert!(History::validated(&serde_json::to_string(&h).unwrap()).is_some());
     }
 }
