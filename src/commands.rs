@@ -384,13 +384,15 @@ mod navigation_tests {
     }
 }
 
+fn graphemes_utf16(text:&[u16])->usize{
+    // ASCII graphemes need no UTF-8 allocation. CRLF is the sole ASCII
+    // pair which forms one extended grapheme cluster (Unicode GB3).
+    let mut count=0;let mut cr=false;
+    for &u in text {if u>127{return String::from_utf16_lossy(text).graphemes(true).count();}if !(cr&&u==10){count+=1;}cr=u==13;}
+    count
+}
 #[unsafe(no_mangle)]
 extern "C" fn grapheme_count(h: &crate::history::History, start: usize, end: usize) -> usize {
-    let Some(text) = h.text.get(start..end) else {
-        return 0;
-    };
-    if text.iter().all(|&c| c < 128) {
-        return text.len();
-    }
-    String::from_utf16_lossy(text).graphemes(true).count()
+    h.text.get(start..end).map_or(0,graphemes_utf16)
 }
+#[cfg(test)]mod grapheme_tests{use super::*;#[test]fn ascii_fast_path_matches_unicode_oracle(){for a in 0..128u16{for b in 0..128u16{let units=[a,b];assert_eq!(graphemes_utf16(&units),String::from_utf16_lossy(&units).graphemes(true).count());}}for text in ["ASCII\r\nline", "e\u{301}","👩‍💻","🇦🇺"]{let units=text.encode_utf16().collect::<Vec<_>>();assert_eq!(graphemes_utf16(&units),text.graphemes(true).count());}assert_eq!(graphemes_utf16(&[0xd800,13,10]),2);}}

@@ -95,7 +95,7 @@ class Window : public QMainWindow {
         menu->popup(tabs->mapToGlobal(anchor + QPoint(0, 1)));
     }
     QTimer timer, writePoll;
-    bool restoring = false;
+    bool restoring = false,contentPending=false;
     std::unique_ptr<void, decltype(&workspace_free)> model{workspace_new(), workspace_free};
     QJsonArray archived() const { return QJsonDocument::fromJson(take(archive_list(model.get()))).array(); }
     static constexpr int Keep = 1001;
@@ -152,9 +152,14 @@ class Window : public QMainWindow {
         QSignalBlocker block(tabs);
         tabs->setCurrentIndex(stack->currentIndex());
     }
-    void schedule() {
-        if (!restoring && !timer.isActive())
-            timer.start(250);
+    void schedule(bool viewOnly=false) {
+        if(restoring)return;
+        // Navigation is recoverable metadata, not an edit. Debounce arrow
+        // repeats and selection changes instead of rewriting the accumulated
+        // recovery patch four times a second. Content retains the fast checkpoint.
+        if(viewOnly){if(!contentPending)timer.start(1500);return;}
+        const bool wasContent=contentPending;contentPending=true;
+        if(!timer.isActive()||!wasContent)timer.start(250);
     }
     bool persist(bool automatic = false, int closing = -1, bool keep = false) {
         QList<EditorView> views;
@@ -166,7 +171,7 @@ class Window : public QMainWindow {
             notify("Recovery save failed", 10000);
             return false;
         }
-        timer.stop();
+        timer.stop();contentPending=false;
         if (automatic)
             writePoll.start(100);
         return true;
@@ -189,7 +194,7 @@ class Window : public QMainWindow {
         };
         e->highlight->path = path.isEmpty() ? name : path;
         e->highlight->dark = prefs.dark;
-        e->cursorCountChanged = [this] { schedule(); };
+        e->cursorCountChanged = [this] { schedule(true); };
         e->setLineWrapMode(prefs.wrap && text.size() <= 8 * 1024 * 1024 ? QPlainTextEdit::WidgetWidth
                                                                         : QPlainTextEdit::NoWrap);
         e->setPlainText(text);
@@ -218,7 +223,7 @@ class Window : public QMainWindow {
             updateUi();
             schedule();
         });
-        connect(e, &QPlainTextEdit::cursorPositionChanged, this, [this] { schedule(); });
+        connect(e, &QPlainTextEdit::cursorPositionChanged, this, [this] { schedule(true); });
         e->setFocus();
         updateUi();
         schedule();
@@ -1098,7 +1103,7 @@ public:
                 return;
             if (writePoll.isActive() || current().editor->verticalScrollBar()->isSliderDown() ||
                 current().editor->horizontalScrollBar()->isSliderDown()) {
-                schedule();
+                schedule(!contentPending);
                 return;
             }
             if (!persist(true))

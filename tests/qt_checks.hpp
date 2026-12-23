@@ -221,6 +221,14 @@ public:
         dock->hide();if(historyGraph->count()!=0||historyRefresh->isActive())return false;
         return true;
     }
+    bool metadataCheckpointSmoke(){
+        show();add({},"one two three","Metadata checkpoint");if(!persist())return false;
+        auto *e=current().editor;for(int i=0;i<20;++i){e->moveCursor(i%2?QTextCursor::Start:QTextCursor::End);}
+        if(contentPending||!timer.isActive()||timer.remainingTime()<1000)return false;
+        e->insertPlainText(" edit");if(!contentPending||timer.remainingTime()>275)return false;
+        e->moveCursor(QTextCursor::Start);if(timer.remainingTime()>275)return false;
+        return persist()&&!timer.isActive()&&!contentPending;
+    }
     bool historyPerfSmoke() {
         show();add({},"A","History perf");auto *e=current().editor;e->highlight->overrideLanguage="Plain Text";
         constexpr int revisions=10000;QTextCursor c(e->document());
@@ -1008,6 +1016,7 @@ static std::optional<int> runWindowChecks(QApplication &app) {
         return QtChecks().viewportSyntaxSmoke() ? 0 : 121;
     if (qEnvironmentVariableIsSet("MYTED_SYNTAX_SMOKE"))
         return QtChecks().syntaxSmoke() ? 0 : 120;
+    if(qEnvironmentVariableIsSet("MYTED_METADATA_SMOKE"))return QtChecks().metadataCheckpointSmoke()?0:143;
     if(qEnvironmentVariableIsSet("MYTED_HISTORY_PERF_SMOKE"))return QtChecks().historyPerfSmoke()?0:142;
     if (qEnvironmentVariableIsSet("MYTED_HISTORY_SMOKE"))
         return QtChecks().historyGraphSmoke() ? 0 : 117;

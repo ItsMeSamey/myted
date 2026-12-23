@@ -414,8 +414,8 @@ public:
                 ++n;
             }
             if(changed||n!=previous.size()){
-                QList<QTextEdit::ExtraSelection> selections;selections.reserve(n);
-                for(auto c:std::as_const(extra))if(visible(c)){QTextEdit::ExtraSelection s;s.cursor=cursor(c);s.format.setBackground(palette().highlight());selections.append(s);}
+                QList<QTextEdit::ExtraSelection> selections;selections.reserve(n);QTextCharFormat format;format.setBackground(palette().highlight());
+                for(auto c:std::as_const(extra))if(visible(c)){QTextEdit::ExtraSelection s;s.cursor=cursor(c);s.format=format;selections.append(s);}
                 setExtraSelections(selections);
             }
         }else if(!previous.isEmpty())setExtraSelections({});
