@@ -81,6 +81,8 @@ public:
   return QProxyStyle::styleHint(hint,o,w,ret);
  }
  QSize sizeFromContents(ContentsType type,const QStyleOption*o,const QSize&s,const QWidget*w=nullptr)const override{
+  if(type==CT_ScrollBar&&slimBar(w))if(const auto *bar=qstyleoption_cast<const QStyleOptionSlider*>(o))
+   return bar->orientation==Qt::Vertical?QSize(barExtent,s.height()):QSize(s.width(),barExtent);
   if(type==CT_MenuItem)if(const auto*m=qstyleoption_cast<const QStyleOptionMenuItem*>(o)){
    if(m->menuItemType==QStyleOptionMenuItem::Separator)return QSize(1,7);
    if(m->menuItemType==QStyleOptionMenuItem::Normal||m->menuItemType==QStyleOptionMenuItem::DefaultItem||m->menuItemType==QStyleOptionMenuItem::SubMenu){
