@@ -583,6 +583,12 @@ static int benchmark() {
     return n == 99000 ? 0 : 34;
 }
 static int smoke() {
+    {
+        Editor colors;colors.resize(320,180);colors.setPlainText(QString("line of text\n").repeated(400));
+        colors.show();colors.moveCursor(QTextCursor::Start);QApplication::processEvents();
+        if(!colors.highlight->verifyForegroundRepaintGating())return 141;
+        fprintf(stderr,"MyTed visible syntax repaint gating PASS\n");
+    }
     // Test the real Editor::suggest entry point: stable borrowed history,
     // changed history, undo, and a pending edit not yet reflected in history.
     {

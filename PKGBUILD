@@ -1,7 +1,7 @@
 # Maintainer: ItsMeSamey
 pkgname=myted
 pkgver=0.1.0
-pkgrel=4
+pkgrel=5
 pkgdesc='Compact native text editor with branching history and large-file support'
 arch=('x86_64')
 url='https://github.com/ItsMeSamey/myted'

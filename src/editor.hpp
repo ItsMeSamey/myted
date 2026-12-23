@@ -337,6 +337,7 @@ public:
         document()->setUndoRedoEnabled(false);
         bindChanges();
         highlight = new Highlight(this);
+        highlight->setPaintRange([this]{return highlightPaintRange();});
         gutter = new QWidget(this);
         gutter->setAttribute(Qt::WA_OpaquePaintEvent);
         gutter->installEventFilter(this);
@@ -395,6 +396,26 @@ public:
                     c.insertText(word);
                     setTextCursor(c);
                 });
+    }
+    QPair<int,int> highlightPaintRange() const {
+        const int h=viewport()->height();
+        if (!viewport()->isVisible() || h<=0 || viewport()->width()<=0) return {0,0};
+        const int all=document()->characterCount();
+        auto block=firstVisibleBlock();
+        if(!block.isValid()) return {0,all};
+        const int begin=block.position();
+        int end=begin, visited=0;
+        qreal top=blockBoundingGeometry(block).translated(contentOffset()).top();
+        if(!qIsFinite(top)) return {0,all};
+        while(block.isValid() && top<qreal(h)) {
+            const qreal height=blockBoundingRect(block).height();
+            if(++visited>4096 || !qIsFinite(height) || height<0 || (block.isVisible()&&height<=0)) return {0,all};
+            if(block.isVisible() && top+height>0) end=block.position()+block.length();
+            top+=height;block=block.next();
+        }
+        const auto bottom=cursorForPosition(QPoint(0,h-1)).block();
+        if(bottom.isValid() && bottom.position()>=begin) end=qMax(end,bottom.position()+bottom.length());
+        return end>begin?QPair<int,int>{begin,end}:QPair<int,int>{0,all};
     }
     QPair<int, int> visibleRange() const {
         auto last = cursorForPosition(viewport()->rect().bottomRight()).block();

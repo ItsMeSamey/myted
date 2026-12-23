@@ -1,5 +1,6 @@
 #pragma once
 #include "qt_bridge.hpp"
+#include <functional>
 class Highlight : public QObject {
     struct Span {
         int start, length;
@@ -16,14 +17,17 @@ class Highlight : public QObject {
     QList<Span> spans;
     QTimer timer, formatting;
     QFutureWatcher<Result> worker;
-    quint64 generation = 0, running = 0;
+    quint64 generation = 0, running = 0, formatGeneration = 0;
+    std::function<QPair<int,int>()> paintRange;
     bool pending = false;
     int requestedStart = 0, runningStart = 0, coveredStart = -1, coveredEnd = -1;
     int nextBlock = 0;
     bool windowed() const { return doc->characterCount() > 65536 || doc->blockCount() > 2048; }
-    void formatSlice() {
-        if (!doc || running != generation)
-            return;
+    bool formatSlice() {
+        if (!doc || pending || formatGeneration != generation)
+            return false;
+        bool repaint = false, rangeKnown = false;
+        QPair<int,int> visible;
         QElapsedTimer budget;
         budget.start();
         auto block = doc->findBlock(nextBlock);
@@ -31,7 +35,7 @@ class Highlight : public QObject {
             QList<QTextLayout::FormatRange> formats;
             int start = block.position(), end = start + block.length() - 1;
             auto it = std::lower_bound(spans.begin(), spans.end(), start,
-                                       [](auto span, int pos) { return span.start + span.length <= pos; });
+                                       [](const auto &span, int pos) { return span.start + span.length <= pos; });
             for (; it != spans.end() && it->start < end; ++it) {
                 int lo = qMax(start, it->start), hi = qMin(end, it->start + it->length);
                 if (hi > lo) {
@@ -41,19 +45,32 @@ class Highlight : public QObject {
                 }
             }
 
-            if (block.layout()->formats() != formats)
-                block.layout()->setFormats(formats);
+            if (auto *layout = block.layout(); layout->formats() != formats) {
+                // These formats affect only foreground color, not geometry.
+                // Lazily determine the visible block interval only on change.
+                if (!repaint && block.isVisible()) {
+                    if (!rangeKnown) {
+                        visible = paintRange ? paintRange() : QPair<int,int>{0, doc->characterCount()};
+                        rangeKnown = true;
+                    }
+                    repaint = visible.first < visible.second
+                        && start < visible.second && start + block.length() > visible.first;
+                }
+                layout->setFormats(formats);
+            }
             block = block.next();
-            if (block.isValid() && budget.nsecsElapsed() > 1500000) {
+            if (block.isValid() && block.position() < coveredEnd && budget.nsecsElapsed() > 1500000) {
                 nextBlock = block.position();
                 formatting.start(1);
                 break;
             }
         }
-        editor->viewport()->update();
+        if (repaint) editor->viewport()->update();
+        return repaint;
     }
 
 public:
+    void setPaintRange(std::function<QPair<int,int>()> query) { paintRange=std::move(query); }
     QString path, overrideLanguage, language = "Plain Text";
 
     bool dark = true;
@@ -70,6 +87,7 @@ public:
                 auto result = worker.result();
                 language = result.language;
                 spans = result.spans;
+                formatGeneration = generation;
                 nextBlock = coveredStart;
                 formatSlice();
             } else if (!timer.isActive())
@@ -81,6 +99,7 @@ public:
         if (doc)
             disconnect(doc, nullptr, this, nullptr);
         ++generation;
+        formatting.stop();
         doc = d;
         requestedStart = 0;
         coveredStart = coveredEnd = -1;
@@ -90,6 +109,7 @@ public:
         connect(d, &QTextDocument::contentsChange, this, [this](int, int removed, int added) {
             if (removed || added) {
                 ++generation;
+                formatting.stop();
                 spans.clear();
                 coveredStart = coveredEnd = -1;
                 timer.start(180);
@@ -106,10 +126,12 @@ public:
             return;
         requestedStart = qMax(0, position - 8192);
         ++generation;
+        formatting.stop();
         timer.start(80);
     }
     void refresh() {
         timer.stop();
+        formatting.stop();
         if (!document())
             return;
         ++generation;
@@ -160,6 +182,32 @@ public:
                       [](auto a, auto b) { return a.start < b.start; });
             return result;
         }));
+    }
+    bool verifyForegroundRepaintGating() {
+        timer.stop(); formatting.stop();
+        if (pending) { worker.waitForFinished(); QApplication::processEvents(); }
+        timer.stop(); formatting.stop();
+        if (!doc || pending) return false;
+        const auto first=doc->firstBlock(), far=doc->findBlockByNumber(200);
+        if(!first.isValid()||!far.isValid())return false;
+        auto apply=[&](QTextBlock block,QColor color){
+            ++generation;running=formatGeneration=generation;nextBlock=coveredStart=block.position();
+            coveredEnd=block.position()+block.length();spans.clear();
+            if(color.isValid())spans.append({block.position(),1,color});
+            return formatSlice();
+        };
+        if(!apply(first,QColor(222,33,111)) || apply(first,QColor(222,33,111))) return false;
+        if(!apply(first,QColor()) || !first.layout()->formats().isEmpty()) return false;
+        if(apply(far,QColor(11,222,52)) || far.layout()->formats().isEmpty()) return false;
+        if(apply(far,QColor()) || !far.layout()->formats().isEmpty()) return false;
+        QTextCursor cursor(far);editor->setTextCursor(cursor);editor->ensureCursorVisible();
+        if(!apply(far,QColor(31,42,231)))return false;
+        // A launched newer worker must never reapply stale accepted spans.
+        ++generation;running=generation;
+        if(formatSlice())return false;
+        editor->hide();
+        if(apply(far,QColor(66,42,199))||far.layout()->formats().isEmpty())return false;
+        return true;
     }
     void waitForHighlight() {
         for (int i = 0; i < 4; ++i) {
