@@ -228,7 +228,7 @@ class Window : public QMainWindow {
         e->historyChanged=[this,owner]{if(owner&&!owner->retired()&&historyPanel&&historyPanel->isVisible()&&!docs.isEmpty()&&current().editor==owner){if(!isVisible()||isMinimized())historyDeferred=true;else if(!historyRefresh->isActive())historyRefresh->start(16);}};
         connect(e, &QPlainTextEdit::textChanged, this, [this,owner] {
             if(!owner||owner->retired())return;
-            if (searchPanel->isVisible())
+            if(searchPanel&&!searchPanel->isHidden()&&!findField->text().isEmpty()&&!docs.isEmpty()&&stack->currentIndex()>=0&&current().editor==owner)
                 scheduleCount();
             schedule();
         });
@@ -598,6 +598,7 @@ class Window : public QMainWindow {
         const int index=stack->currentIndex();
         auto *active=index>=0&&index<docs.size()?docs[index].editor:nullptr;
         for(auto &d:docs)d.editor->setVisualExposure(exposed&&d.editor==active);
+        syncSearchExposure(exposed);
         if(!exposed){
             if(historyRefresh&&historyRefresh->isActive()){historyRefresh->stop();historyDeferred=true;}
         }else if(historyDeferred){
@@ -614,14 +615,42 @@ class Window : public QMainWindow {
     QPushButton *selectButton = nullptr;
     QFutureWatcher<SearchResult> counter;
     quint64 queryVersion = 0, countingVersion = 0;
-    bool counting = false;
+    bool counting=false,countPending=false;
+    std::optional<SearchResult> deferredCount;
+    quint64 deferredCountVersion=0;
+    bool searchRequested() const {const int index=stack->currentIndex();return searchPanel&&!searchPanel->isHidden()&&index>=0&&index<docs.size();}
+    bool searchExposed() const {
+        return searchRequested()&&isVisible()&&!isMinimized()&&(!windowHandle()||windowHandle()->isExposed());
+    }
+    void showCount(const SearchResult &result) {
+        searchMessage->setText(result.count<0?result.output:QString("%1 matches").arg(result.count));
+    }
+    void syncSearchExposure(bool exposed){
+        if(!searchTimer)return;
+        if(!exposed){
+            if(searchTimer->isActive()){searchTimer->stop();countPending=searchRequested();}
+            return;
+        }
+        if(!searchRequested())return;
+        if(deferredCount&&deferredCountVersion==queryVersion){showCount(*deferredCount);deferredCount.reset();}
+        if(countPending&&!counting&&!searchTimer->isActive())countSearch();
+    }
+    void cancelSearchCount(){
+        ++queryVersion;countPending=false;deferredCount.reset();searchTimer->stop();
+    }
     void scheduleCount() {
         ++queryVersion;
-        searchTimer->start(100);
+        deferredCount.reset();
+        countPending=searchRequested();
+        // A timer debounces real query/document changes, not worker
+        // completion. Hidden tabs/windows retain only the latest request.
+        if(countPending&&searchExposed()){
+            if(findField->text().isEmpty()){countSearch();return;}
+            searchTimer->start(100);
+        }else searchTimer->stop();
     }
     void closeSearch() {
-        ++queryVersion;
-        searchTimer->stop();
+        cancelSearchCount();
         searchPanel->hide();
         current().editor->setFocus();
     }
@@ -632,34 +661,34 @@ class Window : public QMainWindow {
         lastWhole = wholeBox->isChecked();
     }
     void countSearch() {
-        ++queryVersion;
-        searchTimer->stop();
-        if (!searchPanel->isVisible() || docs.isEmpty())
-            return;
-        bool large = current().largeSize;
-        for (auto *box : {regexBox, caseBox, wholeBox})
-            box->setEnabled(!large);
+        cancelSearchCount();
+        if(!searchRequested())return;
+        if(!searchExposed()){countPending=true;return;}
+        bool large=current().largeSize;
+        for (auto *box : {regexBox,caseBox,wholeBox})box->setEnabled(!large);
         selectButton->setEnabled(!large);
-        if (large) {
-            regexBox->setChecked(false);
-            wholeBox->setChecked(false);
-            caseBox->setChecked(true);
+        if(large){
+            // Changing mutually dependent options must not recursively start
+            // three identical count requests.
+            QSignalBlocker regex(regexBox),whole(wholeBox),sensitive(caseBox);
+            regexBox->setChecked(false);wholeBox->setChecked(false);caseBox->setChecked(true);
             replaceRow->hide();
         }
         syncSearch();
-        if (large) {
+        if(large){
             searchMessage->setText("Whole-file literal search");
             return;
         }
-        Search re(lastFind, lastRegex, lastCase, lastWhole);
-        if (counting) {
-            searchTimer->start(100);
-            return;
-        }
-        counting = true;
-        countingVersion = queryVersion;
+        // Both literal and regex engines return exactly zero for an empty
+        // pattern. Avoid copying the entire UTF-16 document and dispatching
+        // a worker merely to obtain that constant.
+        if(lastFind.isEmpty()){searchMessage->setText(QStringLiteral("0 matches"));return;}
+        if(counting){countPending=true;return;}
+        counting=true;
+        countingVersion=queryVersion;
+        Search re(lastFind,lastRegex,lastCase,lastWhole);
         counter.setFuture(QtConcurrent::run(
-            [re, text = current().editor->searchSnapshot()] { return re.run(text, Search::Count); }));
+            [re,text=current().editor->searchSnapshot()]{return re.run(text,Search::Count);}));
     }
     void setupSearch(QVBoxLayout *layout) {
         searchPanel = new QWidget;
@@ -740,8 +769,7 @@ class Window : public QMainWindow {
                 return;
             Search re(lastFind, lastRegex, lastCase, lastWhole);
             int n = e->replaceAll(re, replaceField->text(), lastRegex);
-            ++queryVersion;
-            searchTimer->stop();
+            cancelSearchCount();
             if (n < 0)
                 countSearch();
             else
@@ -752,12 +780,16 @@ class Window : public QMainWindow {
         layout->addWidget(searchPanel);
         searchPanel->hide();
         connect(&counter, &QFutureWatcher<SearchResult>::finished, this, [this] {
-            counting = false;
-            if (queryVersion != countingVersion || !searchPanel->isVisible())
-                return;
-            auto result = counter.result();
-            searchMessage->setText(result.count < 0 ? result.output
-                                                    : QString("%1 matches").arg(result.count));
+            counting=false;
+            if(queryVersion==countingVersion&&searchRequested()){
+                auto result=counter.result();
+                if(searchExposed())showCount(result);
+                else {deferredCount=std::move(result);deferredCountVersion=countingVersion;}
+            }
+            // No periodic retry while a long regex count runs. Only start
+            // the newest requested count after this worker has completed,
+            // and let any live input debounce finish first.
+            if(countPending&&searchExposed()&&!searchTimer->isActive())countSearch();
         });
         searchTimer = new QTimer(searchPanel);
         searchTimer->setSingleShot(true);
@@ -958,8 +990,7 @@ public:
         layout->addWidget(stack, 1);
         setupSearch(layout);
         connect(stack, &QStackedWidget::currentChanged, this, [this] {
-            if (searchPanel->isVisible())
-                scheduleCount();
+            if(searchPanel&&!searchPanel->isHidden())scheduleCount();
         });
         connect(plus, &QToolButton::clicked, this, [this] { add(); });
         connect(tabs, &QTabBar::tabMoved, this, [this](int from, int to) {

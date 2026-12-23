@@ -277,6 +277,64 @@ public:
         return check.open(QIODevice::ReadOnly) && check.size() == 3LL * 1024 * 1024 * 1024 + 3 &&
                check.seek(at) && check.read(5) == "XYZaa";
     }
+    bool searchCountCoalescingSmoke() {
+        show();QApplication::processEvents();
+        // An empty query is a known constant even on a multi-megabyte
+        // document; the former countSearch synchronously launched a worker
+        // and copied its full UTF-16 text before returning.
+        add({},QString("alpha beta gamma\n").repeated(230000),"empty search fixture");
+        findField->clear();findReplace();QApplication::processEvents();
+        const auto noJobVersion=countingVersion;
+        if(counting||countPending||searchTimer->isActive()||searchMessage->text()!="0 matches")return false;
+        current().editor->moveCursor(QTextCursor::End);current().editor->insertPlainText("x");
+        QApplication::processEvents();QThread::msleep(120);QApplication::processEvents();
+        if(counting||countPending||searchTimer->isActive()||countingVersion!=noJobVersion)return false;
+
+        add({},"one two one three one","coalescing fixture");
+        findField->setText("two");cancelSearchCount();
+        // Deterministic blocked worker: do not rely on CPU speed or a
+        // pathological regex. The real QFutureWatcher completion path runs.
+        auto gate=std::make_shared<QSemaphore>();
+        counting=true;countingVersion=queryVersion;
+        counter.setFuture(QtConcurrent::run([gate]{gate->acquire();SearchResult r;r.count=99;return r;}));
+        countSearch();
+        findField->setText("one");countSearch();
+        const auto deferredVersion=queryVersion;
+        bool parked=counting&&countPending&&!searchTimer->isActive();
+        QThread::msleep(220);QApplication::processEvents();
+        parked=parked&&queryVersion==deferredVersion&&countPending&&!searchTimer->isActive();
+        gate->release();
+        if(!parked)return false;
+        auto settle=[&](const QString &expected){
+            QElapsedTimer clock;clock.start();
+            while((counting||countPending||searchTimer->isActive()||searchMessage->text()!=expected)&&clock.elapsed()<3000){
+                QApplication::processEvents();QThread::msleep(2);
+            }
+            return !counting&&!countPending&&!searchTimer->isActive()&&searchMessage->text()==expected;
+        };
+        if(!settle("3 matches")||countingVersion!=deferredVersion+1)return false;
+
+        // Actual hidden window, not merely focus loss. Preserve latest
+        // logical query while no snapshot/timer is admitted.
+        hide();QApplication::processEvents();findField->setText("two");
+        const auto hiddenVersion=countingVersion;
+        countSearch();QThread::msleep(120);QApplication::processEvents();
+        if(counting||!countPending||searchTimer->isActive()||countingVersion!=hiddenVersion)return false;
+        show();QApplication::processEvents();
+        if(!settle("1 matches"))return false;
+
+        // An old worker completing after clearing the field must never
+        // overwrite the immediate zero result or restart another job.
+        gate=std::make_shared<QSemaphore>();
+        counting=true;countingVersion=++queryVersion;
+        counter.setFuture(QtConcurrent::run([gate]{gate->acquire();SearchResult r;r.count=99;return r;}));
+        findField->clear();countSearch();const auto emptyVersion=countingVersion;
+        const bool empty=searchMessage->text()=="0 matches"&&!countPending&&!searchTimer->isActive();
+        gate->release();
+        if(!empty||!settle("0 matches")||countingVersion!=emptyVersion)return false;
+        fprintf(stderr,"Search count empty no worker/snapshot, completion-driven latest query, hidden resume and stale clear PASS\n");
+        return true;
+    }
     bool themeVisibilitySmoke() {
         QTemporaryDir themeDir; if(!themeDir.isValid())return false;
         const auto oldConfig=qgetenv("XDG_CONFIG_HOME");
@@ -1775,6 +1833,7 @@ static std::optional<int> runWindowChecks(QApplication &app) {
         return QtChecks().syntaxSmoke() ? 0 : 120;
     if(qEnvironmentVariableIsSet("MYTED_LITERAL_PERF"))return QtChecks().literalSearchPerfSmoke()?0:144;
     if(qEnvironmentVariableIsSet("MYTED_METADATA_SMOKE"))return QtChecks().metadataCheckpointSmoke()?0:143;
+    if(qEnvironmentVariableIsSet("MYTED_SEARCH_COUNT_COALESCING"))return QtChecks().searchCountCoalescingSmoke()?0:153;
     if(qEnvironmentVariableIsSet("MYTED_THEME_VISIBILITY_SMOKE"))return QtChecks().themeVisibilitySmoke()?0:152;
     if(qEnvironmentVariableIsSet("MYTED_PIXEL_SCROLL_SMOKE"))return QtChecks().pixelScrollSmoke()?0:151;
     if(qEnvironmentVariableIsSet("MYTED_GRAPH_TOPOLOGY_PERF"))return QtChecks().graphTopologyPerf()?0:150;
