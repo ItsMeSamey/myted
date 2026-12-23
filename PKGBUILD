@@ -34,6 +34,8 @@ check() {
     cd "$startdir"
     # Headless private fixtures must not load the host GTK platform theme.
     unset QT_QPA_PLATFORMTHEME GTK_THEME
+    ${CXX:-c++} -std=c++17 -fPIC -no-pie tests/icon_theme.cpp -o "$srcdir/icon-theme-test" $(pkg-config --cflags --libs Qt6Widgets)
+    QT_QPA_PLATFORM=offscreen "$srcdir/icon-theme-test"
     CARGO_TARGET_DIR="$srcdir/target" cargo test --frozen
     local state
     state=$(mktemp -d "$srcdir/test.XXXXXX")

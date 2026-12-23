@@ -1,5 +1,6 @@
 #include "editor.hpp"
 #include "sharp_style.hpp"
+#include "icon_theme.hpp"
 #include <optional>
 
 class MenuBar : public QMenuBar {
@@ -1387,6 +1388,7 @@ static void initIconResource() {
 extern "C" int run_ui(int argc, char **argv) {
     QApplication app(argc, argv);
     app.setStyle(new SharpMenuStyle(QStyleFactory::create(app.style()->objectName())));
+    IconThemeFollower iconTheme;
     app.setApplicationName("MyTed");
     QFontDatabase::setApplicationEmojiFontFamilies({"Noto Color Emoji"});
     app.setDesktopFileName("myted");
