@@ -1,7 +1,7 @@
 pkgbase = itsmesamey.myted
 	pkgdesc = Compact native text editor with branching history and large-file support
 	pkgver = 0.1.0
-	pkgrel = 8
+	pkgrel = 9
 	url = https://github.com/ItsMeSamey/myted
 	arch = x86_64
 	license = MIT

@@ -149,6 +149,81 @@ fn run(
     Ok(result)
 }
 
+// For case-sensitive literal queries the UTF-16 document is already the
+// exact search alphabet. Short needles use a bounded first-unit scan;
+// longer needles use KMP so repetitive documents cannot cause quadratic work.
+fn literal_utf16(text: &[u16], needle: &[u16], mode: Mode, selection: [i32; 2]) -> ResultSet {
+    let mut result = ResultSet::default();
+    if needle.is_empty() || needle.len() > text.len() { return result; }
+    let mut fallback = None;
+    let mut visit = |start: usize| {
+        let pair = [start as i32, (start + needle.len()) as i32];
+        result.count += 1;
+        match mode {
+            Mode::All => result.ranges.extend(pair),
+            Mode::Next => {
+                fallback.get_or_insert(pair);
+                if pair[0] >= selection[1] {
+                    result.ranges.extend(pair);
+                    return false;
+                }
+            }
+            Mode::Previous => {
+                fallback = Some(pair);
+                if pair[1] <= selection[0] {
+                    result.ranges.clear();
+                    result.ranges.extend(pair);
+                }
+            }
+            _ => {}
+        }
+        true
+    };
+    if needle.len() <= 16 {
+        let mut at = 0;
+        while at <= text.len() - needle.len() {
+            let Some(next) = text[at..=text.len()-needle.len()].iter().position(|&c| c == needle[0]) else { break };
+            at += next;
+            if text[at..].starts_with(needle) {
+                if !visit(at) { break; }
+                at += needle.len();
+            } else { at += 1; }
+        }
+    } else {
+        let mut prefix = vec![0; needle.len()];
+        let mut matched = 0;
+        for i in 1..needle.len() {
+            while matched != 0 && needle[i] != needle[matched] { matched = prefix[matched-1]; }
+            if needle[i] == needle[matched] { matched += 1; }
+            prefix[i] = matched;
+        }
+        matched = 0;
+        for (i, &c) in text.iter().enumerate() {
+            while matched != 0 && c != needle[matched] { matched = prefix[matched-1]; }
+            if c == needle[matched] { matched += 1; }
+            if matched == needle.len() {
+                if !visit(i + 1 - matched) { break; }
+                matched = 0; // non-overlapping, just like PCRE2
+            }
+        }
+    }
+    if result.ranges.is_empty() && let Some(pair) = fallback { result.ranges.extend(pair); }
+    result
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn search_literal_utf16(
+    text: *const u16, len: usize, needle: *const u16, needle_len: usize,
+    mode: u32, start: i32, end: i32, ctx: *mut std::ffi::c_void,
+    send: extern "C" fn(*mut std::ffi::c_void, i32, *const i32, usize, *const u8, usize),
+) {
+    let mode = match mode { 0 => Mode::Count, 1 => Mode::All, 2 => Mode::Next, 3 => Mode::Previous, _ => return };
+    let text = if len == 0 { &[] } else { unsafe { std::slice::from_raw_parts(text, len) } };
+    let needle = if needle_len == 0 { &[] } else { unsafe { std::slice::from_raw_parts(needle, needle_len) } };
+    let result = literal_utf16(text, needle, mode, [start,end]);
+    send(ctx, result.count, result.ranges.as_ptr(), result.ranges.len(), std::ptr::null(), 0);
+}
+
 #[repr(C)]
 pub struct Bytes {
     ptr: *const u8,
@@ -211,6 +286,22 @@ pub unsafe extern "C" fn search_run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn literal_utf16_matches_pcre_oracle() {
+        for text in ["", "aaaaa", "😀café CAFÉ cafés", "ab\0ba.\r\n", "aab".repeat(50).as_str(), "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab"] {
+            let units:Vec<_>=text.encode_utf16().collect();
+            for needle in ["", "a", "aa", "😀", "café", ".", "\0", "\r\n", "aaaaaaaaaaaaaaaaab", "aabaabaabaabaabaabaab"] {
+                let n:Vec<_>=needle.encode_utf16().collect();
+                for mode in [Mode::Count,Mode::All,Mode::Next,Mode::Previous] {
+                    for at in 0..=units.len() as i32 {
+                        let expected=run(text,needle,2,mode,[at,at],"").unwrap();
+                        let actual=literal_utf16(&units,&n,mode,[at,at]);
+                        assert_eq!((actual.count,actual.ranges),(expected.count,expected.ranges),"{text:?} {needle:?} {at}");
+                    }
+                }
+            }
+        }
+    }
     #[test]
     fn unicode_and_lookaround() {
         let r = run("😀café CAFÉ cafés", r"(?<!x)café", 5, Mode::All, [0, 0], "").unwrap();

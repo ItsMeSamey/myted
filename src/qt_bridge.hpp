@@ -10,6 +10,8 @@ struct Bytes {
 };
 extern "C" void search_run(Bytes, Bytes, unsigned, unsigned, int, int, Bytes, void *,
                            void (*)(void *, int, const int *, size_t, const char *, size_t));
+extern "C" void search_literal_utf16(const ushort *,size_t,const ushort *,size_t,unsigned,int,int,void *,
+                                      void (*)(void *,int,const int *,size_t,const char *,size_t));
 struct SearchResult {
     int count = -1;
     QList<int> ranges;
@@ -23,19 +25,29 @@ struct Search {
     enum Mode { Count, All, Next, Previous, Replace, ReplaceAll };
     SearchResult run(const QString &text, Mode mode, QTextCursor cursor = {},
                      const QString &value = {}) const {
+        SearchResult result;
+        auto receive=[](void *ctx, int count, const int *ranges, size_t n, const char *data, size_t size) {
+            auto &out = *static_cast<SearchResult *>(ctx);
+            out.count = count;
+            if (n) out.ranges = QList<int>(ranges, ranges + n);
+            if (size) out.output = QString::fromUtf8(data, size);
+        };
+        const auto start=cursor.isNull()?0:cursor.selectionStart(),end=cursor.isNull()?0:cursor.selectionEnd();
+        // Invalid UTF-16 follows Qt's original UTF-8 replacement behavior.
+        if(flags==2&&mode<=Previous&&pattern.isValidUtf16()){
+            if(mode==Next||text.isValidUtf16()){
+                search_literal_utf16(text.utf16(),size_t(text.size()),pattern.utf16(),size_t(pattern.size()),mode,start,end,&result,receive);
+                // A successful forward match only observes its prefix. Validate
+                // that prefix rather than walking the entire document before
+                // finding a nearby match. Wrapped/no-match queries observe all.
+                if(mode!=Next||(result.ranges.size()==2&&result.ranges[0]>=end
+                    ?QStringView(text).left(result.ranges[1]).isValidUtf16():text.isValidUtf16())) return result;
+                result=SearchResult{};
+            }
+        }
         auto source = text.toUtf8(), query = pattern.toUtf8(), replacement = value.toUtf8();
         auto bytes = [](const QByteArray &s) { return Bytes{s.constData(), size_t(s.size())}; };
-        SearchResult result;
-        search_run(bytes(source), bytes(query), flags, mode, cursor.isNull() ? 0 : cursor.selectionStart(),
-                   cursor.isNull() ? 0 : cursor.selectionEnd(), bytes(replacement), &result,
-                   [](void *ctx, int count, const int *ranges, size_t n, const char *data, size_t size) {
-                       auto &out = *static_cast<SearchResult *>(ctx);
-                       out.count = count;
-                       if (n)
-                           out.ranges = QList<int>(ranges, ranges + n);
-                       if (size)
-                           out.output = QString::fromUtf8(data, size);
-                   });
+        search_run(bytes(source),bytes(query),flags,mode,start,end,bytes(replacement),&result,receive);
         return result;
     }
 };

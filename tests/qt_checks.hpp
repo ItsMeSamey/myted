@@ -221,6 +221,42 @@ public:
         dock->hide();if(historyGraph->count()!=0||historyRefresh->isActive())return false;
         return true;
     }
+    bool literalSearchPerfSmoke(){
+        const QString text=QString("alpha beta gamma Delta 1234567890 ").repeated(300000);
+        const Search re("Delta",false,true,false);
+        auto baseline=[&](Search::Mode mode){
+            SearchResult result;
+            auto source=text.toUtf8(),query=re.pattern.toUtf8();
+            search_run({source.constData(),size_t(source.size())},{query.constData(),size_t(query.size())},
+                2,mode,0,0,{nullptr,0},&result,[](void *ctx,int count,const int *ranges,size_t n,const char *,size_t){
+                    auto &out=*static_cast<SearchResult*>(ctx);out.count=count;
+                    if(n)out.ranges=QList<int>(ranges,ranges+n);
+                });
+            return result;
+        };
+        for(auto mode:{Search::Count,Search::Next,Search::Previous,Search::All}){
+            QList<qint64> before,after;
+            for(int i=0;i<5;++i){
+                QElapsedTimer t;t.start();auto old=baseline(mode);before.append(t.nsecsElapsed()/1000);
+                t.restart();auto now=re.run(text,mode);after.append(t.nsecsElapsed()/1000);
+                if(old.count!=now.count||old.ranges!=now.ranges)return false;
+            }
+            std::sort(before.begin(),before.end());std::sort(after.begin(),after.end());
+            fprintf(stderr,"Literal search mode %d: old %lld us, direct UTF16 %lld us on %lld units\n",int(mode),(long long)before[2],(long long)after[2],(long long)text.size());
+        }
+        // Malformed Qt UTF16 retains the conversion path's exact results.
+        for(auto malformed:{QString("Delta")+QChar(0xd800),QString(QChar(0xd800))+QString("Delta"),QString(QChar(0xdc00))+QString("?")}){
+            for(auto query:{QString("Delta"),QString("?"),QString(QChar(0xd800))}){
+                const Search literal(query,false,true,false);
+                for(auto mode:{Search::Count,Search::Next,Search::Previous,Search::All}){
+                    auto source=malformed.toUtf8(),pat=query.toUtf8();SearchResult old;
+                    search_run({source.constData(),size_t(source.size())},{pat.constData(),size_t(pat.size())},2,mode,0,0,{nullptr,0},&old,[](void *ctx,int count,const int *ranges,size_t n,const char *,size_t){auto &r=*static_cast<SearchResult*>(ctx);r.count=count;if(n)r.ranges=QList<int>(ranges,ranges+n);});
+                    auto now=literal.run(malformed,mode);if(old.count!=now.count||old.ranges!=now.ranges)return false;
+                }
+            }
+        }
+        return true;
+    }
     bool metadataCheckpointSmoke(){
         show();add({},"one two three","Metadata checkpoint");if(!persist())return false;
         auto *e=current().editor;for(int i=0;i<20;++i){e->moveCursor(i%2?QTextCursor::Start:QTextCursor::End);}
@@ -1016,6 +1052,7 @@ static std::optional<int> runWindowChecks(QApplication &app) {
         return QtChecks().viewportSyntaxSmoke() ? 0 : 121;
     if (qEnvironmentVariableIsSet("MYTED_SYNTAX_SMOKE"))
         return QtChecks().syntaxSmoke() ? 0 : 120;
+    if(qEnvironmentVariableIsSet("MYTED_LITERAL_PERF"))return QtChecks().literalSearchPerfSmoke()?0:144;
     if(qEnvironmentVariableIsSet("MYTED_METADATA_SMOKE"))return QtChecks().metadataCheckpointSmoke()?0:143;
     if(qEnvironmentVariableIsSet("MYTED_HISTORY_PERF_SMOKE"))return QtChecks().historyPerfSmoke()?0:142;
     if (qEnvironmentVariableIsSet("MYTED_HISTORY_SMOKE"))
