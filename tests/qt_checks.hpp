@@ -6,6 +6,99 @@
 // entered via explicit MYTED_* switches in an isolated state directory.
 class QtChecks final : public Window {
 public:
+    bool menuNavigationSmoke() {
+        if(!activateForInput())return false;
+        add({},QStringLiteral("first line\nsecond line"),QStringLiteral("Menu alpha"));
+        add({},QStringLiteral("third line\nfourth line"),QStringLiteral("Menu beta"));
+        auto *last=current().editor;
+        auto chord=[](QWidget *target,int key,Qt::KeyboardModifiers mods){
+            QKeyEvent press(QEvent::KeyPress,key,mods);
+            QApplication::sendEvent(target,&press);
+            QKeyEvent release(QEvent::KeyRelease,key,mods);
+            QApplication::sendEvent(target,&release);
+            QApplication::processEvents();
+        };
+        auto fail=[](const char *why){fprintf(stderr,"MENU_NAV FAIL %s\n",why);return false;};
+        if(menuBar()->isVisible())return fail("Alt menu initially hidden");
+        QKeyEvent altPress(QEvent::KeyPress,Qt::Key_Alt,Qt::AltModifier),altRelease(QEvent::KeyRelease,Qt::Key_Alt,Qt::NoModifier);
+        QApplication::sendEvent(last,&altPress);QApplication::sendEvent(last,&altRelease);
+        if(!menuBar()->isVisible())return fail("Alt reveal");
+        QStringList groups,all;QSet<QString> hiddenFromMain{"Go to byte offset...","Edit current page","Next page","Previous page","Next buffer","Previous buffer"};
+        auto walk=[&](auto &&self,QMenu *m)->bool{
+            for(auto *a:m->actions()){
+                if(a->isSeparator())continue;
+                if(a->menu()){if(!self(self,a->menu()))return false;continue;}
+                if(hiddenFromMain.contains(a->text())||all.contains(a->text()))return false;
+                all.append(a->text());
+            }
+            return true;
+        };
+        for(auto *group:menuBar()->actions()){
+            auto name=group->text();name.remove('&');groups.append(name);
+            if(!group->menu()||!walk(walk,group->menu()))return fail("duplicate or context-only command in generic menu");
+            int visible=0;
+            for(auto *a:group->menu()->actions())if(!a->isSeparator()){
+                ++visible;
+                if(QStringList{"Add cursor above","Add cursor below","Indent","Unindent"}.contains(a->text()))
+                    return fail("specialized command in generic group");
+            }
+            if(visible>9)return fail("overfull generic menu");
+        }
+        if(groups!=QStringList{"File","Edit","Selection","Search","View"}||!all.contains("Go to line...")||!all.contains("Edit history")||!all.contains("Document info"))return fail("expected concise groups");
+        if(pageEditAction->isEnabled()||pageNextAction->isEnabled()||pagePreviousAction->isEnabled()||pageOffsetAction->isEnabled())return fail("ordinary document mapped shortcuts enabled");
+        QApplication::sendEvent(last,&altPress);QApplication::sendEvent(last,&altRelease);
+        if(menuBar()->isVisible())return fail("Alt hide");
+        const int n=docs.size();
+        if(stack->currentIndex()!=n-1)return fail("last buffer setup");
+        chord(last,Qt::Key_Tab,Qt::ControlModifier);
+        if(stack->currentIndex()!=0||tabs->currentIndex()!=0)return fail("forward wrap");
+        chord(current().editor,Qt::Key_Backtab,Qt::ControlModifier|Qt::ShiftModifier);
+        if(stack->currentIndex()!=n-1||current().editor!=last)return fail("reverse Backtab wrap");
+        chord(last,Qt::Key_Tab,Qt::ControlModifier|Qt::ShiftModifier);
+        if(stack->currentIndex()!=n-2)return fail("reverse Tab wrap");
+        chord(current().editor,Qt::Key_Tab,Qt::ControlModifier);
+        if(current().editor!=last)return fail("forward buffer selection");
+        const auto original=last->toPlainText();
+        last->moveCursor(QTextCursor::Start);last->setFocus();
+        chord(last,Qt::Key_BracketRight,Qt::ControlModifier);
+        if(last->toPlainText()==original)return fail("editor indent shortcut");
+        chord(last,Qt::Key_Z,Qt::ControlModifier);
+        if(last->toPlainText()!=original)return fail("editor undo after indentation");
+        findReplace(true);findField->setText("query");
+        auto before=last->toPlainText();const auto beforeExtra=last->extra.size();
+        for(auto key:{Qt::Key_BracketRight,Qt::Key_BracketLeft,Qt::Key_D,Qt::Key_L})chord(findField,key,Qt::ControlModifier);
+        chord(findField,Qt::Key_D,Qt::ControlModifier|Qt::ShiftModifier);
+        chord(findField,Qt::Key_Up,Qt::ControlModifier|Qt::AltModifier);
+        if(last->toPlainText()!=before||last->extra.size()!=beforeExtra)return fail("search field stole document editor mutation");
+        chord(findField,Qt::Key_Tab,Qt::ControlModifier);
+        if(stack->currentIndex()!=0)return fail("Ctrl+Tab from search field");
+        closeSearch();
+        // Exercise actual mapped-page load and contextual commands with a
+        // small synthetic file; no arbitrary 33MiB disk write is necessary.
+        QTemporaryFile f;if(!f.open())return fail("mapped fixture file");
+        const QByteArray text=QByteArray("mapped line\n").repeated(50000);
+        if(f.write(text)!=text.size()||!f.flush())return fail("mapped fixture write");
+        openLarge(f.fileName());QApplication::processEvents();
+        auto &mapped=current();
+        if(!mapped.largeSize||!pageEditAction->isEnabled()||!pageNextAction->isEnabled()||pagePreviousAction->isEnabled()||!pageOffsetAction->isEnabled())return fail("first mapped page context");
+        documentInfo();QApplication::processEvents();
+        auto *info=findChild<QMenu*>("documentInfo");
+        if(!info)return fail("mapped Document info popup");
+        const auto actions=info->actions();
+        const bool context=actions.contains(pageEditAction)&&actions.contains(pageNextAction)&&actions.contains(pagePreviousAction)&&actions.contains(pageOffsetAction);
+        info->close();QApplication::processEvents();
+        if(!context)return fail("mapped page actions absent from context");
+        pageNextAction->trigger();
+        if(mapped.offset<=0||!pagePreviousAction->isEnabled())return fail("mapped next page operation");
+        pagePreviousAction->trigger();
+        if(mapped.offset!=0||pagePreviousAction->isEnabled())return fail("mapped previous page operation");
+        pageEditAction->trigger();
+        if(mapped.editor->isReadOnly()||pageEditAction->isEnabled())return fail("mapped editing action state");
+        tabs->setCurrentIndex(0);QApplication::processEvents();
+        if(pageEditAction->isEnabled()||pageNextAction->isEnabled()||pagePreviousAction->isEnabled()||pageOffsetAction->isEnabled())return fail("mapped action leakage into normal buffer");
+        fprintf(stderr,"MENU_NAV PASS five concise groups, Alt, buffer wrap, scoped edit keys, contextual mapped page actions\n");
+        return true;
+    }
     bool tabLifetimeSmoke() {
         show(); activateWindow(); QApplication::processEvents();
         int failures=0;
@@ -1922,6 +2015,7 @@ static bool checkpointExtraPerf() {
     return true;
 }
 static std::optional<int> runWindowChecks(QApplication &app) {
+    if(qEnvironmentVariableIsSet("MYTED_MENU_NAVIGATION_SMOKE"))return QtChecks().menuNavigationSmoke()?0:156;
     if(qEnvironmentVariableIsSet("MYTED_SLIM_STYLE_SMOKE"))return QtChecks().slimStyleSmoke()?0:155;
     if(qEnvironmentVariableIsSet("MYTED_TAB_LIFETIME_SMOKE"))return QtChecks().tabLifetimeSmoke()?0:147;
     if (qEnvironmentVariableIsSet("MYTED_RECOVERY_WRITE_PERF"))

@@ -52,6 +52,7 @@ class Window : public QMainWindow {
     QWidget *controls = nullptr;
     QAction *titleAction = nullptr;
     QAction *numbersAction = nullptr;
+    QAction *pageEditAction=nullptr,*pageNextAction=nullptr,*pagePreviousAction=nullptr,*pageOffsetAction=nullptr;
     QLabel *notice = new QLabel(this);
     QTimer noticeTimer;
     void notify(QString text, int duration = 6000) {
@@ -101,6 +102,11 @@ class Window : public QMainWindow {
         auto *action = new QWidgetAction(menu);
         action->setDefaultWidget(panel);
         menu->addAction(action);
+        if(d.largeSize){
+            menu->addSeparator();
+            for(auto *page:{pageEditAction,pagePreviousAction,pageNextAction,pageOffsetAction})
+                if(page)menu->addAction(page);
+        }
         auto anchor = tabs->tabRect(tabs->currentIndex()).bottomLeft();
         menu->popup(tabs->mapToGlobal(anchor + QPoint(0, 1)));
     }
@@ -138,6 +144,10 @@ class Window : public QMainWindow {
         if (docs.isEmpty())
             return;
         auto &d = current();
+        if(pageEditAction)pageEditAction->setEnabled(d.largeSize&&d.editor->isReadOnly()&&!d.newline.isEmpty());
+        if(pagePreviousAction)pagePreviousAction->setEnabled(d.largeSize&&d.offset>0);
+        if(pageNextAction)pageNextAction->setEnabled(d.largeSize&&d.pageEnd<d.largeSize);
+        if(pageOffsetAction)pageOffsetAction->setEnabled(d.largeSize);
         setWindowTitle(d.name + (d.editor->document()->isModified() ? " *" : "") + " - MyTed");
         for (int i = 0; i < docs.size(); ++i) {
             auto &doc = docs[i];
@@ -952,6 +962,7 @@ public:
         tabs->setExpanding(false);
         tabs->setElideMode(Qt::ElideRight);
         tabs->setUsesScrollButtons(true);
+        tabs->setWhatsThis("Switch buffers with Ctrl+Tab and Ctrl+Shift+Tab.");
         tabs->setTabsClosable(false);
         tabs->setDrawBase(false);
         bar->addWidget(tabs, 1);
@@ -1012,14 +1023,23 @@ public:
         noticeTimer.setSingleShot(true);
         connect(&noticeTimer, &QTimer::timeout, notice, &QLabel::hide);
         menuBar()->setNativeMenuBar(false);
-        auto *file = menuBar()->addMenu("File");
-        auto *edit = menuBar()->addMenu("Edit");
-        auto *view = menuBar()->addMenu("View");
+        auto *file = menuBar()->addMenu("&File");
+        auto *edit = menuBar()->addMenu("&Edit");
+        auto *selection = menuBar()->addMenu("Se&lection");
+        auto *search = menuBar()->addMenu("&Search");
+        auto *view = menuBar()->addMenu("&View");
         auto action = [this](QMenu *m, QString name, QKeySequence key, auto fn) {
-            auto *a = m->addAction(name);
+            auto *a = m?m->addAction(name):new QAction(name,this);
             a->setShortcut(key);
             addAction(a);
             connect(a, &QAction::triggered, this, fn);
+            return a;
+        };
+        auto editorAction = [&action](QMenu *m,QString name,QKeySequence key,auto fn){
+            auto *a=action(m,name,key,fn);
+            // Document editing chords are dispatched by Editor, never by
+            // the window while a find/replace/rename field is focused.
+            a->setShortcutContext(Qt::WidgetShortcut);
             return a;
         };
         action(view, "Document info", QKeySequence("Ctrl+I"), [this] { documentInfo(); });
@@ -1027,7 +1047,6 @@ public:
         action(file, "Open...", QKeySequence::Open, [this] { open(); });
         action(file, "Save", QKeySequence::Save, [this] { save(); });
         action(file, "Save as...", QKeySequence::SaveAs, [this] { save(true); });
-        action(file, "Close document", QKeySequence::Close, [this] { closeDoc(); });
         auto *historyDock = new QDockWidget("Edit history", this);
         historyDock->setMinimumWidth(220);
         auto *historyTree = new HistoryGraph;historyDock->setWidget(historyTree);
@@ -1056,13 +1075,16 @@ public:
                 persist();
             });
         }
-        action(view, "Edit mapped page", QKeySequence("Ctrl+Shift+E"),
+        // Paging is a document-specific capability. The action shortcuts
+        // remain available only on mapped buffers, with contextual access
+        // from Document info, never cluttering ordinary top-level menus.
+        pageEditAction=action(nullptr, "Edit current page", QKeySequence("Ctrl+Shift+E"),
                [this] { enablePageEdit(current()); });
-        action(view, "Next file page", QKeySequence("Ctrl+PgDown"),
+        pageNextAction=action(nullptr, "Next page", QKeySequence("Ctrl+PgDown"),
                [this] { navigatePage(current(), true); });
-        action(view, "Previous file page", QKeySequence("Ctrl+PgUp"),
+        pagePreviousAction=action(nullptr, "Previous page", QKeySequence("Ctrl+PgUp"),
                [this] { navigatePage(current(), false); });
-        action(view, "Go to byte offset", QKeySequence("Ctrl+Shift+G"), [this] {
+        pageOffsetAction=action(nullptr, "Go to byte offset...", QKeySequence("Ctrl+Shift+G"), [this] {
             auto &d = current();
             if (!d.largeSize)
                 return;
@@ -1076,7 +1098,12 @@ public:
                     loadPage(d, n);
             }
         });
-        action(file, "Rename scratch buffer", QKeySequence("F2"),
+        pageEditAction->setToolTip("Enable editing of the visible page of this large document");
+        for(auto *page:{pageEditAction,pagePreviousAction,pageNextAction,pageOffsetAction}){
+            page->setShortcutVisibleInContextMenu(true);
+            page->setEnabled(false);
+        }
+        action(nullptr, "Rename scratch buffer", QKeySequence("F2"),
                [this] { beginRename(stack->currentIndex()); });
         action(file, "Save all", QKeySequence("Ctrl+Alt+S"), [this] {
             auto *active = stack->currentWidget();
@@ -1092,7 +1119,9 @@ public:
             updateUi();
             schedule();
         });
-        action(file, "Recover closed buffers...", QKeySequence("Ctrl+Shift+O"), [this] {
+        file->addSeparator();
+        action(file,"Close buffer",QKeySequence::Close,[this]{closeDoc();});
+        action(file, "Closed buffer history...", QKeySequence("Ctrl+Shift+O"), [this] {
             QStringList names;
             for (auto v : archived())
                 names << v.toObject()["name"].toString();
@@ -1111,61 +1140,54 @@ public:
             if (dialog.exec() == QDialog::Accepted && list->currentRow() >= 0)
                 reopenArchived(list->currentRow());
         });
-        action(file, "Reopen closed file", QKeySequence("Ctrl+Shift+T"), [this] { reopenArchived(-1); });
-        action(view, "Reset zoom", QKeySequence("Ctrl+0"), [this] { preference("reset"); });
-        // The editor owns history keys; a search/rename input must not
-        // accidentally undo the document when it has keyboard focus.
-        auto *undoAction=action(edit,"Undo",QKeySequence::Undo,[this]{current().editor->undo();});
-        undoAction->setShortcutContext(Qt::WidgetShortcut);
-        auto *redoAction=action(edit,"Redo",QKeySequence::Redo,[this]{current().editor->redo();});
+        action(file, "Reopen last closed buffer", QKeySequence("Ctrl+Shift+T"), [this] { reopenArchived(-1); });
+        editorAction(edit,"Undo",QKeySequence::Undo,[this]{current().editor->undo();});
+        auto *redoAction=editorAction(edit,"Redo",QKeySequence::Redo,[this]{current().editor->redo();});
         redoAction->setShortcuts(historyRedoKeys());
-        redoAction->setShortcutContext(Qt::WidgetShortcut);
-        action(edit, "Find / replace", QKeySequence::Find, [this] { findReplace(); });
-        action(edit, "Add next occurrence", QKeySequence("Ctrl+D"),
-               [this] { current().editor->addNext(); });
-        action(edit, "Suggest word", QKeySequence("Ctrl+Space"), [this] { current().editor->suggest(); });
-        action(edit, "Find next", QKeySequence("F3"), [this] { findAgain(false); });
-        action(edit, "Find previous", QKeySequence("Shift+F3"), [this] { findAgain(true); });
-        action(edit, "Add cursor above", QKeySequence("Ctrl+Alt+Up"),
-               [this] { current().editor->addVertical(false); });
-        action(edit, "Add cursor below", QKeySequence("Ctrl+Alt+Down"),
-               [this] { current().editor->addVertical(true); });
-        action(edit, "Split selection into lines", QKeySequence("Ctrl+Shift+L"),
-               [this] { current().editor->splitLines(); });
-        action(edit, "Select line", QKeySequence("Ctrl+L"), [this] { current().editor->selectLine(); });
-        action(edit, "Move lines up", QKeySequence("Ctrl+Shift+Up"),
-               [this] { current().editor->lineCommand("moveUp"); });
-        action(edit, "Move lines down", QKeySequence("Ctrl+Shift+Down"),
-               [this] { current().editor->lineCommand("moveDown"); });
-        action(edit, "Delete line", QKeySequence("Ctrl+Shift+K"),
-               [this] { current().editor->lineCommand("deleteLine"); });
-        action(edit, "Indent", QKeySequence("Ctrl+]"), [this] { current().editor->lineCommand("indent"); });
-        action(edit, "Unindent", QKeySequence("Ctrl+["),
-               [this] { current().editor->lineCommand("unindent"); });
-        action(edit, "Duplicate line or selection", QKeySequence("Ctrl+Shift+D"),
-               [this] { current().editor->duplicate(); });
-        action(view, "Zoom in", QKeySequence("Ctrl++"), [this] { preference("larger"); });
-        action(view, "Zoom out", QKeySequence("Ctrl+-"), [this] { preference("smaller"); });
-        action(edit, "Select all occurrences", QKeySequence("Alt+F3"),
-               [this] { current().editor->selectOccurrences(); });
-        action(edit, "Replace", QKeySequence("Ctrl+H"), [this] { findReplace(true); });
-        action(edit, "Go to line", QKeySequence("Ctrl+G"), [this] {
+        edit->addSeparator();
+        editorAction(edit,"Cut",QKeySequence::Cut,[this]{auto *e=current().editor;e->copySelection(!e->isReadOnly());});
+        editorAction(edit,"Copy",QKeySequence::Copy,[this]{current().editor->copySelection(false);});
+        editorAction(edit,"Paste",QKeySequence::Paste,[this]{current().editor->pasteAll();});
+        edit->addSeparator();
+        editorAction(edit,"Duplicate line or selection",QKeySequence("Ctrl+Shift+D"),[this]{current().editor->duplicate();});
+        editorAction(edit,"Suggest word",QKeySequence("Ctrl+Space"),[this]{current().editor->suggest();});
+        auto *lines=edit->addMenu("Lines");
+        editorAction(lines,"Move up",QKeySequence("Ctrl+Shift+Up"),[this]{current().editor->lineCommand("moveUp");});
+        editorAction(lines,"Move down",QKeySequence("Ctrl+Shift+Down"),[this]{current().editor->lineCommand("moveDown");});
+        editorAction(lines,"Delete line",QKeySequence("Ctrl+Shift+K"),[this]{current().editor->lineCommand("deleteLine");});
+        lines->addSeparator();
+        editorAction(lines,"Indent",QKeySequence("Ctrl+]"),[this]{current().editor->lineCommand("indent");});
+        editorAction(lines,"Unindent",QKeySequence("Ctrl+["),[this]{current().editor->lineCommand("unindent");});
+        editorAction(selection,"Select all",QKeySequence::SelectAll,[this]{auto *e=current().editor;e->clearCursors();e->selectAll();});
+        editorAction(selection,"Select line",QKeySequence("Ctrl+L"),[this]{current().editor->selectLine();});
+        selection->addSeparator();
+        auto *cursors=selection->addMenu("Multiple cursors");
+        editorAction(cursors,"Add next occurrence",QKeySequence("Ctrl+D"),[this]{current().editor->addNext();});
+        editorAction(cursors,"Select all occurrences",QKeySequence("Alt+F3"),[this]{current().editor->selectOccurrences();});
+        editorAction(cursors,"Split selection into lines",QKeySequence("Ctrl+Shift+L"),[this]{current().editor->splitLines();});
+        cursors->addSeparator();
+        editorAction(cursors,"Add cursor above",QKeySequence("Ctrl+Alt+Up"),[this]{current().editor->addVertical(false);});
+        editorAction(cursors,"Add cursor below",QKeySequence("Ctrl+Alt+Down"),[this]{current().editor->addVertical(true);});
+        action(search,"Find",QKeySequence::Find,[this]{findReplace();});
+        action(search,"Replace",QKeySequence("Ctrl+H"),[this]{findReplace(true);});
+        search->addSeparator();
+        action(search,"Find next",QKeySequence("F3"),[this]{findAgain(false);});
+        action(search,"Find previous",QKeySequence("Shift+F3"),[this]{findAgain(true);});
+        search->addSeparator();
+        action(search,"Go to line...",QKeySequence("Ctrl+G"),[this]{
             bool ok;
-            int n = QInputDialog::getInt(this, "Go to line", "Line",
-                                         current().editor->textCursor().blockNumber() + 1, 1,
-                                         current().editor->document()->blockCount(), 1, &ok);
-            if (ok) {
+            int n=QInputDialog::getInt(this,"Go to line","Line",
+                current().editor->textCursor().blockNumber()+1,1,current().editor->document()->blockCount(),1,&ok);
+            if(ok){
                 current().editor->clearCursors();
-                current().editor->setTextCursor(
-                    QTextCursor(current().editor->document()->findBlockByNumber(n - 1)));
+                current().editor->setTextCursor(QTextCursor(current().editor->document()->findBlockByNumber(n-1)));
             }
         });
-        action(edit, "Select all", QKeySequence::SelectAll, [this] {
-            current().editor->clearCursors();
-            current().editor->selectAll();
-        });
-        action(file, "Next document", QKeySequence("Ctrl+Tab"), [this] { cycle(false); });
-        action(file, "Previous document", QKeySequence("Ctrl+Shift+Tab"), [this] { cycle(true); });
+        view->addSeparator();
+        action(view,"Zoom in",QKeySequence("Ctrl++"),[this]{preference("larger");});
+        action(view,"Zoom out",QKeySequence("Ctrl+-"),[this]{preference("smaller");});
+        action(view,"Reset zoom",QKeySequence("Ctrl+0"),[this]{preference("reset");});
+        view->addSeparator();
         action(view, "Toggle wrap", QKeySequence(), [this] { preference("wrap", !prefs.wrap); });
         titleAction = view->addAction("System title bar");
         titleAction->setCheckable(true);
@@ -1271,6 +1293,18 @@ protected:
         }
         if (QApplication::activeModalWidget())
             return QMainWindow::eventFilter(obj, event);
+        if(event->type()==QEvent::ShortcutOverride||event->type()==QEvent::KeyPress){
+            auto *target=qobject_cast<QWidget*>(obj);
+            auto *key=static_cast<QKeyEvent*>(event);
+            const auto mods=key->modifiers();
+            const bool bufferChord=(mods==Qt::ControlModifier||mods==(Qt::ControlModifier|Qt::ShiftModifier))&&
+                (key->key()==Qt::Key_Tab||key->key()==Qt::Key_Backtab);
+            if(bufferChord&&target&&target->window()==this&&!docs.isEmpty()){
+                key->accept();
+                if(event->type()==QEvent::KeyPress)cycle(key->key()==Qt::Key_Backtab||mods.testFlag(Qt::ShiftModifier));
+                return true;
+            }
+        }
         if (event->type() == QEvent::KeyPress) {
             auto *key = static_cast<QKeyEvent *>(event);
             if (key->key() == Qt::Key_Alt && !key->isAutoRepeat()) {

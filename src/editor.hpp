@@ -907,6 +907,23 @@ protected:
             e->accept();redo();
             return;
         }
+        const auto mods=e->modifiers();
+        const int k=e->key();
+        // Main Edit/Selection menu actions use a local shortcut context;
+        // dispatch their chords here, where an Editor actually owns focus.
+        if(e->matches(QKeySequence::SelectAll)){e->accept();clearCursors();selectAll();return;}
+        if(mods==Qt::ControlModifier){
+            if(k==Qt::Key_D){e->accept();addNext();return;}
+            if(k==Qt::Key_L){e->accept();selectLine();return;}
+            if(k==Qt::Key_BracketRight||k==Qt::Key_BracketLeft){e->accept();lineCommand(k==Qt::Key_BracketRight?"indent":"unindent");return;}
+        }
+        if(mods==(Qt::ControlModifier|Qt::ShiftModifier)){
+            if(k==Qt::Key_L){e->accept();splitLines();return;}
+            if(k==Qt::Key_D){e->accept();duplicate();return;}
+            if(k==Qt::Key_Up||k==Qt::Key_Down||k==Qt::Key_K){e->accept();lineCommand(k==Qt::Key_Up?"moveUp":k==Qt::Key_Down?"moveDown":"deleteLine");return;}
+        }
+        if(mods==(Qt::ControlModifier|Qt::AltModifier)&&(k==Qt::Key_Up||k==Qt::Key_Down)){e->accept();addVertical(k==Qt::Key_Down);return;}
+        if(mods==Qt::AltModifier&&k==Qt::Key_F3){e->accept();selectOccurrences();return;}
         if (completionPopup && completionPopup->isVisible() && (e->key() == Qt::Key_Return || e->key() == Qt::Key_Enter ||
                                                 e->key() == Qt::Key_Tab || e->key() == Qt::Key_Escape)) {
             e->ignore();
