@@ -1,5 +1,7 @@
 #pragma once
 #include <sys/stat.h>
+#include <malloc.h>
+#include <QCryptographicHash>
 // Compiled into the same binary as the desktop application. Tests are only
 // entered via explicit MYTED_* switches in an isolated state directory.
 class QtChecks final : public Window {
@@ -632,6 +634,91 @@ public:
                (target==1&&restored->textCursor().position()!=0))return false;
         }
         resumed.timer.stop();resumed.writePoll.stop();timer.stop();
+        return true;
+    }
+    bool graphTopologyPerf() {
+        // Fixed timestamps and identical public native history/graph calls
+        // make the fixture bit-comparable across C++ and Rust graph owners.
+        std::unique_ptr<void,decltype(&history_free)> model(history_new(),history_free);
+        QObject owner;
+        const int cursors[2]={0,0};
+        constexpr int revisions=10000;
+        constexpr auto stamp="2026-12-23T12:34:56Z";
+        auto record=[&](ushort ch,int pos){return history_record(model.get(),&ch,1,pos,pos<0?0:1,1,stamp,cursors,1);};
+        auto jump=[&](int index){
+            HistoryJump result{};
+            if(!history_jump(model.get(),index,cursors,1,nullptr,0,&result))return false;
+            take(result.state);return true;
+        };
+        if(!record('A',-1))return false;
+        for(int i=0;i<revisions;++i)if(!record(i%2?'A':'B',0))return false;
+        if(!jump(0)||!record('C',0)||!jump(revisions/2)||!record('D',0))return false;
+        history_saved(model.get());
+        HistoryGraph graph;
+        graph.resize(420,500);
+        graph.show();QApplication::processEvents();
+        const auto font=QFontDatabase::systemFont(QFontDatabase::FixedFont);
+        const auto colors=graph.palette();
+        auto allocated=[](){const auto m=mallinfo2();return quint64(m.uordblks)+quint64(m.hblkhd);};
+        auto sync=[&](){graph.sync(&owner,1,model.get(),font,colors,true);};
+        QElapsedTimer clock;const auto empty=allocated();clock.start();sync();QApplication::processEvents();
+        auto build=clock.nsecsElapsed()/1000;const auto populated=allocated();
+        const int last=revisions+2;
+        if(graph.count()!=size_t(last+1)||graph.activeRevision()!=last||graph.savedRevision()!=last||
+           graph.parentRow(0)!=-1||graph.parentRow(revisions+1)!=0||graph.parentRow(last)!=revisions/2||
+           graph.worldPoint(revisions+1).x()!=graph.worldPoint(0).x()+20||
+           graph.worldPoint(last).x()!=graph.worldPoint(0).x()+40||
+           graph.rowLabel(last)!=QString::number(last)+"   12:34:56  saved")return false;
+        for(int i=1;i<=revisions;++i)if(graph.parentRow(i)!=i-1||graph.worldPoint(i).x()!=graph.worldPoint(0).x())return false;
+        auto *bar=graph.verticalScrollBar();
+        const auto imports=graph.rowsImported(),refresh=graph.refreshCount(),paints=graph.paintCount();
+        auto noopBytes=allocated();clock.restart();for(int i=0;i<100000;++i)sync();
+        const auto noop=clock.nsecsElapsed()/1000;
+        QApplication::processEvents();const auto noopAfter=allocated();
+        if(graph.rowsImported()!=imports||graph.refreshCount()!=refresh||graph.paintCount()!=paints)return false;
+        QList<qint64> samples;samples.reserve(240);
+        quint64 crossing=0;
+        const auto scrollBefore=allocated();
+        for(int i=0;i<240;++i){
+            auto start=clock.nsecsElapsed();
+            graph.resize(230+(i%20)*12,500);
+            bar->setValue(int(qint64(bar->maximum())*(i*37%240)/239));
+            QApplication::processEvents();samples.append((clock.nsecsElapsed()-start)/1000);
+            if(graph.paintedRows()>graph.viewport()->height()/29+6)return false;
+            crossing+=graph.crossingEdges();
+        }
+        const auto scrollAfter=allocated();
+        if(!crossing||graph.rowsImported()!=imports||graph.refreshCount()!=refresh)return false;
+        // Capture exact viewport pixels outside the timed loop. Includes
+        // crossing edges, markers, saved/current labels and clipping.
+        QCryptographicHash pixels(QCryptographicHash::Sha256);
+        graph.resize(420,500);
+        for(int part:{0,1,2,3,4,5}){
+            bar->setValue(int(qint64(bar->maximum())*part/5));graph.viewport()->update();
+            QApplication::processEvents();
+            const auto image=graph.viewport()->grab().toImage().convertToFormat(QImage::Format_ARGB32);
+            for(int y=0;y<image.height();++y)pixels.addData(QByteArrayView(reinterpret_cast<const char*>(image.constScanLine(y)),image.width()*4));
+        }
+        if(!jump(revisions/2)||!record('E',0))return false;
+        sync();QApplication::processEvents();
+        if(graph.rowsImported()!=imports+1||graph.parentRow(last+1)!=revisions/2||
+           graph.savedRevision()!=last||graph.activeRevision()!=last+1||
+           graph.hit(graph.viewportPoint(last+1))!=last+1)return false;
+        if(!jump(0))return false;sync();QApplication::processEvents();
+        if(graph.rowsImported()!=imports+1||graph.activeRevision()!=0||graph.savedRevision()!=last)return false;
+        int activated=-1;graph.activate=[&](int i){activated=i;};
+        const auto at=graph.viewportPoint(0);
+        QMouseEvent click(QEvent::MouseButtonDblClick,at,at,Qt::LeftButton,Qt::LeftButton,Qt::NoModifier);
+        QApplication::sendEvent(graph.viewport(),&click);
+        if(activated!=0)return false;
+        graph.clear();QApplication::processEvents();const auto cleared=allocated();
+        if(graph.count()!=0||graph.activeRevision()!=-1||graph.savedRevision()!=-1||graph.hit(at)!=-1)return false;
+        std::sort(samples.begin(),samples.end());
+        fprintf(stderr,"Graph topology %d rows build=%lldus noops100k=%lldus scroll+resize p50/p95/max=%lld/%lld/%lldus crossing=%llu heap empty/populated/cleared=%llu/%llu/%llu noop=%llu/%llu scroll=%llu/%llu pixels=%s\n",
+            last+1,(long long)build,(long long)noop,(long long)samples[120],(long long)samples[228],(long long)samples.last(),
+            (unsigned long long)crossing,(unsigned long long)empty,(unsigned long long)populated,(unsigned long long)cleared,
+            (unsigned long long)noopBytes,(unsigned long long)noopAfter,(unsigned long long)scrollBefore,(unsigned long long)scrollAfter,
+            pixels.result().toHex().constData());
         return true;
     }
     bool historyPerfSmoke() {
@@ -1602,6 +1689,7 @@ static std::optional<int> runWindowChecks(QApplication &app) {
         return QtChecks().syntaxSmoke() ? 0 : 120;
     if(qEnvironmentVariableIsSet("MYTED_LITERAL_PERF"))return QtChecks().literalSearchPerfSmoke()?0:144;
     if(qEnvironmentVariableIsSet("MYTED_METADATA_SMOKE"))return QtChecks().metadataCheckpointSmoke()?0:143;
+    if(qEnvironmentVariableIsSet("MYTED_GRAPH_TOPOLOGY_PERF"))return QtChecks().graphTopologyPerf()?0:150;
     if(qEnvironmentVariableIsSet("MYTED_HISTORY_PERF_SMOKE"))return QtChecks().historyPerfSmoke()?0:142;
     if (qEnvironmentVariableIsSet("MYTED_HISTORY_SMOKE"))
         return QtChecks().historyGraphSmoke() ? 0 : 117;
