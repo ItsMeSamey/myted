@@ -367,7 +367,7 @@ public:
                 if(auto *frame=bar->findChild<QTimer*>("mytedScrollFrame"))frame->stop();
         }else{
             highlight->viewportAt(firstVisibleBlock().position());
-            if(changed){if(numbers)gutter->update();if(!extra.isEmpty())paintCursors(false);}
+            if(changed&&!extra.isEmpty())paintCursors(false);
         }
     }
     void showNumbers(bool enabled) {
