@@ -238,10 +238,10 @@ protected:
     }
     void paintEvent(QPaintEvent *e) override {
         QPlainTextEdit::paintEvent(e);
-        if (caretHold.isActive() && hasFocus() && !isReadOnly()) {
+        if (caretHold.isActive() && hasFocus() && !isReadOnly() && cursorWidth()>0) {
             QPainter p(viewport());
             auto r = cursorRect();
-            r.setWidth(qMax(1, cursorWidth()));
+            r.setWidth(cursorWidth());
             p.fillRect(r, palette().color(QPalette::Text));
         }
         if (extra.isEmpty())
@@ -458,7 +458,7 @@ public:
             if(retired_)return;
             updateActiveGutter();
             if(revealClippedCursor)revealClippedCursor();
-            if(visualExposed_){caretHold.start(qMax(500, QApplication::cursorFlashTime()));viewport()->update(cursorRect());}
+            if(visualExposed_&&cursorWidth()>0){caretHold.start(qMax(500, QApplication::cursorFlashTime()));viewport()->update(cursorRect());}
         });
         updateGutter();
         connect(this, &QPlainTextEdit::textChanged, this, [this] { if(!retired_)recordRevision(); });
