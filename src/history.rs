@@ -645,50 +645,19 @@ unsafe extern "C" fn history_export(h: &mut History, c: *const [i32; 2], n: usiz
     }
     super::output(serde_json::to_string(h).unwrap())
 }
-#[repr(C)]
-pub struct HistoryGraphState {
-    count: usize,
-    current: i32,
-    saved: i32,
-}
-#[repr(C)]
-pub struct HistoryGraphRow {
-    parent: i32,
-    time: [u8; 8],
-}
-#[unsafe(no_mangle)]
-extern "C" fn history_graph_state(h: &History) -> HistoryGraphState {
-    HistoryGraphState {
-        count: h.nodes.len(),
-        current: h.current,
-        saved: h.saved,
+impl History {
+    pub(crate) fn graph_state(&self) -> (usize, i32, i32) {
+        (self.nodes.len(), self.current, self.saved)
     }
-}
-#[unsafe(no_mangle)]
-unsafe extern "C" fn history_graph_rows(
-    h: &History,
-    start: usize,
-    out: *mut HistoryGraphRow,
-    capacity: usize,
-) -> usize {
-    if start >= h.nodes.len() || capacity == 0 {
-        return 0;
+    pub(crate) fn graph_rows(&self) -> impl ExactSizeIterator<Item = (i32, [u8; 8])> + '_ {
+        self.nodes.iter().map(|node| {
+            let mut time = [b' '; 8];
+            if let Some(bytes) = node.time.as_bytes().get(11..19) {
+                time.copy_from_slice(bytes);
+            }
+            (node.parent, time)
+        })
     }
-    let count = capacity.min(h.nodes.len() - start);
-    for (i, node) in h.nodes[start..start + count].iter().enumerate() {
-        let mut time = [b' '; 8];
-        let value = node.time.as_bytes();
-        if let Some(bytes) = value.get(11..19) {
-            time.copy_from_slice(bytes);
-        }
-        unsafe {
-            out.add(i).write(HistoryGraphRow {
-                parent: node.parent,
-                time,
-            });
-        }
-    }
-    count
 }
 #[repr(C)]
 struct HistoryJump {

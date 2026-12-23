@@ -163,6 +163,7 @@ mod tests {
 mod edit;
 
 mod history;
+mod history_graph;
 mod syntax;
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn syntax_highlight(
