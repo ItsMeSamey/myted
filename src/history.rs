@@ -418,6 +418,26 @@ impl History {
         cursors: Vec<[i32; 2]>,
     ) -> bool {
         let parent = self.current;
+        // The first full record is already the root snapshot. There is no
+        // previous text to diff or splice. Copy directly into retained UTF-16
+        // rather than allocate a full temporary inserted Delta as well.
+        if parent < 0 && pos < 0 && self.nodes.is_empty() && self.text.is_empty() {
+            self.text = data.to_vec();
+            self.retained_lossless = char::decode_utf16(data.iter().copied()).all(|c| c.is_ok());
+            self.current = 0;
+            self.saved = 0;
+            self.nodes.push(Revision {
+                parent,
+                preferred: -1,
+                text: pack(data),
+                time,
+                cursors,
+                offset: -1,
+                removed: 0,
+                replay: ReplayBudget::default(),
+            });
+            return true;
+        }
         let delta = if pos >= 0 {
             let start = pos as usize;
             let Some(end) = start.checked_add(removed) else {
@@ -814,6 +834,55 @@ mod branch_tests {
     }
     fn snapshots(h: &History) -> usize {
         h.nodes.iter().filter(|n| n.offset < 0).count()
+    }
+    #[test]
+    fn direct_root_matches_full_delta_and_lossy_reconstruction() {
+        for data in [vec![], vec![0], "a\n\r\u{2029}日😀".encode_utf16().collect(),
+                     vec![0xd800, 65, 0xdc00], vec![0xdc00, 0xd800]] {
+            let time = "2026-01-01T00:00:00.000".to_owned();
+            let cursors = vec![[0, 0], [data.len() as i32, data.len() as i32]];
+            let mut old = History::new();
+            let delta = diff(&old.text, &data);
+            old.retained_lossless = char::decode_utf16(delta.inserted.iter().copied()).all(|c| c.is_ok());
+            assert!(apply(&mut old.text, delta));
+            old.current = 0;
+            old.saved = 0;
+            old.nodes.push(Revision{
+                parent: -1, preferred: -1, text: pack(&old.text), time: time.clone(),
+                cursors: cursors.clone(), offset: -1, removed: 0, replay: ReplayBudget::default(),
+            });
+            let mut h = History::new();
+            assert!(!h.record(&data, 0, 0, data.len(), time.clone(), cursors.clone()));
+            assert!(h.record(&data, -1, 0, data.len(), time, cursors));
+            assert_eq!(h.text, data);
+            assert_eq!(h.retained_lossless, old.retained_lossless);
+            assert_eq!(serde_json::to_string(&h).unwrap(), serde_json::to_string(&old).unwrap());
+            assert_eq!(h.reconstruct(0), old.reconstruct(0));
+            assert_eq!(h.graph_state(), (1, 0, 0));
+            let at=h.text.len();
+            assert!(h.record_fixture(&[66], at as i32, 0, at+1));
+            h.jump(-2, vec![], None).unwrap();
+            assert_eq!(h.text, old.reconstruct(0).unwrap());
+            h.jump(-3, vec![], None).unwrap();
+            assert_eq!(h.reconstruct(1).unwrap(), h.text);
+        }
+    }
+    // Run alone in a fresh release test process. VmHWM is process-wide;
+    // fixture capacity, packed snapshot and retained data are identical.
+    #[test]
+    #[ignore = "isolated startup high-water benchmark"]
+    fn root_seed_peak_memory() {
+        let len = std::env::var("MYTED_SEED_UNITS").ok().and_then(|s|s.parse().ok()).unwrap_or(20_000_000usize);
+        let data:Vec<u16> = (0..len).map(|i| if i%50==49 {10} else {65+(i%23) as u16}).collect();
+        let start=std::time::Instant::now();
+        let mut h=History::new();
+        assert!(h.record_fixture(&data,-1,0,len));
+        let elapsed=start.elapsed();
+        let proc=std::fs::read_to_string("/proc/self/status").unwrap();
+        eprintln!("root_seed units={len} elapsed_us={} packed={} retained={} {}",
+            elapsed.as_micros(),h.nodes[0].text.len(),h.text.capacity()*2,
+            proc.lines().filter(|x|x.starts_with("VmHWM:")||x.starts_with("VmRSS:")).collect::<Vec<_>>().join(" "));
+        assert_eq!(h.text,data);
     }
     #[test]
     fn qt_import_and_invalid_nodes() {
