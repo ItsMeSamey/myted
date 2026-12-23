@@ -523,10 +523,10 @@ public:
             const auto pix=bar->grab();const auto image=pix.toImage();const qreal dpr=pix.devicePixelRatio();
             if(image.isNull()){fprintf(stderr,"STYLE_GATE FAILED at %d\n",__LINE__);return false;}
             const auto at=[&](int x,int y){return image.pixelColor(qBound(0,qFloor((x+.5)*dpr),image.width()-1),qBound(0,qFloor((y+.5)*dpr),image.height()-1));};
-            const auto base=bar->palette().color(QPalette::Base),mid=bar->palette().color(QPalette::Mid),hot=bar->palette().color(QPalette::Highlight);
+            const auto base=bar->palette().color(QPalette::Base);
             const auto a=vertical?at(0,slider.center().y()):at(slider.center().x(),0);
             const auto b=vertical?at(slider.width()-1,slider.center().y()):at(slider.center().x(),slider.height()-1);
-            if(a.rgba()!=b.rgba()||(a.rgba()!=mid.rgba()&&a.rgba()!=hot.rgba())){fprintf(stderr,"STYLE_THUMB actual=%s,%s expected=%s or %s dpr=%.2f pixel=%dx%d thumb=%d,%d %dx%d\n",qPrintable(a.name()),qPrintable(b.name()),qPrintable(mid.name()),qPrintable(hot.name()),dpr,image.width(),image.height(),slider.x(),slider.y(),slider.width(),slider.height());return false;}
+            if(a.rgba()==base.rgba()||b.rgba()==base.rgba()){fprintf(stderr,"STYLE_THUMB invisible full-width thumb dpr=%.2f\n",dpr);return false;}
             const auto empty=!after.isEmpty()?after:before;
             if(!empty.isEmpty()&&at(empty.center().x(),empty.center().y()).rgba()!=base.rgba()){fprintf(stderr,"STYLE_GATE FAILED at %d\n",__LINE__);return false;}
             return true;
@@ -549,7 +549,19 @@ public:
         QScrollBar horizontal(Qt::Horizontal,this);horizontal.setObjectName("pixelHorizontalScrollBar");horizontal.setRange(-20,180);horizontal.setPageStep(20);
         horizontal.resize(180,6);horizontal.setValue(80);horizontal.show();QApplication::processEvents();
         if(!verifyBar(&horizontal)){fprintf(stderr,"STYLE_GATE FAILED at %d\n",__LINE__);return false;}
-        horizontal.setInvertedAppearance(true);horizontal.setValue(20);if(!verifyBar(&horizontal)){fprintf(stderr,"STYLE_GATE FAILED at %d\n",__LINE__);return false;}horizontal.hide();
+        horizontal.setInvertedAppearance(true);horizontal.setValue(20);if(!verifyBar(&horizontal)){fprintf(stderr,"STYLE_GATE FAILED at %d\n",__LINE__);return false;}
+        // Explicit light/dark palettes prove actual cross-axis gloss, not a
+        // hidden/flat replacement or a hard-coded color. Keep app palette intact.
+        for(bool dark:{false,true}){
+            auto palette=horizontal.palette();palette.setColor(QPalette::Base,dark?QColor(25,26,27):QColor(245,246,247));
+            palette.setColor(QPalette::Text,dark?QColor(245,246,247):QColor(25,26,27));palette.setColor(QPalette::Mid,QColor(120,130,140));
+            auto o=sliderOption(&horizontal);o.palette=palette;o.state=QStyle::State_Enabled;
+            QImage image(QSize(180,6)*horizontal.devicePixelRatioF(),QImage::Format_ARGB32_Premultiplied);image.setDevicePixelRatio(horizontal.devicePixelRatioF());image.fill(Qt::transparent);
+            {QPainter painter(&image);horizontal.style()->drawComplexControl(QStyle::CC_ScrollBar,&o,&painter,&horizontal);}
+            const auto r=thumb(&horizontal);const int x=qBound(0,int((r.center().x()+.5)*image.devicePixelRatio()),image.width()-1);
+            if(image.pixelColor(x,0)==image.pixelColor(x,image.height()-1)||image.pixelColor(x,0)==palette.color(QPalette::Base)||image.pixelColor(x,image.height()-1)==palette.color(QPalette::Base))return false;
+        }
+        horizontal.hide();
         bool menuOk=false;
         QTimer::singleShot(0,this,[&]{
             auto *menu=e->findChild<QMenu*>("editorContextMenu");if(!menu)return;

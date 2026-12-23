@@ -760,6 +760,8 @@ public:
             return;
         }
         completionPopup=completer->popup();
+        completionPopup->verticalScrollBar()->setObjectName("completionScrollBar");
+        completionPopup->horizontalScrollBar()->setObjectName("completionScrollBar");
         auto r = cursorRect();
         r.setWidth(240);
         completer->complete(r);

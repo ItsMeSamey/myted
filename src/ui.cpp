@@ -1206,6 +1206,8 @@ public:
             dialog.setWindowTitle("Closed buffers");
             auto *layout = new QVBoxLayout(&dialog);
             auto *list = new QListWidget;
+            list->verticalScrollBar()->setObjectName("closedBuffersScrollBar");
+            list->horizontalScrollBar()->setObjectName("closedBuffersScrollBar");
             list->addItems(names);
             layout->addWidget(list);
             auto *open = new QPushButton("Reopen");

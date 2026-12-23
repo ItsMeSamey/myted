@@ -1,5 +1,6 @@
 #pragma once
 #include <QtWidgets>
+#include <cmath>
 
 // Match MyFM sharp menus while retaining the active platform style for
 // all other controls except the explicitly named slim editor/history bars.
@@ -16,9 +17,29 @@ class SharpMenuStyle final:public QProxyStyle{
   if(!qobject_cast<const QScrollBar*>(w))return false;
   const auto &name=w->objectName();
   return name==QLatin1String("pixelVerticalScrollBar")||name==QLatin1String("pixelHorizontalScrollBar")||
-         name==QLatin1String("historyVerticalScrollBar")||name==QLatin1String("historyHorizontalScrollBar");
+         name==QLatin1String("historyVerticalScrollBar")||name==QLatin1String("historyHorizontalScrollBar")||
+         name==QLatin1String("closedBuffersScrollBar")||name==QLatin1String("completionScrollBar");
  }
  static constexpr int barExtent=6,thumbMinimum=24;
+ static QColor mix(QColor a,QColor b,qreal t){
+  return QColor::fromRgbF(a.redF()+(b.redF()-a.redF())*t,a.greenF()+(b.greenF()-a.greenF())*t,a.blueF()+(b.blueF()-a.blueF())*t);
+ }
+ static qreal luminance(QColor c){
+  auto linear=[](qreal v){return v<=.04045?v/12.92:std::pow((v+.055)/1.055,2.4);};
+  return .2126*linear(c.redF())+.7152*linear(c.greenF())+.0722*linear(c.blueF());
+ }
+ static qreal contrast(QColor a,QColor b){auto x=luminance(a),y=luminance(b);return (qMax(x,y)+.05)/(qMin(x,y)+.05);}
+ static void glossyThumb(QPainter *p,const QRect &r,const QStyleOptionSlider &s,bool hot){
+  if(r.isEmpty())return;
+  const QColor base=s.palette.color(QPalette::Base),text=s.palette.color(QPalette::Text);
+  QColor thumb=s.palette.color(hot?QPalette::Highlight:QPalette::Mid);
+  if(contrast(thumb,base)<1.5)thumb=mix(thumb,text,.5);
+  if(contrast(thumb,base)<1.5)thumb=text;
+  const QColor glossy=mix(thumb,text,.22);
+  QLinearGradient g(r.topLeft(),s.orientation==Qt::Horizontal?QPointF(r.left(),r.y()+r.height()):QPointF(r.x()+r.width(),r.top()));
+  g.setColorAt(0,contrast(glossy,base)>=1.5?glossy:thumb);g.setColorAt(.45,thumb);g.setColorAt(1,thumb);
+  p->fillRect(r,g);
+ }
  static QRect barRect(const QStyleOptionSlider &s,SubControl control){
   const bool horizontal=s.orientation==Qt::Horizontal;
   const int length=horizontal?s.rect.width():s.rect.height();
@@ -65,7 +86,7 @@ public:
     p->fillRect(s->rect,s->palette.base());
     if(s->minimum<s->maximum){
      const bool hot=(s->activeSubControls&SC_ScrollBarSlider)&&(s->state&(State_MouseOver|State_Sunken));
-     p->fillRect(barRect(*s,SC_ScrollBarSlider),s->palette.brush(hot?QPalette::Highlight:QPalette::Mid));
+     glossyThumb(p,barRect(*s,SC_ScrollBarSlider),*s,hot);
     }
     return;
    }
