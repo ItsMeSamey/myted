@@ -40,12 +40,13 @@ int main(int argc,char **argv){
         return QIcon::fromTheme("edit-copy").pixmap(16,16).toImage().pixelColor(8,8);
     };
     if(!wait(a)||pixel().rgba()!=blue.rgba())return 4;
+    const auto roots=QIcon::themeSearchPaths();
     if(!set(b)||!wait(b)||pixel().rgba()!=green.rgba()){auto icon=QIcon::fromTheme("edit-copy");auto px=icon.pixmap(16,16);QImage raw(QDir(data).filePath("icons/"+b+"/16/actions/edit-copy.png"));fprintf(stderr,"theme=%s wanted=%s pixel=%s expected=%s palette=%d icon=%s pix=%dx%d raw=%s paths=%s\n",qPrintable(QIcon::themeName()),qPrintable(b),qPrintable(pixel().name()),qPrintable(green.name()),int(app.palette()==palette),qPrintable(icon.name()),px.width(),px.height(),qPrintable(raw.pixelColor(8,8).name()),qPrintable(QIcon::themeSearchPaths().join(":")));return 5;}
-    if(!set("../invalid")||!wait(native))return 6;
-    if(!QFile::remove(file)||!wait(native))return 7;
+    if(!set("../invalid")||!wait(native)||QIcon::themeSearchPaths()!=roots)return 6;
+    if(!QFile::remove(file)||!wait(native)||QIcon::themeSearchPaths()!=roots)return 7;
     QApplication::processEvents();
     if(!set(a)||!wait(a)||pixel().rgba()!=blue.rgba())return 8;
-    if(!QFile::remove(file)||!wait(native))return 9;
-    fprintf(stderr,"ICON_THEME PASS native fallback, atomic explicit changes, deletion/recreation, pixel and palette equality\n");
+    if(!QFile::remove(file)||!wait(native)||QIcon::themeSearchPaths()!=roots)return 9;
+    fprintf(stderr,"ICON_THEME PASS native fallback, atomic explicit changes, deletion/recreation, pixel, palette and search roots equality\n");
     return 0;
 }

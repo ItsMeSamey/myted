@@ -57,6 +57,10 @@ class IconThemeFollower final : public QObject {
         // ask Qt for its native theme again. Never override when it matches.
         if(overridden&&configured.name!=lastConfigured){
             QIcon::setThemeName(QString());overridden=false;
+            // Qt can drop its resource/custom icon roots when returning to
+            // the GTK platform name (observed on native Wayland). Preserve
+            // the roots already admitted by this application on fallback too.
+            if(roots!=QIcon::themeSearchPaths())QIcon::setThemeSearchPaths(roots);
         }
         lastConfigured=configured.name;
         if(!configured.name.isEmpty()&&QIcon::themeName()!=configured.name){
