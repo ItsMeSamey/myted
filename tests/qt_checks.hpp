@@ -277,6 +277,57 @@ public:
         return check.open(QIODevice::ReadOnly) && check.size() == 3LL * 1024 * 1024 * 1024 + 3 &&
                check.seek(at) && check.read(5) == "XYZaa";
     }
+    bool themeVisibilitySmoke() {
+        QTemporaryDir themeDir; if(!themeDir.isValid())return false;
+        const auto oldConfig=qgetenv("XDG_CONFIG_HOME");
+        qputenv("XDG_CONFIG_HOME",themeDir.path().toUtf8());
+        {
+            QSettings kde(themeDir.filePath("kdeglobals"),QSettings::IniFormat);
+            kde.setValue("Colors:Window/BackgroundNormal",QStringList{"49","54","59"});
+            kde.setValue("Colors:View/BackgroundNormal",QStringList{"35","38","41"});
+            kde.setValue("Colors:Window/ForegroundNormal",QStringList{"239","240","241"});
+            kde.setValue("Icons/Theme","breeze-dark");kde.sync();
+        }
+        prefs.dark=true;theme();qputenv("XDG_CONFIG_HOME",oldConfig);
+        show();add({},"let value = 42;\n","theme.rs");QApplication::processEvents();
+        auto *e=current().editor;e->setReadOnly(false);
+        if(qApp->palette().color(QPalette::Window)!=QColor(49,54,59)||
+           e->palette().color(QPalette::Base).lightness()>=qApp->palette().color(QPalette::Base).lightness()||
+           qApp->styleSheet().contains("QMenu")||qApp->styleSheet().contains("QScrollBar"))return false;
+        e->moveCursor(QTextCursor::End);e->insertPlainText("next");auto edited=e->toPlainText();
+        bool menuOk=false;QTimer::singleShot(0,this,[&]{
+            auto *menu=e->findChild<QMenu*>("editorContextMenu");if(!menu)return;
+            const auto actions=menu->actions();
+            menuOk=actions.size()==9&&actions[0]->text()=="Undo"&&actions[0]->isEnabled()&&
+                actions[1]->text()=="Redo"&&!actions[1]->isEnabled()&&actions.last()->text()=="Select all";
+            if(!qEnvironmentVariableIsEmpty("MYTED_THEME_SHOTS"))
+                menu->grab().save(QDir(qEnvironmentVariable("MYTED_THEME_SHOTS")).filePath("editor-native-menu.png"));
+            if(menuOk)actions[0]->trigger();menu->close();
+        });
+        QContextMenuEvent right(QContextMenuEvent::Mouse,QPoint(30,30),e->viewport()->mapToGlobal(QPoint(30,30)));
+        QApplication::sendEvent(e->viewport(),&right);
+        if(!menuOk||e->toPlainText()==edited)return false;QApplication::processEvents();
+        e->redo();if(e->toPlainText()!=edited)return false;
+        if(!qEnvironmentVariableIsEmpty("MYTED_THEME_SHOTS"))
+            grab().save(QDir(qEnvironmentVariable("MYTED_THEME_SHOTS")).filePath("editor-native-theme.png"));
+        hide();QApplication::processEvents();
+        e->moveCursor(QTextCursor::End);e->insertPlainText(" hidden");
+        const auto hidden=e->toPlainText();
+        if(!hidden.endsWith(" hidden")||!e->highlight->visualWorkPending()||e->highlight->visualTimerActive())return false;
+        QApplication::processEvents();e->undo();e->redo();
+        if(e->toPlainText()!=hidden||e->highlight->visualTimerActive())return false;
+        show();QApplication::processEvents();e->highlight->waitForHighlight();
+        if(e->toPlainText()!=hidden)return false;
+        // Withheld native frame does not repeatedly parse or format. A single
+        // new frame permits the latest document revision.
+        int requests=0;e->highlight->setFrameRequest([&]{++requests;return true;});
+        e->highlight->refresh();if(requests!=1||!e->highlight->visualWorkPending())return false;
+        QThread::msleep(20);QApplication::processEvents();
+        if(requests!=1||e->highlight->visualTimerActive())return false;
+        e->highlight->setFrameRequest({});e->highlight->frameAvailable();e->highlight->waitForHighlight();
+        fprintf(stderr,"Native theme/context history and hidden/frame-gated visual work PASS\n");
+        return true;
+    }
     bool pixelScrollSmoke() {
         show();add({},QString("a sample line with emoji 👨‍👩‍👧‍👦 and wrapped words ").repeated(10)+"\n"+QString("second physical paragraph\n").repeated(300),"pixel scroll");
         auto *e=current().editor;e->highlight->overrideLanguage="Plain Text";resize(620,460);QApplication::processEvents();
@@ -1728,6 +1779,7 @@ static std::optional<int> runWindowChecks(QApplication &app) {
         return QtChecks().syntaxSmoke() ? 0 : 120;
     if(qEnvironmentVariableIsSet("MYTED_LITERAL_PERF"))return QtChecks().literalSearchPerfSmoke()?0:144;
     if(qEnvironmentVariableIsSet("MYTED_METADATA_SMOKE"))return QtChecks().metadataCheckpointSmoke()?0:143;
+    if(qEnvironmentVariableIsSet("MYTED_THEME_VISIBILITY_SMOKE"))return QtChecks().themeVisibilitySmoke()?0:152;
     if(qEnvironmentVariableIsSet("MYTED_PIXEL_SCROLL_SMOKE"))return QtChecks().pixelScrollSmoke()?0:151;
     if(qEnvironmentVariableIsSet("MYTED_GRAPH_TOPOLOGY_PERF"))return QtChecks().graphTopologyPerf()?0:150;
     if(qEnvironmentVariableIsSet("MYTED_HISTORY_PERF_SMOKE"))return QtChecks().historyPerfSmoke()?0:142;

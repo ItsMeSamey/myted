@@ -1034,7 +1034,7 @@ public:
         auto refreshHistory=[this,historyDock,historyTree]{if(historyDock->isVisible()&&!docs.isEmpty())current().editor->showHistory(historyDock,historyTree);};
         connect(historyRefresh,&QTimer::timeout,this,[this,refreshHistory]{if(!isVisible()||isMinimized()||requestVisualFrame()){historyDeferred=true;return;}refreshHistory();});
         action(view,"Edit history",QKeySequence("Ctrl+Shift+H"),[historyDock]{historyDock->setVisible(!historyDock->isVisible());});
-        connect(historyDock,&QDockWidget::visibilityChanged,this,[this,refreshHistory,historyTree](bool visible){if(visible)refreshHistory();else{historyDeferred=false;historyRefresh->stop();historyTree->clear();}});
+        connect(historyDock,&QDockWidget::visibilityChanged,this,[this,refreshHistory,historyTree,historyDock](bool visible){if(visible)refreshHistory();else{historyRefresh->stop();if(historyDock->isHidden()){historyDeferred=false;historyTree->clear();}else historyDeferred=true;}});
         connect(stack,&QStackedWidget::currentChanged,this,[this,refreshHistory]{historyRefresh->stop();refreshHistory();});
         historyTree->activate=[this](int index){if(!docs.isEmpty())current().editor->jumpHistory(index);};
         auto *syntaxMenu = view->addMenu("Syntax");
