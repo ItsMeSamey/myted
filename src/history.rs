@@ -108,60 +108,9 @@ mod tests {
     }
 }
 
-use base64::prelude::*;
-use flate2::{Compression, read::ZlibEncoder};
+use crate::history_codec::{pack, unpack};
 use serde::{Deserialize, Serialize};
-use std::{ffi::c_char, io::Read};
-
-fn pack(text: &[u16]) -> String {
-    let bytes = String::from_utf16_lossy(text).into_bytes();
-    let mut data = (bytes.len() as u32).to_be_bytes().to_vec();
-    if !bytes.is_empty() {
-        ZlibEncoder::new(&bytes[..], Compression::fast())
-            .read_to_end(&mut data)
-            .unwrap();
-    }
-    BASE64_STANDARD.encode(data)
-}
-fn unpack(encoded: &str) -> Option<Vec<u16>> {
-    let data = BASE64_STANDARD.decode(encoded).ok()?;
-    let len = u32::from_be_bytes(data.get(..4)?.try_into().ok()?) as usize;
-    if len == 0 && data.len() == 4 {
-        return Some(vec![]);
-    }
-    if len > 512 * 1024 * 1024 {
-        return None;
-    }
-    let mut decoder = flate2::Decompress::new(true);
-    let mut bytes = Vec::new();
-    let mut chunk = [0; 16384];
-    loop {
-        let start = decoder.total_in() as usize;
-        let prev = decoder.total_out() as usize;
-        let status = decoder
-            .decompress(
-                &data[4 + start..],
-                &mut chunk,
-                flate2::FlushDecompress::None,
-            )
-            .ok()?;
-        let count = decoder.total_out() as usize - prev;
-        if prev + count > len {
-            return None;
-        }
-        bytes.extend_from_slice(&chunk[..count]);
-        if status == flate2::Status::StreamEnd {
-            break;
-        }
-        if count == 0 && decoder.total_in() as usize == start {
-            return None;
-        }
-    }
-    if bytes.len() != len || decoder.total_in() as usize + 4 != data.len() {
-        return None;
-    }
-    Some(std::str::from_utf8(&bytes).ok()?.encode_utf16().collect())
-}
+use std::ffi::c_char;
 fn absent() -> i32 {
     -1
 }
