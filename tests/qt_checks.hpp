@@ -1187,22 +1187,6 @@ public:
         }
         fprintf(stderr,"ROOT_SEED_SMOKE normalized root/edit/undo/branch/recovery PASS\n");return true;
     }
-    bool rootSeedPeak() {
-        const int rows=qEnvironmentVariableIntValue("MYTED_SEED_ROWS");
-        if(rows<1||rows>500000)return false;
-        QString input;input.reserve(rows*50);
-        const auto line=QString(49,'a')+'\n';
-        for(int i=0;i<rows;++i)input+=line;
-        Editor e;e.highlight->overrideLanguage="Plain Text";e.setLineWrapMode(QPlainTextEdit::NoWrap);
-        QElapsedTimer timer;timer.start();e.setPlainText(input);auto elapsed=timer.nsecsElapsed()/1000;
-        QFile stat("/proc/self/status");if(!stat.open(QIODevice::ReadOnly))return false;
-        const auto report=stat.readAll();QByteArray memory;
-        for(auto field:report.split('\n'))if(field.startsWith("VmHWM:")||field.startsWith("VmRSS:"))memory+=field+" ";
-        fprintf(stderr,"ROOT_SEED_PEAK rows=%d units=%lld us=%lld %s\n",rows,(long long)input.size(),(long long)elapsed,memory.constData());
-        size_t n=0;const auto *data=history_text(e.view().history,&n);
-        return n==size_t(input.size())&&std::memcmp(data,input.utf16(),n*sizeof(ushort))==0
-            &&e.historyJson()["nodes"].toArray().size()==1;
-    }
     bool historyPerfSmoke() {
         show();add({},"A","History perf");auto *e=current().editor;e->highlight->overrideLanguage="Plain Text";
         constexpr int revisions=10000;QTextCursor c(e->document());
@@ -2179,7 +2163,6 @@ static std::optional<int> runWindowChecks(QApplication &app) {
     if(qEnvironmentVariableIsSet("MYTED_PIXEL_SCROLL_SMOKE"))return QtChecks().pixelScrollSmoke()?0:151;
     if(qEnvironmentVariableIsSet("MYTED_GRAPH_TOPOLOGY_PERF"))return QtChecks().graphTopologyPerf()?0:150;
     if(qEnvironmentVariableIsSet("MYTED_ROOT_SEED_SMOKE"))return QtChecks().rootSeedSmoke()?0:156;
-    if(qEnvironmentVariableIsSet("MYTED_SEED_ROWS"))return QtChecks().rootSeedPeak()?0:157;
     if(qEnvironmentVariableIsSet("MYTED_HISTORY_PERF_SMOKE"))return QtChecks().historyPerfSmoke()?0:142;
     if (qEnvironmentVariableIsSet("MYTED_HISTORY_SMOKE"))
         return QtChecks().historyGraphSmoke() ? 0 : 117;

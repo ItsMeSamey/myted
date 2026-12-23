@@ -867,23 +867,6 @@ mod branch_tests {
             assert_eq!(h.reconstruct(1).unwrap(), h.text);
         }
     }
-    // Run alone in a fresh release test process. VmHWM is process-wide;
-    // fixture capacity, packed snapshot and retained data are identical.
-    #[test]
-    #[ignore = "isolated startup high-water benchmark"]
-    fn root_seed_peak_memory() {
-        let len = std::env::var("MYTED_SEED_UNITS").ok().and_then(|s|s.parse().ok()).unwrap_or(20_000_000usize);
-        let data:Vec<u16> = (0..len).map(|i| if i%50==49 {10} else {65+(i%23) as u16}).collect();
-        let start=std::time::Instant::now();
-        let mut h=History::new();
-        assert!(h.record_fixture(&data,-1,0,len));
-        let elapsed=start.elapsed();
-        let proc=std::fs::read_to_string("/proc/self/status").unwrap();
-        eprintln!("root_seed units={len} elapsed_us={} packed={} retained={} {}",
-            elapsed.as_micros(),h.nodes[0].text.len(),h.text.capacity()*2,
-            proc.lines().filter(|x|x.starts_with("VmHWM:")||x.starts_with("VmRSS:")).collect::<Vec<_>>().join(" "));
-        assert_eq!(h.text,data);
-    }
     #[test]
     fn qt_import_and_invalid_nodes() {
         let mut tree = json!({"current":0,"saved":0,"nodes":[{"parent":-1,"preferred":-1,"text":"AAAAB3gBCyxR+DB/RgMADOMDjQ==","time":"2025-01-01T12:00:00.000","cursors":[[0,5]]}]});
