@@ -1,6 +1,7 @@
 #pragma once
 #include <sys/stat.h>
 #include <malloc.h>
+#include <cstring>
 #include <QCryptographicHash>
 // Compiled into the same binary as the desktop application. Tests are only
 // entered via explicit MYTED_* switches in an isolated state directory.
@@ -1163,7 +1164,7 @@ public:
         auto raw=[](const Editor &ed){auto v=ed.document()->toRawText();v.replace(QChar::ParagraphSeparator,'\n');return v;};
         auto equalHistory=[&](Editor &ed,const QString &expected){
             size_t n=0;const auto *data=history_text(ed.view().history,&n);
-            return n==size_t(expected.size())&&(n==0||memcmp(data,expected.utf16(),n*sizeof(ushort))==0);
+            return n==size_t(expected.size())&&(n==0||std::memcmp(data,expected.utf16(),n*sizeof(ushort))==0);
         };
         for(const auto &input:cases){
             e.setPlainText(input);
@@ -1199,7 +1200,7 @@ public:
         for(auto field:report.split('\n'))if(field.startsWith("VmHWM:")||field.startsWith("VmRSS:"))memory+=field+" ";
         fprintf(stderr,"ROOT_SEED_PEAK rows=%d units=%lld us=%lld %s\n",rows,(long long)input.size(),(long long)elapsed,memory.constData());
         size_t n=0;const auto *data=history_text(e.view().history,&n);
-        return n==size_t(input.size())&&memcmp(data,input.utf16(),n*sizeof(ushort))==0
+        return n==size_t(input.size())&&std::memcmp(data,input.utf16(),n*sizeof(ushort))==0
             &&e.historyJson()["nodes"].toArray().size()==1;
     }
     bool historyPerfSmoke() {
