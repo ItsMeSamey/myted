@@ -212,6 +212,8 @@ class Editor : public QPlainTextEdit {
 
 protected:
     bool eventFilter(QObject *o, QEvent *e) override {
+        if(isWindow()&&o==windowHandle()&&e->type()==QEvent::Expose)
+            setVisualExposure(windowHandle()->isExposed());
         if (o == gutter && e->type() == QEvent::Paint) {
             drawGutter(static_cast<QPaintEvent *>(e)->rect());
             return true;
@@ -219,7 +221,11 @@ protected:
         return QPlainTextEdit::eventFilter(o, e);
     }
     void showEvent(QShowEvent *event) override {
-        QPlainTextEdit::showEvent(event);setVisualExposure(true);
+        QPlainTextEdit::showEvent(event);
+        // Standalone Editor instances (embedding/tests) own their QWindow;
+        // production tabs are exposed by the containing Window's filter.
+        if(isWindow()&&windowHandle())windowHandle()->installEventFilter(this);
+        setVisualExposure(true);
     }
     void hideEvent(QHideEvent *event) override {
         setVisualExposure(false);QPlainTextEdit::hideEvent(event);
