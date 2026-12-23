@@ -102,6 +102,67 @@ public:
         fprintf(stderr,"MENU_NAV PASS five concise groups, Alt, buffer wrap, scoped edit keys, contextual mapped page actions\n");
         return true;
     }
+    bool layoutEdgeSmoke() {
+        add({},QStringLiteral("one two three\n").repeated(300),QStringLiteral("A long scratch buffer — name"),false);
+        show();QApplication::processEvents();
+        auto *editor=current().editor;
+        for(int i=0;i<60;++i){auto cursor=editor->textCursor();cursor.movePosition(QTextCursor::End);cursor.insertText(QStringLiteral("x"));editor->setTextCursor(cursor);QApplication::processEvents();}
+        findReplace(true);
+        // Empty pattern makes these layout checks independent of asynchronous
+        // search throughput. Every real widget must retain accessible bounds.
+        findField->clear();replaceField->setText("replacement");
+        int failed=0;
+        auto check=[&](bool ok,const char *what,QSize requested){
+            fprintf(stderr,"LAYOUT_EDGE %s %dx%d actual=%dx%d %s\n",ok?"PASS":"FAIL",
+                    requested.width(),requested.height(),width(),height(),what);failed+=!ok;
+        };
+        auto settle=[](){for(int i=0;i<3;++i)QApplication::processEvents();};
+        auto inside=[](QWidget *w,QWidget *parent){
+            const QRect bounds(w->mapTo(parent,QPoint()),w->size());
+            return parent->rect().contains(bounds)&&w->width()>=w->minimumSizeHint().width()&&w->height()>=w->minimumSizeHint().height();
+        };
+        auto verifySearch=[&](QSize requested){
+            QList<QWidget*> controls;
+            for(auto *w:searchPanel->findChildren<QWidget*>())
+                if(w->isVisible()&&(qobject_cast<QCheckBox*>(w)||qobject_cast<QPushButton*>(w)||qobject_cast<QLineEdit*>(w)))
+                    controls.append(w);
+            bool fit=controls.size()>=10;
+            for(int i=0;i<controls.size();++i){
+                auto *a=controls[i];fit&=inside(a,searchPanel);
+                const QRect r(a->mapTo(searchPanel,QPoint()),a->size());
+                for(int j=i+1;j<controls.size();++j){
+                    auto *b=controls[j];fit&=!r.intersects(QRect(b->mapTo(searchPanel,QPoint()),b->size()));
+                }
+            }
+            check(fit,"all find/replace controls fit without overlap",requested);
+            check(inside(searchPanel,centralWidget())&&editor->scrollHost->height()>0,"editor and find panel within window",requested);
+        };
+        for(const QSize requested:{QSize(900,650),QSize(360,540),QSize(360,950),QSize(1200,240),QSize(600,650),QSize(360,540),QSize(900,650)}){
+            resize(requested);settle();
+            check(width()<=requested.width()+2&&height()<=requested.height()+2,"find bar does not impose desktop-width window",requested);
+            verifySearch(requested);
+        }
+        historyPanel->show();settle();
+        auto *graph=historyGraph;
+        for(const QSize requested:{QSize(640,500),QSize(1250,240),QSize(500,850),QSize(900,650),QSize(540,420)}){
+            resize(requested);resizeDocks({historyPanel},{requested.width()/2},Qt::Horizontal);settle();
+            check(width()<=requested.width()+2&&height()<=requested.height()+2,"dock and editor narrow/short geometry",requested);
+            verifySearch(requested);
+            auto *v=graph->verticalScrollBar(),*h=graph->horizontalScrollBar();
+            check(graph->viewport()->width()>0&&graph->viewport()->height()>0&&v->pageStep()==graph->viewport()->height()&&h->pageStep()==graph->viewport()->width(),"graph scrollbar page and viewport agreement",requested);
+            v->setValue(v->maximum());h->setValue(h->maximum());settle();
+            const int last=int(graph->count())-1;
+            if(last>=0){const QPointF pt=graph->viewportPoint(last);check(pt.y()>=0&&pt.y()<graph->viewport()->height(),"last revision visible at scroll maximum",requested);}
+        }
+        historyPanel->hide();closeSearch();resize(900,650);settle();
+        notify(QStringLiteral("A deliberately long notification that must stay in the window when it is resized, without changing its text or creating new notifications."),60000);
+        settle();resize(340,500);settle();
+        check(notice->isVisible()&&rect().contains(notice->geometry()),"notice remains in bounds after resize",QSize(340,500));
+        noticeTimer.stop();notice->hide();
+        resize(900,650);settle();
+        check(editor->toPlainText().endsWith(QString(60,'x')),"document unchanged by repeated layout changes",QSize(900,650));
+        return failed==0;
+    }
     bool tabLifetimeSmoke() {
         show(); activateWindow(); QApplication::processEvents();
         int failures=0;
@@ -2019,6 +2080,7 @@ static bool checkpointExtraPerf() {
 }
 static std::optional<int> runWindowChecks(QApplication &app) {
     if(qEnvironmentVariableIsSet("MYTED_MENU_NAVIGATION_SMOKE"))return QtChecks().menuNavigationSmoke()?0:156;
+    if(qEnvironmentVariableIsSet("MYTED_LAYOUT_EDGE_SMOKE"))return QtChecks().layoutEdgeSmoke()?0:154;
     if(qEnvironmentVariableIsSet("MYTED_SLIM_STYLE_SMOKE"))return QtChecks().slimStyleSmoke()?0:155;
     if(qEnvironmentVariableIsSet("MYTED_TAB_LIFETIME_SMOKE"))return QtChecks().tabLifetimeSmoke()?0:147;
     if (qEnvironmentVariableIsSet("MYTED_RECOVERY_WRITE_PERF"))

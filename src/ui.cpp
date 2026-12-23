@@ -23,6 +23,73 @@ protected:
             QMenuBar::mouseDoubleClickEvent(e);
     }
 };
+// Greedy wrapping for the finite search controls. Widget identity, tab
+// order and native size hints remain unchanged; resizing never reparents or
+// recreates controls. A line edit expands into its row's unused width.
+class SearchFlow final : public QLayout {
+    QList<QLayoutItem*> items;
+    int preferredWidth(QLayoutItem *item) const {
+        const int minimum=item->minimumSize().width();
+        if(qobject_cast<QLineEdit*>(item->widget()))return qMax(minimum,80);
+        return qMax(minimum,item->sizeHint().width());
+    }
+    int arrange(const QRect &rect,bool place) const {
+        const QMargins m=contentsMargins();
+        const int available=qMax(0,rect.width()-m.left()-m.right());
+        int y=rect.y()+m.top(),first=0;
+        bool rows=false;
+        while(first<items.size()){
+            if(items[first]->isEmpty()){++first;continue;}
+            int end=first,used=0,height=0,stretch=-1;
+            for(;end<items.size();++end){
+                auto *item=items[end];if(item->isEmpty())continue;
+                const int width=preferredWidth(item);
+                const int gap=used?spacing():0;
+                if(used && used+gap+width>available)break;
+                used+=gap+width;
+                height=qMax(height,qMax(item->minimumSize().height(),item->sizeHint().height()));
+                if(qobject_cast<QLineEdit*>(item->widget()))stretch=end;
+            }
+            if(rows)y+=spacing();
+            if(place){
+                int x=rect.x()+m.left();
+                const int extra=qMax(0,available-used);
+                for(int i=first;i<end;++i){
+                    auto *item=items[i];if(item->isEmpty())continue;
+                    const int w=qMin(available,preferredWidth(item)+(i==stretch?extra:0));
+                    const int h=qMin(height,qMax(item->minimumSize().height(),item->sizeHint().height()));
+                    item->setGeometry(QRect(x,y+(height-h)/2,w,h));x+=w+spacing();
+                }
+            }
+            y+=height;rows=true;first=end;
+        }
+        return y-rect.y()+m.bottom();
+    }
+public:
+    explicit SearchFlow(QWidget *parent=nullptr):QLayout(parent){setContentsMargins(0,0,0,0);setSpacing(4);}
+    ~SearchFlow()override{while(auto *item=takeAt(0))delete item;}
+    void addItem(QLayoutItem *item)override{items.append(item);invalidate();}
+    int count()const override{return items.size();}
+    QLayoutItem *itemAt(int i)const override{return items.value(i);}
+    QLayoutItem *takeAt(int i)override{return i>=0&&i<items.size()?items.takeAt(i):nullptr;}
+    Qt::Orientations expandingDirections()const override{return Qt::Horizontal;}
+    bool hasHeightForWidth()const override{return true;}
+    int heightForWidth(int width)const override{return arrange(QRect(0,0,width,0),false);}
+    QSize minimumSize()const override{
+        QSize size(0,0);
+        for(auto *item:items)if(!item->isEmpty())size=size.expandedTo(item->minimumSize());
+        const auto m=contentsMargins();return size+QSize(m.left()+m.right(),m.top()+m.bottom());
+    }
+    QSize sizeHint()const override{
+        QSize size(0,0);int count=0;
+        for(auto *item:items)if(!item->isEmpty()){
+            size.rwidth()+=preferredWidth(item)+(count++?spacing():0);
+            size.rheight()=qMax(size.height(),qMax(item->minimumSize().height(),item->sizeHint().height()));
+        }
+        const auto m=contentsMargins();return size+QSize(m.left()+m.right(),m.top()+m.bottom());
+    }
+    void setGeometry(const QRect &rect)override{QLayout::setGeometry(rect);arrange(rect,true);}
+};
 // A scratch rename field belongs to its original Editor, even though Qt
 // parents the overlay to the tab bar. QPointer prevents address-reuse ABA.
 class ScratchRename final : public QLineEdit {
@@ -56,16 +123,27 @@ class Window : public QMainWindow {
     QAction *pageEditAction=nullptr,*pageNextAction=nullptr,*pagePreviousAction=nullptr,*pageOffsetAction=nullptr;
     QLabel *notice = new QLabel(this);
     QTimer noticeTimer;
+    void layoutNotice() {
+        const int margin=qMin(12,qMax(0,width()/4));
+        const int available=qMax(1,width()-2*margin);
+        notice->setMaximumWidth(qMin(available,480));
+        notice->adjustSize();
+        const int y=qBound(0,stack->mapTo(this,QPoint(0,8)).y(),
+                          qMax(0,height()-notice->height()));
+        notice->move(qMax(0,width()-notice->width()-margin),y);
+    }
     void notify(QString text, int duration = 6000) {
         notice->setText(text);
         noticeTimer.start(duration);
         QTimer::singleShot(0, this, [this] {
-            notice->setMaximumWidth(qMax(120, qMin(width() - 24, 480)));
-            notice->adjustSize();
-            notice->move(width() - notice->width() - 12, stack->mapTo(this, QPoint(0, 8)).y());
+            layoutNotice();
             notice->show();
             notice->raise();
         });
+    }
+    void resizeEvent(QResizeEvent *event)override {
+        QMainWindow::resizeEvent(event);
+        if(!notice->isHidden())layoutNotice();
     }
     void documentInfo() {
         auto &d = current();
@@ -708,12 +786,10 @@ class Window : public QMainWindow {
         auto *outer = new QVBoxLayout(searchPanel);
         outer->setContentsMargins(6, 4, 6, 4);
         outer->setSpacing(3);
-        auto *row = new QHBoxLayout;
-        row->setSpacing(4);
+        auto *row = new SearchFlow;
         outer->addLayout(row);
-        auto button = [this](QHBoxLayout *r, QString name, auto fn) {
+        auto button = [this](QLayout *r, QString name, auto fn) {
             auto *b = new QPushButton(name);
-            b->setFixedHeight(25);
             r->addWidget(b);
             connect(b, &QPushButton::clicked, this, fn);
             return b;
@@ -728,7 +804,7 @@ class Window : public QMainWindow {
             row->addWidget(box);
         findField = new QLineEdit;
         findField->setPlaceholderText("Find");
-        row->addWidget(findField, 1);
+        row->addWidget(findField);
         auto navigate = [this](bool backwards) {
             syncSearch();
             if (!lastFind.isEmpty())
@@ -750,13 +826,11 @@ class Window : public QMainWindow {
         });
         button(row, "×", [this] { closeSearch(); });
         replaceRow = new QWidget;
-        auto *r = new QHBoxLayout(replaceRow);
-        r->setContentsMargins(0, 0, 0, 0);
-        r->setSpacing(4);
+        auto *r = new SearchFlow(replaceRow);
         outer->addWidget(replaceRow);
         replaceField = new QLineEdit;
         replaceField->setPlaceholderText("Replace");
-        r->addWidget(replaceField, 1);
+        r->addWidget(replaceField);
         button(r, "Replace", [this] {
             syncSearch();
             auto *e = current().editor;
