@@ -833,64 +833,95 @@ mod branch_tests {
     }
     #[test]
     fn validated_current_final_snapshot_reuses_exact_reconstruction() {
-        // Historical tree may contain full checkpoint revisions on branches.
+        // Historical trees may contain full checkpoint revisions on branches.
         // Validate all payloads and cursor ranges even when the active one is
         // a complete snapshot.
-        let mut h=History::new();
-        let root="root 日😀\n".encode_utf16().collect::<Vec<_>>();
-        assert!(h.record_fixture(&root,-1,0,root.len()));
-        let next="branch 😀\n".encode_utf16().collect::<Vec<_>>();
-        h.nodes.push(Revision{parent:0,preferred:-1,text:pack(&next),time:String::new(),
-            cursors:vec![[0,next.len() as i32]],offset:-1,removed:0,replay:ReplayBudget::default()});
-        h.nodes[0].preferred=1;h.current=1;h.saved=1;
-        let json=serde_json::to_string(&h).unwrap();
-        let loaded=History::validated(&json).unwrap();
-        assert_eq!(loaded.text,next);
-        assert_eq!(loaded.reconstruct(1).unwrap(),loaded.text);
-        assert_eq!(loaded.graph_state(),(2,1,1));
+        let mut h = History::new();
+        let root = "root 日😀\n".encode_utf16().collect::<Vec<_>>();
+        assert!(h.record_fixture(&root, -1, 0, root.len()));
+        let next = "branch 😀\n".encode_utf16().collect::<Vec<_>>();
+        h.nodes.push(Revision {
+            parent: 0,
+            preferred: -1,
+            text: pack(&next),
+            time: String::new(),
+            cursors: vec![[0, next.len() as i32]],
+            offset: -1,
+            removed: 0,
+            replay: ReplayBudget::default(),
+        });
+        h.nodes[0].preferred = 1;
+        h.current = 1;
+        h.saved = 1;
+        let json = serde_json::to_string(&h).unwrap();
+        let loaded = History::validated(&json).unwrap();
+        assert_eq!(loaded.text, next);
+        assert_eq!(loaded.reconstruct(1).unwrap(), loaded.text);
+        assert_eq!(loaded.graph_state(), (2, 1, 1));
+        assert!(History::load(&json, &next).is_some());
+        assert!(History::load(&json, &root).is_none());
         // Earlier current full snapshot and current delta retain old replay.
-        h.current=0;
-        assert_eq!(History::validated(&serde_json::to_string(&h).unwrap()).unwrap().text,root);
-        h.current=1;h.text=next.clone();
-        assert!(h.record_fixture(&[65],next.len() as i32,0,next.len()+1));
-        let loaded=History::validated(&serde_json::to_string(&h).unwrap()).unwrap();
-        assert_eq!(loaded.text,h.text);assert_eq!(loaded.reconstruct(2).unwrap(),loaded.text);
-        h.current=1;
-        h.nodes[2].text="bad base64".into();
+        h.current = 0;
+        assert_eq!(History::validated(&serde_json::to_string(&h).unwrap()).unwrap().text, root);
+        h.current = 1;
+        h.text = next.clone();
+        assert!(h.record_fixture(&[65], next.len() as i32, 0, next.len() + 1));
+        let loaded = History::validated(&serde_json::to_string(&h).unwrap()).unwrap();
+        assert_eq!(loaded.text, h.text);
+        assert_eq!(loaded.reconstruct(2).unwrap(), loaded.text);
+        h.current = 1;
+        h.nodes[2].text = "bad base64".into();
         assert!(History::validated(&serde_json::to_string(&h).unwrap()).is_none());
-        h.nodes.pop();h.nodes[1].preferred=-1;
-        h.nodes[0].text="bad base64".into();
+        h.nodes.pop();
+        h.nodes[1].preferred = -1;
+        h.nodes[0].text = "bad base64".into();
         assert!(History::validated(&serde_json::to_string(&h).unwrap()).is_none());
-        h.nodes[0].text=pack(&root);
-        h.nodes[1].cursors=vec![[0,next.len() as i32+1]];
+        h.nodes[0].text = pack(&root);
+        h.nodes[1].cursors = vec![[0, next.len() as i32 + 1]];
         assert!(History::validated(&serde_json::to_string(&h).unwrap()).is_none());
     }
     #[test]
-    #[ignore = "matched validation decode benchmark"]
-    fn benchmark_final_snapshot_reuse() {
-        let n=std::env::var("MYTED_LOAD_UNITS").ok().and_then(|s|s.parse::<usize>().ok()).unwrap_or(20_000_000);
-        let mut h=History::new();
-        let mut seed=19317u32;
-        let data=(0..n).map(|i|{
-            seed^=seed<<13;seed^=seed>>17;seed^=seed<<5;
-            if i%65==64 {10} else {33+(seed%90) as u16}
-        }).collect::<Vec<_>>();
-        assert!(h.record_fixture(&data,-1,0,n));
-        let json=serde_json::to_string(&h).unwrap();
-        drop(h);
-        for legacy in [true,false,false,true] {
-            let start=std::time::Instant::now();
-            let mut loaded=History::validated(std::hint::black_box(&json)).unwrap();
-            if legacy {
-                // Previous validation dropped this exact decoded Vec before
-                // independently reconstructing the current final snapshot.
-                drop(std::mem::take(&mut loaded.text));
-                loaded.text=loaded.reconstruct(loaded.current as usize).unwrap();
-            }
-            eprintln!("final_snapshot {} units={n} payload={} validation_us={}",
-                if legacy {"legacy"} else {"reuse"},json.len(),start.elapsed().as_micros());
-            assert_eq!(loaded.text,data);
+    fn validated_final_snapshot_rejects_bad_metadata_and_payload() {
+        let mut h = History::new();
+        assert!(h.record_fixture(&[], -1, 0, 0));
+        let empty = serde_json::to_string(&h).unwrap();
+        assert!(History::validated(&empty).unwrap().text.is_empty());
+        let root = "a😀日\n".encode_utf16().collect::<Vec<_>>();
+        h.nodes[0].text = pack(&root);
+        let json = serde_json::to_value(&h).unwrap();
+        let node = json["nodes"][0].clone();
+        // Root and preferred links, saved/current, negative/out-of-range
+        // cursors, incomplete zlib, trailing bytes, and invalid UTF-8 must
+        // retain the exact rejection behavior of the old validator.
+        for (key, value) in [
+            ("parent", json!(0)), ("offset", json!(-2)),
+            ("preferred", json!(0)), ("cursors", json!([[-1, 0]])),
+            ("cursors", json!([[0, root.len() + 1]])),
+        ] {
+            let mut bad = json.clone();
+            bad["nodes"][0][key] = value;
+            assert!(History::validated(&bad.to_string()).is_none(), "{key}");
         }
+        for key in ["saved", "current"] {
+            let mut bad = json.clone();
+            bad[key] = json!(1);
+            assert!(History::validated(&bad.to_string()).is_none(), "{key}");
+        }
+        let mut compressed = BASE64_STANDARD.decode(node["text"].as_str().unwrap()).unwrap();
+        compressed.push(0);
+        let mut bad = json.clone();
+        bad["nodes"][0]["text"] = json!(BASE64_STANDARD.encode(&compressed));
+        assert!(History::validated(&bad.to_string()).is_none());
+        compressed.truncate(5);
+        bad["nodes"][0]["text"] = json!(BASE64_STANDARD.encode(&compressed));
+        assert!(History::validated(&bad.to_string()).is_none());
+        let mut invalid_utf8 = 1_u32.to_be_bytes().to_vec();
+        ZlibEncoder::new(&[0xff][..], Compression::fast())
+            .read_to_end(&mut invalid_utf8).unwrap();
+        bad["nodes"][0]["text"] = json!(BASE64_STANDARD.encode(invalid_utf8));
+        assert!(History::validated(&bad.to_string()).is_none());
+        bad["nodes"][0]["text"] = json!(BASE64_STANDARD.encode([0x20, 0x00, 0x00, 0x01]));
+        assert!(History::validated(&bad.to_string()).is_none());
     }
     #[test]
     fn qt_import_and_invalid_nodes() {
