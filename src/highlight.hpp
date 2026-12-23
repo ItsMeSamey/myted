@@ -91,7 +91,7 @@ public:
                 formatGeneration = generation;
                 nextBlock = coveredStart;
                 formatSlice();
-            } else if (!timer.isActive())
+            } else if (doc && !timer.isActive())
                 timer.start(0);
         });
         timer.start(180);
@@ -106,8 +106,14 @@ public:
         coveredStart = coveredEnd = -1;
         spans.clear();
     }
+    void retire() {
+        setDocument(nullptr);
+        timer.stop();
+    }
     void watchDocument(QTextDocument *d) {
-        connect(d, &QTextDocument::contentsChange, this, [this](int, int removed, int added) {
+        const QPointer<QTextDocument> owner(d);
+        connect(d, &QTextDocument::contentsChange, this, [this,owner](int, int removed, int added) {
+            if(!owner||doc!=owner)return;
             if (removed || added) {
                 ++generation;
                 formatting.stop();

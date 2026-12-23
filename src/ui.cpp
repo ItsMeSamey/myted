@@ -21,6 +21,15 @@ protected:
             QMenuBar::mouseDoubleClickEvent(e);
     }
 };
+// A scratch rename field belongs to its original Editor, even though Qt
+// parents the overlay to the tab bar. QPointer prevents address-reuse ABA.
+class ScratchRename final : public QLineEdit {
+    QPointer<Editor> owner;
+public:
+    ScratchRename(Editor *editor,const QString &text,QWidget *parent)
+        :QLineEdit(text,parent),owner(editor){}
+    bool retired() const{return !owner||!owner->ownsRenameField(this);}
+};
 class Window : public QMainWindow {
     friend class QtChecks;
     QStackedWidget *stack = new QStackedWidget;
@@ -187,14 +196,16 @@ class Window : public QMainWindow {
                         .toJson(QJsonDocument::Compact);
         name = object(workspace_add(model.get(), meta.constData()))["name"].toString();
         auto *e = new Editor;
-        e->fileDrop = [this](const QList<QUrl> &urls) {
+        const QPointer<Editor> owner(e);
+        e->fileDrop = [this,owner](const QList<QUrl> &urls) {
+            if(!owner||owner->retired())return;
             for (auto url : urls)
                 if (url.isLocalFile() && QFileInfo(url.toLocalFile()).isFile())
                     openPath(url.toLocalFile());
         };
         e->highlight->path = path.isEmpty() ? name : path;
         e->highlight->dark = prefs.dark;
-        e->cursorCountChanged = [this] { schedule(true); };
+        e->cursorCountChanged = [this,owner] { if(owner&&!owner->retired())schedule(true); };
         e->setLineWrapMode(prefs.wrap && text.size() <= 8 * 1024 * 1024 ? QPlainTextEdit::WidgetWidth
                                                                         : QPlainTextEdit::NoWrap);
         e->setPlainText(text);
@@ -213,17 +224,19 @@ class Window : public QMainWindow {
             tabs->addTab(name);
         }
         stack->setCurrentWidget(e);
-        e->historyChanged=[this,e]{if(historyPanel&&historyPanel->isVisible()&&!docs.isEmpty()&&current().editor==e&&!historyRefresh->isActive())historyRefresh->start(16);};
-        connect(e, &QPlainTextEdit::textChanged, this, [this] {
+        e->historyChanged=[this,owner]{if(owner&&!owner->retired()&&historyPanel&&historyPanel->isVisible()&&!docs.isEmpty()&&current().editor==owner&&!historyRefresh->isActive())historyRefresh->start(16);};
+        connect(e, &QPlainTextEdit::textChanged, this, [this,owner] {
+            if(!owner||owner->retired())return;
             if (searchPanel->isVisible())
                 scheduleCount();
             schedule();
         });
-        connect(e, &QPlainTextEdit::modificationChanged, this, [this] {
+        connect(e, &QPlainTextEdit::modificationChanged, this, [this,owner] {
+            if(!owner||owner->retired())return;
             updateUi();
             schedule();
         });
-        connect(e, &QPlainTextEdit::cursorPositionChanged, this, [this] { schedule(true); });
+        connect(e, &QPlainTextEdit::cursorPositionChanged, this, [this,owner] { if(owner&&!owner->retired())schedule(true); });
         e->setFocus();
         updateUi();
         schedule();
@@ -274,9 +287,11 @@ class Window : public QMainWindow {
         auto &d = current();
         auto *editor = d.editor;
         editor->setReadOnly(true);
-        editor->pageScroll = [this, editor](bool down) {
+        const QPointer<Editor> owner(editor);
+        editor->pageScroll = [this, owner](bool down) {
+            if(!owner||owner->retired())return;
             for (auto &doc : docs)
-                if (doc.editor == editor) {
+                if (doc.editor == owner) {
                     navigatePage(doc, down);
                     break;
                 }
@@ -456,8 +471,9 @@ class Window : public QMainWindow {
     void beginRename(int index) {
         if (index < 0 || index >= docs.size() || !docs[index].path.isEmpty())
             return;
-        auto *editor = docs[index].editor;
-        auto *field = new QLineEdit(docs[index].name, tabs);
+        const QPointer<Editor> editor(docs[index].editor);
+        auto *field = new ScratchRename(editor,docs[index].name,tabs);
+        editor->setRenameField(field);
         field->setMaxLength(256);
         field->setGeometry(tabs->tabRect(index).adjusted(2, 1, -20, -1));
         field->show();
@@ -465,16 +481,24 @@ class Window : public QMainWindow {
         field->selectAll();
         auto *cancel = new QShortcut(QKeySequence(Qt::Key_Escape), field);
         cancel->setContext(Qt::WidgetShortcut);
-        connect(cancel, &QShortcut::activated, field, &QWidget::deleteLater);
-        connect(field, &QLineEdit::returnPressed, this, [this, field, editor] {
+        const QPointer<QLineEdit> input(field);
+        auto dismiss=[input,editor] {
+            if(!input)return;
+            if(editor&&editor->ownsRenameField(input))editor->setRenameField(nullptr);
+            else input->deleteLater();
+        };
+        connect(cancel, &QShortcut::activated, field, dismiss);
+        connect(field, &QLineEdit::returnPressed, this, [this, input, editor,dismiss] {
+            if(!input||!editor||!editor->ownsRenameField(input)){dismiss();return;}
+            const auto name=input->text();
+            dismiss();
             for (int i = 0; i < docs.size(); ++i)
                 if (docs[i].editor == editor) {
-                    renameScratch(i, field->text());
+                    renameScratch(i,name);
                     break;
                 }
-            field->deleteLater();
         });
-        connect(field, &QLineEdit::editingFinished, field, &QWidget::deleteLater);
+        connect(field, &QLineEdit::editingFinished, field, dismiss);
     }
     void closeDoc(int testAnswer = 0) {
         bool keep = false;
@@ -489,7 +513,10 @@ class Window : public QMainWindow {
         int i = stack->currentIndex();
         if (!persist(false, i, keep))
             return;
-        auto *editor = docs.takeAt(i).editor;
+        auto *editor = docs[i].editor;
+        editor->retire();
+        altPressed=false;
+        docs.removeAt(i);
         stack->removeWidget(editor);
         {
             QSignalBlocker block(tabs);
@@ -861,10 +888,15 @@ public:
             int i = tabs->tabAt(point);
             if (i < 0 || i >= docs.size() || !docs[i].path.isEmpty())
                 return;
+            const QPointer<Editor> owner(docs[i].editor);
             QMenu menu(this);
             auto *rename = menu.addAction("Rename scratch buffer");
-            if (menu.exec(tabs->mapToGlobal(point)) == rename)
-                beginRename(i);
+            owner->setRenameMenu(&menu);
+            const auto *selected=menu.exec(tabs->mapToGlobal(point));
+            if(owner)owner->clearRenameMenu(&menu);
+            if(selected==rename&&owner&&!owner->retired())
+                for(int row=0;row<docs.size();++row)
+                    if(docs[row].editor==owner){beginRename(row);break;}
         });
         connect(tabs, &QTabBar::tabBarDoubleClicked, this, [this](int i) { beginRename(i); });
         tabs->setMovable(true);
@@ -1146,6 +1178,31 @@ protected:
         e->acceptProposedAction();
     }
     bool eventFilter(QObject *obj, QEvent *event) override {
+        // ShortcutOverride is handled before QAction dispatch, and the
+        // app-wide Alt filter must not see a retired editor or its children.
+        // Only input events need the short QObject ancestry walk.
+        switch(event->type()){
+        case QEvent::ShortcutOverride:case QEvent::Shortcut:
+        case QEvent::KeyPress:case QEvent::KeyRelease:
+        case QEvent::MouseButtonPress:case QEvent::MouseButtonRelease:
+        case QEvent::MouseButtonDblClick:case QEvent::MouseMove:
+        case QEvent::Wheel:case QEvent::ContextMenu:case QEvent::InputMethod:
+        case QEvent::DragEnter:case QEvent::DragMove:case QEvent::Drop:
+            for(auto *owner=obj;owner;owner=owner->parent()){
+                if(auto *editor=dynamic_cast<Editor*>(owner);editor&&editor->retired()){
+                    event->accept();return true;
+                }
+                if(auto *rename=dynamic_cast<ScratchRename*>(owner);rename&&rename->retired()){
+                    event->accept();return true;
+                }
+                if(auto *popup=qobject_cast<QAbstractItemView*>(owner);popup&&popup->isWindow()
+                   &&popup->property("mytedRetiredInput").toBool()){
+                    event->accept();return true;
+                }
+            }
+            break;
+        default:break;
+        }
         if (QApplication::activeModalWidget())
             return QMainWindow::eventFilter(obj, event);
         if (event->type() == QEvent::KeyPress) {

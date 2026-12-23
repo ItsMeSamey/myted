@@ -4,6 +4,230 @@
 // entered via explicit MYTED_* switches in an isolated state directory.
 class QtChecks final : public Window {
 public:
+    bool tabLifetimeSmoke() {
+        show(); activateWindow(); QApplication::processEvents();
+        int failures=0;
+        auto check=[&](bool ok,const char *name){fprintf(stderr,"TAB_LIFETIME %s %s\n",ok?"PASS":"FAIL",name);failures+=!ok;};
+        auto postKey=[](Editor *target,QEvent::Type type,int key,Qt::KeyboardModifiers mods) {
+            QCoreApplication::postEvent(target,new QKeyEvent(type,key,mods));
+        };
+        auto replacement=[&](QString name="Replacement"){
+            add({}, "replacement text",name,false);
+            return persist();
+        };
+        // Window-level QAction receives shortcuts from an Editor that has
+        // already left the workspace, but still exists until DeferredDelete.
+        add({}, "retired key", "Retired key",false);
+        QPointer<Editor> old=current().editor;
+        postKey(old,QEvent::KeyPress,Qt::Key_W,Qt::ControlModifier);
+        closeDoc();
+        if(!replacement()||!old)return false;
+        QPointer<Editor> next=current().editor;
+        int count=docs.size();
+        QCoreApplication::sendPostedEvents(old,QEvent::KeyPress);
+        const bool staleClose=!(current().editor==next&&docs.size()==count);
+        QCoreApplication::sendPostedEvents(nullptr,QEvent::DeferredDelete);
+        add({}, "live key","Live key",false);
+        auto *keyControl=current().editor;
+        const int keyCount=docs.size();
+        postKey(keyControl,QEvent::KeyPress,Qt::Key_W,Qt::ControlModifier);
+        QCoreApplication::sendPostedEvents(keyControl,QEvent::KeyPress);
+        const bool liveClose=docs.size()==keyCount-1&&current().editor!=keyControl;
+        if(liveClose||staleClose)check(!staleClose,"queued close shortcut");
+        else fprintf(stderr,"TAB_LIFETIME SKIP queued close shortcut (no live Qt shortcut delivery)\n");
+        QCoreApplication::sendPostedEvents(nullptr,QEvent::DeferredDelete);
+
+        // App-wide Alt event filter must ignore old widget IDs as well.
+        add({}, "retired alt", "Retired alt",false);
+        old=current().editor;
+        postKey(old,QEvent::KeyPress,Qt::Key_Alt,Qt::AltModifier);
+        postKey(old,QEvent::KeyRelease,Qt::Key_Alt,Qt::NoModifier);
+        closeDoc();
+        if(!replacement()||!old)return false;
+        const bool beforeMenu=menuVisible;
+        QCoreApplication::sendPostedEvents(old,QEvent::KeyPress);
+        QCoreApplication::sendPostedEvents(old,QEvent::KeyRelease);
+        check(menuVisible==beforeMenu,"queued Alt toggle");
+        QCoreApplication::sendPostedEvents(nullptr,QEvent::DeferredDelete);
+        // Positive live shortcut on active editor; offscreen platforms
+        // without an active window cannot meaningfully exercise Alt.
+        if(isActiveWindow()){
+            const bool before=menuVisible;
+            postKey(current().editor,QEvent::KeyPress,Qt::Key_Alt,Qt::AltModifier);
+            postKey(current().editor,QEvent::KeyRelease,Qt::Key_Alt,Qt::NoModifier);
+            QCoreApplication::sendPostedEvents(current().editor,QEvent::KeyPress);
+            QCoreApplication::sendPostedEvents(current().editor,QEvent::KeyRelease);
+            check(menuVisible!=before,"live Alt toggle");
+            menuVisible=before;menuBar()->setVisible(before);altPressed=false;
+        }else fprintf(stderr,"TAB_LIFETIME SKIP live Alt (inactive offscreen window)\n");
+
+        // Positive completer control proves ordinary activated() is live.
+        add({}, "prefix","Live completion",false);
+        auto *live=current().editor;
+        live->moveCursor(QTextCursor::End);
+        QMetaObject::invokeMethod(live->completer,[live]{
+            live->completer->activated(QStringLiteral("expanded"));
+        },Qt::QueuedConnection);
+        QCoreApplication::sendPostedEvents(live->completer,QEvent::MetaCall);
+        check(live->toPlainText()=="expanded","live completer");
+        if(!persist())return false;
+
+        // Queue identical native completer signal to an old clean tab.
+        add({}, "retired","Retired completion",false);
+        old=current().editor;old->moveCursor(QTextCursor::End);
+        QMetaObject::invokeMethod(old->completer,[old]{
+            if(old)old->completer->activated(QStringLiteral("late"));
+        },Qt::QueuedConnection);
+        closeDoc();
+        if(!replacement()||!old)return false;
+        next=current().editor;
+        if(timer.isActive()||contentPending)return false;
+        QCoreApplication::sendPostedEvents(old->completer,QEvent::MetaCall);
+        check(old->toPlainText()=="retired"&&!timer.isActive()&&!contentPending&&
+              current().editor==next&&next->toPlainText()=="replacement text","queued completer/extra checkpoint");
+        QCoreApplication::sendPostedEvents(nullptr,QEvent::DeferredDelete);
+        // A top-level completer popup must not leak a late Alt event into the
+        // replacement window, and old scrollbar frame timers must stop.
+        add({}, "alphabet alphanumeric al","Retired popup",false);
+        old=current().editor;old->moveCursor(QTextCursor::End);old->suggest();
+        QPointer<QAbstractItemView> popup=old->completer->popup();
+        auto *frame=old->verticalScrollBar()->findChild<QTimer*>("mytedScrollFrame");
+        if(!frame||!popup)return false;
+        frame->start(1000);
+        QCoreApplication::postEvent(popup,new QKeyEvent(QEvent::KeyPress,Qt::Key_Alt,Qt::AltModifier));
+        QCoreApplication::postEvent(popup,new QKeyEvent(QEvent::KeyRelease,Qt::Key_Alt,Qt::NoModifier));
+        const bool menuBeforePopup=menuVisible;
+        closeDoc();if(!replacement()||!old)return false;
+        check(old->retired()&&!frame->isActive()&&(!popup||!popup->isVisible()),"retired completion popup and frame timer");
+        if(popup){
+            QCoreApplication::sendPostedEvents(popup,QEvent::KeyPress);
+            QCoreApplication::sendPostedEvents(popup,QEvent::KeyRelease);
+        }
+        check(menuVisible==menuBeforePopup,"retired top-level completion input");
+        QCoreApplication::sendPostedEvents(nullptr,QEvent::DeferredDelete);
+
+        // Actual fileDrop callback queued with a context-bound Qt MetaCall.
+        // This avoids depending on desktop DnD seat setup in offscreen Qt.
+        QTemporaryFile fixture;
+        if(!fixture.open()||fixture.write("drop fixture")!=12||!fixture.flush())return false;
+        const QList<QUrl> urls{QUrl::fromLocalFile(fixture.fileName())};
+        add({}, "retired drop","Retired drop",false); old=current().editor;
+        QMetaObject::invokeMethod(old,[old,urls]{if(old&&old->fileDrop)old->fileDrop(urls);},Qt::QueuedConnection);
+        closeDoc();
+        if(!replacement()||!old)return false;
+        next=current().editor;count=docs.size();
+        QCoreApplication::sendPostedEvents(old,QEvent::MetaCall);
+        check(current().editor==next&&docs.size()==count,"queued old file drop");
+        QCoreApplication::sendPostedEvents(nullptr,QEvent::DeferredDelete);
+        // Live drop remains usable; close any stale-opened fixture first.
+        for(int i=0;i<docs.size();++i)if(docs[i].path==fixture.fileName()){
+            stack->setCurrentIndex(i);closeDoc();break;
+        }
+        if(!replacement())return false;
+        live=current().editor;
+        QMetaObject::invokeMethod(live,[live,urls]{if(live->fileDrop)live->fileDrop(urls);},Qt::QueuedConnection);
+        QCoreApplication::sendPostedEvents(live,QEvent::MetaCall);
+        check(current().path==fixture.fileName()&&current().editor->toPlainText()=="drop fixture","live file drop");
+
+        // A search result from a retired tab must not project onto another.
+        add({}, "hit hit hit","Retired search",false);
+        searchPanel->show();findField->setText("hit");
+        countSearch();counter.waitForFinished();
+        old=current().editor;closeDoc();
+        add({}, "hit","Replacement search",false);
+        QCoreApplication::processEvents();
+        check(searchMessage->text()!="3 matches","retired search result ignored");
+        countSearch();
+        QElapsedTimer timeout;timeout.start();
+        while(searchMessage->text()!="1 matches"&&timeout.elapsed()<2000){
+            QApplication::processEvents();QThread::msleep(5);
+        }
+        check(searchMessage->text()=="1 matches","live replacement search result");
+        closeSearch();
+
+        // Stale rename uses a QLineEdit parented to tabs, not to the Editor.
+        // Before old object destruction the stale signal must never rename a
+        // replacement. An address-reuse ABA is allocator-dependent; avoid
+        // claiming it is reproduced solely from a surviving overlay.
+        add({}, "retired rename","Retired rename",false);
+        old=current().editor;beginRename(stack->currentIndex());
+        auto fields=tabs->findChildren<QLineEdit*>();
+        if(fields.isEmpty())return false;
+        QPointer<QLineEdit> field=fields.last();field->setText("late name");
+        closeDoc();if(!replacement("Replacement rename"))return false;
+        next=current().editor;
+        const auto name=current().name;
+        if(field)field->returnPressed();
+        check(current().editor==next&&current().name==name,"queued rename stable owner");
+        QCoreApplication::sendPostedEvents(nullptr,QEvent::DeferredDelete);
+        // Exercise real allocator reuse when it occurs; the tab-owned line
+        // edit can survive its originating Editor because deleteLater is
+        // delivered only to that Editor below. No artificial pointer forging.
+        add({}, "aba rename","ABA retired",false);
+        old=current().editor;const auto address=reinterpret_cast<quintptr>(old.data());
+        beginRename(stack->currentIndex());
+        fields=tabs->findChildren<QLineEdit*>();
+        if(fields.isEmpty())return false;
+        field=fields.last();field->setText("late ABA name");
+        closeDoc();
+        QCoreApplication::sendPostedEvents(old,QEvent::DeferredDelete);
+        if(old||!replacement("ABA replacement"))return false;
+        const auto replacementAddress=reinterpret_cast<quintptr>(current().editor);
+        if(field&&address==replacementAddress){
+            const auto liveName=current().name;field->returnPressed();
+            check(current().name==liveName,"rename ABA on actual allocator reuse");
+        }else fprintf(stderr,"TAB_LIFETIME SKIP rename ABA (no allocator reuse or field retired)\n");
+        QCoreApplication::sendPostedEvents(nullptr,QEvent::DeferredDelete);
+        // Native overlay replacement/cancellation invalidates ownership even
+        // if the originating Editor itself is still a live workspace tab.
+        add({}, "live scratch","Live rename",false);
+        beginRename(stack->currentIndex());
+        fields=tabs->findChildren<QLineEdit*>();
+        if(fields.isEmpty())return false;
+        auto *first=fields.last();first->setText("superseded name");
+        beginRename(stack->currentIndex());
+        fields=tabs->findChildren<QLineEdit*>();
+        if(fields.isEmpty()||fields.last()==first)return false;
+        auto *second=fields.last();second->setText("live rename accepted");
+        const auto initialName=current().name;
+        first->returnPressed();
+        check(current().name==initialName,"superseded rename is inert");
+        second->returnPressed();
+        check(current().name=="live rename accepted","live rename accepted");
+        QCoreApplication::sendPostedEvents(nullptr,QEvent::DeferredDelete);
+
+        beginRename(stack->currentIndex());
+        fields=tabs->findChildren<QLineEdit*>();
+        if(fields.isEmpty())return false;
+        field=fields.last();field->setText("canceled name");
+        auto *cancel=field->findChild<QShortcut*>();
+        if(!cancel)return false;
+        cancel->activated();
+        if(field)field->returnPressed();
+        check(current().name=="live rename accepted","canceled rename is inert");
+        QCoreApplication::sendPostedEvents(nullptr,QEvent::DeferredDelete);
+
+        // A tab context menu is a nested event loop; retiring its owner must
+        // dismiss the menu synchronously rather than leave a stale row-index
+        // rename action targeting the new tab.
+        add({}, "context scratch","Context owner",false);
+        const auto pt=tabs->tabRect(stack->currentIndex()).center();
+        bool menuSeen=false,menuSurvives=false;
+        QTimer::singleShot(0,this,[&] {
+            QPointer<QMenu> menu;
+            for(auto *widget:QApplication::topLevelWidgets())
+                if(auto *m=qobject_cast<QMenu*>(widget);m&&m->isVisible())menu=m;
+            if(!menu)return;
+            menuSeen=true;closeDoc();replacement("Context replacement");
+            menuSurvives=menu&&menu->isVisible();
+            if(menu&&menu->isVisible())menu->close();
+        });
+        tabs->customContextMenuRequested(pt);
+        check(menuSeen&&!menuSurvives&&current().name=="Context replacement","nested rename menu dismissed with owner");
+        QCoreApplication::sendPostedEvents(nullptr,QEvent::DeferredDelete);
+        fprintf(stderr,"TAB_LIFETIME RESULT failures=%d\n",failures);
+        return failures==0;
+    }
     bool dialogSmoke() {
         show();
         return confirmClose(true) == 1;
@@ -1220,6 +1444,7 @@ static bool checkpointExtraPerf() {
     return true;
 }
 static std::optional<int> runWindowChecks(QApplication &app) {
+    if(qEnvironmentVariableIsSet("MYTED_TAB_LIFETIME_SMOKE"))return QtChecks().tabLifetimeSmoke()?0:147;
     if (qEnvironmentVariableIsSet("MYTED_CHECKPOINT_EXTRA"))
         return checkpointExtraPerf() ? 0 : 148;
     if (qEnvironmentVariableIsSet("MYTED_CHECKPOINT_PERF"))

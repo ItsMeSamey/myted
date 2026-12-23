@@ -5,6 +5,10 @@
 class Editor : public QPlainTextEdit {
     QWidget *gutter;
     QTimer caretHold;
+    bool retired_=false;
+    QPointer<QAbstractItemView> completionPopup;
+    QPointer<QLineEdit> renameField;
+    QPointer<QMenu> renameMenu;
     QMetaObject::Connection changeConnection;
     int changeCount = 0, changePos = 0, changeRemoved = 0;
     QString changeInserted;
@@ -15,8 +19,10 @@ class Editor : public QPlainTextEdit {
     }
     void bindChanges() {
         QObject::disconnect(changeConnection);
+        const QPointer<QTextDocument> owner(document());
         changeConnection = connect(document(), &QTextDocument::contentsChange, this,
-                                 [this](int pos, int removed, int added) {
+                                 [this,owner](int pos, int removed, int added) {
+                                     if(retired_||!owner||owner!=document())return;
                                      // Qt includes an implicit final paragraph marker in some change
                                      // notifications.
                                      int end = document()->characterCount() - 1;
@@ -286,6 +292,36 @@ public:
         size_t len=0;const auto *data=history_text(history,&len);
         return search.run(QStringView(reinterpret_cast<const QChar*>(data),qsizetype(len)),mode,cursor,replacement);
     }
+    bool retired() const {return retired_;}
+    bool ownsRenameField(const QLineEdit *field) const{return !retired_&&renameField==field;}
+    void setRenameField(QLineEdit *field) {
+        auto old=renameField;
+        renameField=field;
+        if(old&&old!=field){old->hide();if(old)old->deleteLater();}
+    }
+    void setRenameMenu(QMenu *menu){if(renameMenu&&renameMenu!=menu)renameMenu->close();renameMenu=menu;}
+    void clearRenameMenu(QMenu *menu){if(renameMenu==menu)renameMenu.clear();}
+    // The workspace owns the logical lifetime. QObject and its worker
+    // resources may survive until DeferredDelete; no retired UI work can
+    // mutate history or notify the replacement tab after this point.
+    void retire() {
+        if(retired_)return;
+        retired_=true;
+        caretHold.stop();
+        for(auto *bar:{verticalScrollBar(),horizontalScrollBar()})
+            if(auto *frame=bar->findChild<QTimer*>("mytedScrollFrame"))frame->stop();
+        if(completionPopup){
+            // A completer popup may be top-level rather than a child of
+            // this editor. Tag the private root for the app's input filter.
+            completionPopup->setProperty("mytedRetiredInput",true);
+            completionPopup->hide();
+        }
+        completer->setWidget(nullptr);
+        if(renameMenu)renameMenu->close();
+        setRenameField(nullptr);
+        highlight->retire();
+        QObject::disconnect(changeConnection);
+    }
     ~Editor() override {
         QObject::disconnect(changeConnection);
         history_free(history);
@@ -335,22 +371,24 @@ public:
             frame->setSingleShot(true);
             frame->setTimerType(Qt::PreciseTimer);
             auto last=std::make_shared<QElapsedTimer>();
-            auto commit=[bar,last]{if(bar->value()!=bar->sliderPosition()){last->start();bar->triggerAction(QAbstractSlider::SliderMove);}};
-            connect(bar,&QScrollBar::sliderPressed,this,[bar,last]{bar->setTracking(false);last->invalidate();});
-            connect(bar,&QScrollBar::sliderMoved,this,[bar,frame,last,commit]{
-                if(!bar->isSliderDown()||bar->value()==bar->sliderPosition())return;
+            auto commit=[this,bar,last]{if(!retired_&&bar->value()!=bar->sliderPosition()){last->start();bar->triggerAction(QAbstractSlider::SliderMove);}};
+            connect(bar,&QScrollBar::sliderPressed,this,[this,bar,last]{if(!retired_){bar->setTracking(false);last->invalidate();}});
+            connect(bar,&QScrollBar::sliderMoved,this,[this,bar,frame,last,commit]{
+                if(retired_||!bar->isSliderDown()||bar->value()==bar->sliderPosition())return;
                 const qint64 interval=qint64(qMax(1,int(1000/qBound(30.,bar->screen()->refreshRate(),240.))))*1000000;
                 if(!last->isValid()||last->nsecsElapsed()>=interval){frame->stop();commit();return;}
                 if(!frame->isActive())frame->start(qMax(1,int((interval-last->nsecsElapsed()+999999)/1000000)));
             });
             connect(frame,&QTimer::timeout,this,commit);
-            connect(bar, &QScrollBar::sliderReleased, this, [bar, frame] {
+            connect(bar, &QScrollBar::sliderReleased, this, [this,bar, frame] {
                 frame->stop();
+                if(retired_)return;
                 bar->setValue(bar->sliderPosition());
                 bar->setTracking(true);
             });
         }
         connect(verticalScrollBar(), &QScrollBar::valueChanged, this, [this] {
+            if(retired_)return;
             highlight->viewportAt(firstVisibleBlock().position());
             if (!extra.isEmpty())
                 paintCursors(false);
@@ -363,20 +401,22 @@ public:
                 gutter->update(0, rect.y(), gutter->width(), rect.height());
         });
         caretHold.setSingleShot(true);
-        connect(&caretHold, &QTimer::timeout, this, [this] { viewport()->update(cursorRect()); });
+        connect(&caretHold, &QTimer::timeout, this, [this] { if(!retired_)viewport()->update(cursorRect()); });
         connect(this, &QPlainTextEdit::cursorPositionChanged, this, [this] {
+            if(retired_)return;
             updateActiveGutter();
             caretHold.start(qMax(500, QApplication::cursorFlashTime()));
             viewport()->update(cursorRect());
         });
         updateGutter();
-        connect(this, &QPlainTextEdit::textChanged, this, [this] { recordRevision(); });
+        connect(this, &QPlainTextEdit::textChanged, this, [this] { if(!retired_)recordRevision(); });
         words = new QStringListModel(this);
         completer = new QCompleter(words, this);
         completer->setWidget(this);
         completer->setCaseSensitivity(Qt::CaseInsensitive);
         connect(completer, QOverload<const QString &>::of(&QCompleter::activated), this,
                 [this](const QString &word) {
+                    if(retired_)return;
                     auto c = textCursor();
                     c.select(QTextCursor::WordUnderCursor);
                     c.insertText(word);
@@ -619,6 +659,7 @@ public:
         paintCursors();
     }
     void suggest() {
+        if(retired_)return;
         auto c = textCursor();
         c.select(QTextCursor::WordUnderCursor);
         auto prefix = c.selectedText();
@@ -641,9 +682,10 @@ public:
         words->setStringList(list);
         completer->setCompletionPrefix(prefix);
         if (list.isEmpty()) {
-            completer->popup()->hide();
+            if(completionPopup)completionPopup->hide();
             return;
         }
+        completionPopup=completer->popup();
         auto r = cursorRect();
         r.setWidth(240);
         completer->complete(r);
@@ -731,6 +773,7 @@ protected:
         QPlainTextEdit::mouseReleaseEvent(e);
     }
     void inputMethodEvent(QInputMethodEvent *e) override {
+        if(retired_){e->accept();return;}
         if (!extra.isEmpty() && !e->commitString().isEmpty() && e->replacementLength() == 0 &&
             e->replacementStart() == 0) {
             insertAll(e->commitString());
@@ -740,6 +783,7 @@ protected:
         QPlainTextEdit::inputMethodEvent(e);
     }
     void keyPressEvent(QKeyEvent *e) override {
+        if(retired_){e->accept();return;}
         if (e->matches(QKeySequence::Undo)) {
             undo();
             return;
@@ -748,7 +792,7 @@ protected:
             redo();
             return;
         }
-        if (completer->popup()->isVisible() && (e->key() == Qt::Key_Return || e->key() == Qt::Key_Enter ||
+        if (completionPopup && completionPopup->isVisible() && (e->key() == Qt::Key_Return || e->key() == Qt::Key_Enter ||
                                                 e->key() == Qt::Key_Tab || e->key() == Qt::Key_Escape)) {
             e->ignore();
             return;

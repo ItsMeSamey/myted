@@ -30,6 +30,12 @@ MYTED_PAGE_HISTORY_SMOKE=1 "$bin"
 MYTED_SPARSE_EDIT_SMOKE=1 "$bin"
 MYTED_LAYOUT_SMOKE=1 "$bin"
 MYTED_INTERACTION_SMOKE=1 "$bin"
+tab_state="$XDG_STATE_HOME/tab-life"
+mkdir -m700 -p "$tab_state/runtime"
+env -u DISPLAY -u WAYLAND_DISPLAY HOME="$tab_state" TMPDIR="$tab_state" XDG_RUNTIME_DIR="$tab_state/runtime" XDG_STATE_HOME="$tab_state/state" \
+    XDG_CONFIG_HOME="$tab_state/config" XDG_CACHE_HOME="$tab_state/cache" XDG_DATA_HOME="$tab_state/data" \
+    DBUS_SESSION_BUS_ADDRESS="unix:path=$tab_state/no-bus" DBUS_SYSTEM_BUS_ADDRESS="unix:path=$tab_state/no-system" \
+    MYTED_TAB_LIFETIME_SMOKE=1 "$bin"
 MYTED_DIALOG_SCREENSHOT="$XDG_STATE_HOME/dialog.png" "$bin"
 # Start with a separate checkpoint so no prior test can satisfy the patch check.
 mkdir -p "$XDG_STATE_HOME/recovery"
