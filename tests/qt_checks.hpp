@@ -320,14 +320,7 @@ public:
         if(e->toPlainText()!=hidden||e->highlight->visualTimerActive())return false;
         show();QApplication::processEvents();e->highlight->waitForHighlight();
         if(e->toPlainText()!=hidden)return false;
-        // Withheld native frame does not repeatedly parse or format. A single
-        // new frame permits the latest document revision.
-        int requests=0;e->highlight->setFrameRequest([&]{++requests;return true;});
-        e->highlight->refresh();if(requests!=1||!e->highlight->visualWorkPending())return false;
-        QThread::msleep(20);QApplication::processEvents();
-        if(requests!=1||e->highlight->visualTimerActive())return false;
-        e->highlight->setFrameRequest({});e->highlight->frameAvailable();e->highlight->waitForHighlight();
-        fprintf(stderr,"Native theme/context history and hidden/frame-gated visual work PASS\n");
+        fprintf(stderr,"Native theme/context history and hidden/exposure-gated visual work PASS\n");
         return true;
     }
     bool pixelScrollSmoke() {

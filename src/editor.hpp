@@ -28,7 +28,7 @@ inline void coalesceScrollBar(QScrollBar *bar,QObject *owner,std::function<bool(
 class Editor : public QPlainTextEdit {
     QWidget *gutter;
     QTimer caretHold;
-    bool retired_=false;
+    bool retired_=false, visualExposed_=false;
     QPointer<QAbstractItemView> completionPopup;
     QPointer<QLineEdit> renameField;
     QPointer<QMenu> renameMenu, contextMenu;
@@ -173,7 +173,7 @@ class Editor : public QPlainTextEdit {
     }
     void updateActiveGutter(){
         const int now=textCursor().blockNumber(),old=activeGutterBlock;activeGutterBlock=now;
-        if(now==old||!numbers||gutter->isHidden()||gutter->rect().isEmpty())return;
+        if(now==old||!visualExposed_||!numbers||gutter->isHidden()||gutter->rect().isEmpty())return;
         auto b=firstVisibleBlock();if(!b.isValid()){gutter->update();return;}
         const int last=qMax(old,now);const QRect clip=gutter->rect();
         qreal top=blockBoundingGeometry(b).translated(contentOffset()).top();int visited=0;
@@ -358,7 +358,8 @@ public:
     }
     void setVisualExposure(bool exposed){
         if(retired_)return;
-        const bool visible=exposed&&isVisible()&&!window()->isMinimized();
+        const bool visible=exposed&&isVisible()&&!window()->isMinimized()&&(!window()->windowHandle()||window()->windowHandle()->isExposed());
+        const bool changed=visualExposed_!=visible;visualExposed_=visible;
         highlight->setPresented(visible);
         if(!visible){
             caretHold.stop();
@@ -366,6 +367,7 @@ public:
                 if(auto *frame=bar->findChild<QTimer*>("mytedScrollFrame"))frame->stop();
         }else{
             highlight->viewportAt(firstVisibleBlock().position());
+            if(changed){if(numbers)gutter->update();if(!extra.isEmpty())paintCursors(false);}
         }
     }
     void showNumbers(bool enabled) {
@@ -431,8 +433,6 @@ public:
         gutter = new QWidget(this);
         gutter->setAttribute(Qt::WA_OpaquePaintEvent);
         gutter->installEventFilter(this);
-        for(auto *bar:{verticalScrollBar(),horizontalScrollBar()})
-            coalesceScrollBar(bar,this,[this]{return !retired_;});
         connect(verticalScrollBar(), &QScrollBar::valueChanged, this, [this] {
             if(retired_)return;
             highlight->viewportAt(firstVisibleBlock().position());
@@ -452,8 +452,7 @@ public:
             if(retired_)return;
             updateActiveGutter();
             if(revealClippedCursor)revealClippedCursor();
-            if(isVisible()&&!window()->isMinimized())caretHold.start(qMax(500, QApplication::cursorFlashTime()));
-            viewport()->update(cursorRect());
+            if(visualExposed_){caretHold.start(qMax(500, QApplication::cursorFlashTime()));viewport()->update(cursorRect());}
         });
         updateGutter();
         connect(this, &QPlainTextEdit::textChanged, this, [this] { if(!retired_)recordRevision(); });

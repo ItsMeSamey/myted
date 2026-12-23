@@ -20,20 +20,15 @@ class Highlight : public QObject {
     quint64 generation = 0, running = 0, formatGeneration = 0;
     std::function<QPair<int,int>()> paintRange;
     bool pending = false;
-    bool presented=true, deferredRefresh=false, deferredSlice=false, frameReady=false;
-    std::function<bool()> requestFrame;
+    bool presented=true, deferredRefresh=false, deferredSlice=false;
     void queueRefresh(int delay){if(presented)timer.start(delay);else deferredRefresh=true;}
-    bool permitFrame(){
-        if(!presented)return false;
-        return frameReady||!requestFrame||!requestFrame();
-    }
     int requestedStart = 0, runningStart = 0, coveredStart = -1, coveredEnd = -1;
     int nextBlock = 0;
     bool windowed() const { return doc->characterCount() > 65536 || doc->blockCount() > 2048; }
     bool formatSlice() {
         if (!doc || pending || formatGeneration != generation)
             return false;
-        if(!permitFrame()){deferredSlice=true;return false;}
+        if(!presented){deferredSlice=true;return false;}
         deferredSlice=false;
         bool repaint = false, rangeKnown = false;
         QPair<int,int> visible;
@@ -81,7 +76,6 @@ class Highlight : public QObject {
     }
 
 public:
-    void setFrameRequest(std::function<bool()> request){requestFrame=std::move(request);}
     bool visualWorkPending()const{return deferredRefresh||deferredSlice||timer.isActive()||formatting.isActive();}
     bool visualTimerActive()const{return timer.isActive()||formatting.isActive();}
     void setPresented(bool show){
@@ -91,12 +85,6 @@ public:
             deferredRefresh|=timer.isActive();deferredSlice|=formatting.isActive();
             timer.stop();formatting.stop();return;
         }
-        if(deferredRefresh)refresh();
-        else if(deferredSlice)formatSlice();
-    }
-    void frameAvailable(){
-        if(!presented)return;
-        QScopedValueRollback<bool> permit(frameReady,true);
         if(deferredRefresh)refresh();
         else if(deferredSlice)formatSlice();
     }
@@ -139,7 +127,6 @@ public:
     void retire() {
         setDocument(nullptr);
         timer.stop();deferredRefresh=deferredSlice=false;
-        requestFrame={};
     }
     void watchDocument(QTextDocument *d) {
         const QPointer<QTextDocument> owner(d);
@@ -173,7 +160,7 @@ public:
         if (!document())
             return;
         ++generation;
-        if(!permitFrame()){deferredRefresh=true;deferredSlice=false;return;}
+        if(!presented){deferredRefresh=true;deferredSlice=false;return;}
         deferredRefresh=deferredSlice=false;
         if (pending)
             return;
@@ -253,7 +240,7 @@ public:
         return true;
     }
     void waitForHighlight() {
-        QScopedValueRollback<bool> present(presented,true), permit(frameReady,true);
+        QScopedValueRollback<bool> present(presented,true);
         if(deferredRefresh)refresh();else if(deferredSlice)formatSlice();
         for (int i = 0; i < 4; ++i) {
             if (pending) {

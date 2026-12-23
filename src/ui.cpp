@@ -225,7 +225,6 @@ class Window : public QMainWindow {
             tabs->addTab(name);
         }
         stack->setCurrentWidget(host);
-        e->highlight->setFrameRequest([this]{return requestVisualFrame();});
         e->historyChanged=[this,owner]{if(owner&&!owner->retired()&&historyPanel&&historyPanel->isVisible()&&!docs.isEmpty()&&current().editor==owner){if(!isVisible()||isMinimized())historyDeferred=true;else if(!historyRefresh->isActive())historyRefresh->start(16);}};
         connect(e, &QPlainTextEdit::textChanged, this, [this,owner] {
             if(!owner||owner->retired())return;
@@ -593,25 +592,18 @@ class Window : public QMainWindow {
     HistoryGraph *historyGraph = nullptr;
     QDockWidget *historyPanel=nullptr;
     QTimer *historyRefresh=nullptr;
-    bool visualFramePending=false, historyDeferred=false;
-    bool requestVisualFrame(){
-        if(!QGuiApplication::platformName().startsWith("wayland"))return false;
-        auto *handle=windowHandle();
-        if(!handle||!handle->isExposed()||isMinimized())return true;
-        if(!visualFramePending){visualFramePending=true;handle->requestUpdate();}
-        return true;
-    }
+    bool historyDeferred=false;
     void syncVisualExposure(){
         const bool exposed=isVisible()&&!isMinimized()&&(!windowHandle()||windowHandle()->isExposed());
-        for(auto &d:docs)d.editor->setVisualExposure(exposed&&d.editor==current().editor);
-        if(!exposed){if(historyRefresh&&historyRefresh->isActive()){historyRefresh->stop();historyDeferred=true;}visualFramePending=false;}
-        else if(historyDeferred&&!requestVisualFrame())flushVisualFrame();
-    }
-    void flushVisualFrame(){
-        visualFramePending=false;
-        if(docs.isEmpty()||!isVisible()||isMinimized()||!windowHandle()||!windowHandle()->isExposed())return;
-        current().editor->highlight->frameAvailable();
-        if(historyDeferred){historyDeferred=false;if(historyPanel&&historyPanel->isVisible())current().editor->showHistory(historyPanel,historyGraph);}
+        const int index=stack->currentIndex();
+        auto *active=index>=0&&index<docs.size()?docs[index].editor:nullptr;
+        for(auto &d:docs)d.editor->setVisualExposure(exposed&&d.editor==active);
+        if(!exposed){
+            if(historyRefresh&&historyRefresh->isActive()){historyRefresh->stop();historyDeferred=true;}
+        }else if(historyDeferred){
+            historyDeferred=false;
+            if(historyPanel&&historyPanel->isVisible()&&!docs.isEmpty())current().editor->showHistory(historyPanel,historyGraph);
+        }
     }
 
     QWidget *searchPanel = nullptr, *replaceRow = nullptr;
@@ -1032,7 +1024,7 @@ public:
         addDockWidget(Qt::RightDockWidgetArea,historyDock);historyDock->hide();
         historyGraph=historyTree;historyPanel=historyDock;historyRefresh=new QTimer(historyDock);historyRefresh->setSingleShot(true);
         auto refreshHistory=[this,historyDock,historyTree]{if(historyDock->isVisible()&&!docs.isEmpty())current().editor->showHistory(historyDock,historyTree);};
-        connect(historyRefresh,&QTimer::timeout,this,[this,refreshHistory]{if(!isVisible()||isMinimized()||requestVisualFrame()){historyDeferred=true;return;}refreshHistory();});
+        connect(historyRefresh,&QTimer::timeout,this,[this,refreshHistory]{if(!isVisible()||isMinimized()||(windowHandle()&&!windowHandle()->isExposed())){historyDeferred=true;return;}refreshHistory();});
         action(view,"Edit history",QKeySequence("Ctrl+Shift+H"),[historyDock]{historyDock->setVisible(!historyDock->isVisible());});
         connect(historyDock,&QDockWidget::visibilityChanged,this,[this,refreshHistory,historyTree,historyDock](bool visible){if(visible)refreshHistory();else{historyRefresh->stop();if(historyDock->isHidden()){historyDeferred=false;historyTree->clear();}else historyDeferred=true;}});
         connect(stack,&QStackedWidget::currentChanged,this,[this,refreshHistory]{historyRefresh->stop();refreshHistory();});
@@ -1231,10 +1223,7 @@ protected:
     void showEvent(QShowEvent *event) override {QMainWindow::showEvent(event);syncVisualExposure();}
     void changeEvent(QEvent *event) override {QMainWindow::changeEvent(event);if(event->type()==QEvent::WindowStateChange)syncVisualExposure();}
     bool eventFilter(QObject *obj, QEvent *event) override {
-        if(obj==windowHandle()){
-            if(event->type()==QEvent::Expose){syncVisualExposure();if(windowHandle()->isExposed())flushVisualFrame();}
-            else if(event->type()==QEvent::UpdateRequest)flushVisualFrame();
-        }
+        if(obj==windowHandle()&&event->type()==QEvent::Expose)syncVisualExposure();
 
         // ShortcutOverride is handled before QAction dispatch, and the
         // app-wide Alt filter must not see a retired editor or its children.
