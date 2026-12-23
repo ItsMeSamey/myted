@@ -617,8 +617,18 @@ public:
         auto c = textCursor();
         c.select(QTextCursor::WordUnderCursor);
         auto prefix = c.selectedText();
+        QString current;
+        size_t len = 0;
+        const ushort *text = nullptr;
+        if (switching || changeCount) {
+            current = rawText();
+            text = current.utf16();
+            len = size_t(current.size());
+        } else {
+            text = history_text(history, &len);
+        }
         auto data = QJsonDocument::fromJson(
-                        take(complete(toPlainText().toUtf8().constData(), prefix.toUtf8().constData())))
+                        take(complete_utf16(text, len, prefix.utf16(), size_t(prefix.size()))))
                         .array();
         QStringList list;
         for (auto v : data)

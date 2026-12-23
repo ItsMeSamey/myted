@@ -583,6 +583,40 @@ static int benchmark() {
     return n == 99000 ? 0 : 34;
 }
 static int smoke() {
+    // Test the real Editor::suggest entry point: stable borrowed history,
+    // changed history, undo, and a pending edit not yet reflected in history.
+    {
+        Editor completion;
+        completion.resize(640, 480);
+        completion.show();
+        completion.setPlainText("alphabet ALPHA alphanumeric al");
+        auto suggest = [&] {
+            completion.moveCursor(QTextCursor::End);
+            completion.suggest();
+            completion.completer->popup()->hide();
+            return completion.words->stringList();
+        };
+        const QStringList initial{"ALPHA", "alphabet", "alphanumeric"};
+        if (suggest() != initial)
+            return 137;
+        QTextCursor edit(completion.document());
+        edit.insertText("albatross ");
+        const QStringList changed{"ALPHA", "albatross", "alphabet", "alphanumeric"};
+        if (suggest() != changed)
+            return 138;
+        completion.undo();
+        if (suggest() != initial)
+            return 139;
+        // Block the editor's textChanged signal (which updates history), not
+        // its document's contentsChange signal. Suggest must see the current
+        // document during that pending change.
+        completion.blockSignals(true);
+        edit = QTextCursor(completion.document());
+        edit.insertText("albatross ");
+        completion.blockSignals(false);
+        if (suggest() != changed)
+            return 140;
+    }
     Editor e;
     e.setPlainText("a\nb\nc\nd");
     e.selectMatches({{2, 2}, {4, 4}});

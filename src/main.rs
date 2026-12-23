@@ -51,6 +51,7 @@ fn output(s: String) -> *mut c_char {
 unsafe fn input<'a>(p: *const c_char) -> &'a str {
     unsafe { CStr::from_ptr(p) }.to_str().unwrap_or("")
 }
+mod completion;
 mod grammars;
 mod session;
 mod workspace;
@@ -62,6 +63,33 @@ pub unsafe extern "C" fn complete(text: *const c_char, prefix: *const c_char) ->
         }))
         .unwrap(),
     )
+}
+// The Qt caller owns both aligned buffers for this synchronous call only.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn complete_utf16(
+    text: *const u16,
+    len: usize,
+    prefix: *const u16,
+    prefix_len: usize,
+) -> *mut c_char {
+    if len > isize::MAX as usize / 2
+        || prefix_len > isize::MAX as usize / 2
+        || (len != 0 && text.is_null())
+        || (prefix_len != 0 && prefix.is_null())
+    {
+        return output("[]".to_owned());
+    }
+    let text = if len == 0 {
+        &[][..]
+    } else {
+        unsafe { std::slice::from_raw_parts(text, len) }
+    };
+    let prefix = if prefix_len == 0 {
+        &[][..]
+    } else {
+        unsafe { std::slice::from_raw_parts(prefix, prefix_len) }
+    };
+    output(serde_json::to_string(&completion::suggestions(text, prefix)).unwrap())
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn release_string(p: *mut c_char) {

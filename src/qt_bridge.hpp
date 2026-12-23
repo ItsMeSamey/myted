@@ -76,6 +76,7 @@ char *archive_list(const void *);
 void history_sync(void *, const int *, size_t);
 }
 extern "C" char *complete(const char *, const char *);
+extern "C" char *complete_utf16(const ushort *, size_t, const ushort *, size_t);
 extern "C" void release_string(char *);
 extern "C" {
 char *editor_command(const void *, const int *, size_t, const char *);
