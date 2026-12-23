@@ -85,6 +85,9 @@ public:
         QElapsedTimer clock;
         clock.start();
         bar->setSliderDown(true);
+        auto *coalescer = bar->findChild<QTimer *>("mytedScrollFrame");
+        if (!coalescer || coalescer->isActive())
+            return false;
         int target = 0;
         for (int frame = 0; frame < 90; ++frame) {
             auto start = clock.nsecsElapsed();
@@ -97,6 +100,10 @@ public:
             if (frames.last() < 16000)
                 QThread::usleep(16000 - frames.last());
         }
+        QThread::msleep(40);
+        QApplication::processEvents();
+        if (coalescer->isActive())
+            return false;
         auto release = clock.nsecsElapsed();
         bar->setSliderDown(false);
         QApplication::processEvents();

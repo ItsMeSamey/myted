@@ -335,6 +335,41 @@ impl History {
     }
 }
 
+// Word counts are requested by the document information menu, not on every
+// keystroke. Scan the existing UTF-16 history without allocating a third copy.
+fn count_words(text: &[u16]) -> usize {
+    let mut words = 0;
+    let mut space = true;
+    for c in char::decode_utf16(text.iter().copied()) {
+        let next = c.unwrap_or(char::REPLACEMENT_CHARACTER).is_whitespace();
+        words += usize::from(space && !next);
+        space = next;
+    }
+    words
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn utf16_words(text: *const u16, len: usize) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    count_words(unsafe { std::slice::from_raw_parts(text, len) })
+}
+#[cfg(test)]
+#[test]
+fn word_count_uses_retained_utf16() {
+    for text in [
+        "",
+        "  hello world\n",
+        "😀hello\u{2003}日本語\tfoo",
+        "κόσμε\nworld",
+    ] {
+        assert_eq!(
+            count_words(&text.encode_utf16().collect::<Vec<_>>()),
+            text.split_whitespace().count()
+        );
+    }
+}
+
 // Qt owns one handle per editor. Input slices live only for the call.
 #[unsafe(no_mangle)]
 extern "C" fn history_text(h: &History, len: &mut usize) -> *const u16 {

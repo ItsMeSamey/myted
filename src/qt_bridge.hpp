@@ -89,13 +89,7 @@ char *history_export(void *, const int *, size_t);
 char *history_info(void *, bool);
 const ushort *history_jump(void *, int, const int *, size_t, size_t *, char **);
 }
-extern "C" void *rope_new();
-extern "C" size_t rope_words(const void *);
-extern "C" void rope_free(void *);
-extern "C" void rope_reset(void *, const ushort *, size_t);
-extern "C" bool rope_edit(void *, size_t, size_t, const ushort *, size_t);
-extern "C" ushort *rope_text(const void *, size_t *);
-extern "C" void rope_text_free(ushort *, size_t);
+extern "C" size_t utf16_words(const ushort *, size_t);
 struct EditSpan {
     int start, end, offset, len, caret, primary;
 };

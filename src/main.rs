@@ -1,5 +1,4 @@
 use std::{
-    collections::BTreeSet,
     ffi::{CStr, CString, c_char},
     path::PathBuf,
 };
@@ -16,19 +15,35 @@ fn session_path() -> PathBuf {
         .join("myted/session.json")
 }
 fn suggestions(text: &str, prefix: &str) -> Vec<String> {
-    if prefix.chars().count() < 2 {
+    let prefix_len = prefix.chars().count();
+    if prefix_len < 2 {
         return vec![];
     }
     let lower = prefix.to_lowercase();
-    text.split(|c: char| !c.is_alphanumeric() && c != '_')
-        .filter(|w| {
-            w.chars().count() > prefix.chars().count() && w.to_lowercase().starts_with(&lower)
-        })
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .take(12)
-        .map(str::to_owned)
-        .collect()
+    let mut selected: Vec<&str> = Vec::with_capacity(12);
+    for word in text.split(|c: char| !c.is_alphanumeric() && c != '_') {
+        if selected.len() == 12 && word >= selected[11] {
+            continue;
+        }
+        let matches = if word.is_ascii() && lower.is_ascii() {
+            word.len() > prefix_len
+                && word
+                    .get(..lower.len())
+                    .is_some_and(|p| p.eq_ignore_ascii_case(&lower))
+        } else {
+            word.chars().count() > prefix_len && word.to_lowercase().starts_with(&lower)
+        };
+        if !matches {
+            continue;
+        }
+        if let Err(i) = selected.binary_search(&word) {
+            if selected.len() == 12 {
+                selected.pop();
+            }
+            selected.insert(i, word);
+        }
+    }
+    selected.into_iter().map(str::to_owned).collect()
 }
 fn output(s: String) -> *mut c_char {
     CString::new(s).unwrap_or_default().into_raw()
@@ -55,6 +70,18 @@ pub unsafe extern "C" fn release_string(p: *mut c_char) {
     }
 }
 fn main() {
+    #[cfg(target_env = "gnu")]
+    if std::env::var_os("MALLOC_ARENA_MAX").is_none()
+        && std::env::var_os("GLIBC_TUNABLES").is_none()
+    {
+        unsafe extern "C" {
+            fn mallopt(param: i32, value: i32) -> i32;
+        }
+        // Qt/UI and one syntax/search worker share a small number of arenas.
+        unsafe {
+            mallopt(-8, 2);
+        } // glibc M_ARENA_MAX
+    }
     let mut cli = std::env::args_os().skip(1);
     match cli.next().as_deref().and_then(|s| s.to_str()) {
         Some("grammars") => {
@@ -107,7 +134,6 @@ mod tests {
 
 mod edit;
 
-mod buffer;
 mod history;
 mod syntax;
 #[unsafe(no_mangle)]
@@ -205,3 +231,18 @@ mod instance;
 mod pager;
 mod preferences;
 mod search;
+
+#[cfg(test)]
+#[test]
+fn bounded_completion_keeps_exact_order() {
+    let text = (0..10_000)
+        .rev()
+        .map(|n| format!("word{n:05} "))
+        .collect::<String>();
+    let expected = (0..12).map(|n| format!("word{n:05}")).collect::<Vec<_>>();
+    assert_eq!(suggestions(&text, "WoRd"), expected);
+    assert_eq!(
+        suggestions("Äpfel äpfel αβγ Äpfel ä", "ÄP"),
+        ["Äpfel", "äpfel"]
+    );
+}

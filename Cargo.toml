@@ -6,7 +6,6 @@ default-run = "myted"
 license = "MIT"
 
 [dependencies]
-jumprope = { version = "1.1.2", features = ["wchar_conversion"] }
 memchr = "2.8.4"
 regex = "1"
 serde_json = "1"

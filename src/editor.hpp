@@ -3,8 +3,7 @@
 class Editor : public QPlainTextEdit {
     QWidget *gutter;
     QTimer caretHold;
-    void *rope = rope_new();
-    QMetaObject::Connection ropeConnection;
+    QMetaObject::Connection changeConnection;
     int changeCount = 0, changePos = 0, changeRemoved = 0;
     QString changeInserted;
     QString rawText() const {
@@ -12,21 +11,15 @@ class Editor : public QPlainTextEdit {
         text.replace(QChar::ParagraphSeparator, '\n');
         return text;
     }
-    void resetRope() {
-        auto text = rawText();
-        rope_reset(rope, text.utf16(), text.size());
-    }
-    void bindRope() {
-        QObject::disconnect(ropeConnection);
-        resetRope();
-        ropeConnection = connect(document(), &QTextDocument::contentsChange, this,
+    void bindChanges() {
+        QObject::disconnect(changeConnection);
+        changeConnection = connect(document(), &QTextDocument::contentsChange, this,
                                  [this](int pos, int removed, int added) {
                                      // Qt includes an implicit final paragraph marker in some change
                                      // notifications.
                                      int end = document()->characterCount() - 1;
                                      if (pos > end || pos + added > end) {
                                          changeCount = 2;
-                                         resetRope();
                                          return;
                                      }
                                      if (!extra.isEmpty())
@@ -36,10 +29,7 @@ class Editor : public QPlainTextEdit {
                                      c.setPosition(pos + added, QTextCursor::KeepAnchor);
                                      auto text = c.selectedText();
                                      text.replace(QChar::ParagraphSeparator, '\n');
-                                     if (!rope_edit(rope, pos, removed, text.utf16(), text.size())) {
-                                         changeCount = 2;
-                                         resetRope();
-                                     } else if (++changeCount == 1) {
+                                     if (++changeCount == 1) {
                                          changePos = pos;
                                          changeRemoved = removed;
                                          changeInserted = text;
@@ -59,6 +49,8 @@ class Editor : public QPlainTextEdit {
     void recordRevision() {
         bool direct = changeCount == 1;
         changeCount = 0;
+        QString inserted;
+        inserted.swap(changeInserted);
         if (switching)
             return;
         auto cursors = cursorState();
@@ -68,7 +60,7 @@ class Editor : public QPlainTextEdit {
                                   document()->characterCount() - 1, time.constData(), cursors.constData(),
                                   cursors.size() / 2);
         };
-        if (!direct || !record(changeInserted, changePos, changeRemoved))
+        if (!direct || !record(inserted, changePos, changeRemoved))
             record(rawText(), -1, 0);
     }
     void restoreRevision(int index) {
@@ -118,7 +110,7 @@ class Editor : public QPlainTextEdit {
         fresh->setPlainText(text);
         highlight->setDocument(nullptr);
         setDocument(fresh);
-        bindRope();
+        bindChanges();
         highlight->setDocument(fresh);
         highlight->watchDocument(fresh);
         highlight->refresh();
@@ -210,7 +202,6 @@ public:
         clearCursors();
         document()->setUndoRedoEnabled(false);
         QPlainTextEdit::setPlainText(QString(text).replace(QChar::LineSeparator, '\n'));
-        resetRope();
         history_free(history);
         history = history_new();
         switching = false;
@@ -297,22 +288,19 @@ public:
             restoreRevision(i);
     }
     size_t characters(int start, int end) const { return grapheme_count(history, start, end); }
-    size_t wordsInBuffer() const { return rope_words(rope); }
+    size_t wordsInBuffer() const {
+        if(switching || changeCount) { auto text=rawText(); return utf16_words(text.utf16(),text.size()); }
+        size_t len=0; const auto *text=history_text(history,&len); return utf16_words(text,len);
+    }
     QString searchSnapshot() const {
+        if (switching || changeCount) return rawText();
         size_t size = 0;
         auto *text = history_text(history, &size);
         return QString(reinterpret_cast<const QChar *>(text), qsizetype(size));
     }
-    QString toPlainText() const {
-        size_t len = 0;
-        auto *data = rope_text(rope, &len);
-        auto text = QString::fromUtf16(reinterpret_cast<const char16_t *>(data), len);
-        rope_text_free(data, len);
-        return text;
-    }
+    QString toPlainText() const { return searchSnapshot(); }
     ~Editor() override {
-        QObject::disconnect(ropeConnection);
-        rope_free(rope);
+        QObject::disconnect(changeConnection);
         history_free(history);
         pager_free(pager);
     }
@@ -347,7 +335,7 @@ public:
         setLineWrapMode(QPlainTextEdit::WidgetWidth);
         document()->setParent(documentOwner);
         document()->setUndoRedoEnabled(false);
-        bindRope();
+        bindChanges();
         highlight = new Highlight(this);
         gutter = new QWidget(this);
         gutter->setAttribute(Qt::WA_OpaquePaintEvent);
@@ -355,10 +343,15 @@ public:
         // Keep the native thumb tracking input, but lay out only the latest position per frame.
         for (auto *bar : {verticalScrollBar(), horizontalScrollBar()}) {
             auto *frame = new QTimer(bar);
+            frame->setObjectName("mytedScrollFrame");
+            frame->setSingleShot(true);
             frame->setTimerType(Qt::PreciseTimer);
-            connect(bar, &QScrollBar::sliderPressed, this, [bar, frame] {
+            connect(bar, &QScrollBar::sliderPressed, this, [bar] {
                 bar->setTracking(false);
-                frame->start(int(1000 / qBound(30., bar->screen()->refreshRate(), 240.)));
+            });
+            connect(bar, &QScrollBar::sliderMoved, this, [bar, frame] {
+                if (bar->isSliderDown() && bar->value() != bar->sliderPosition() && !frame->isActive())
+                    frame->start(int(1000 / qBound(30., bar->screen()->refreshRate(), 240.)));
             });
             connect(frame, &QTimer::timeout, this, [bar] {
                 if (bar->value() != bar->sliderPosition())
