@@ -704,7 +704,8 @@ public:
         if(graph.rowsImported()!=imports+1||graph.parentRow(last+1)!=revisions/2||
            graph.savedRevision()!=last||graph.activeRevision()!=last+1||
            graph.hit(graph.viewportPoint(last+1))!=last+1)return false;
-        if(!jump(0))return false;sync();QApplication::processEvents();
+        if(!jump(0))return false;
+        sync();QApplication::processEvents();
         if(graph.rowsImported()!=imports+1||graph.activeRevision()!=0||graph.savedRevision()!=last)return false;
         int activated=-1;graph.activate=[&](int i){activated=i;};
         const auto at=graph.viewportPoint(0);
