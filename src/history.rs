@@ -165,6 +165,105 @@ fn unpack(encoded: &str) -> Option<Vec<u16>> {
 fn absent() -> i32 {
     -1
 }
+const MIB_UNITS: usize = 1024 * 1024;
+const MERGED_INSERT_LIMIT: usize = 64 * 1024;
+const MAX_REPLAY_GROUPS: u16 = 64;
+
+// Derived from existing immutable delta nodes, never serialized. Bound both
+// replay work and decoded payload, independently of raw revision count.
+#[derive(Clone, Copy, Default)]
+struct ReplayBudget {
+    depth: u16,
+    groups: u16,
+    inserted: u32,
+    run_units: u32,
+    payload_units: u32,
+}
+impl ReplayBudget {
+    fn after(parent: &Revision, offset: usize, removed: usize, inserted: usize) -> Self {
+        let previous = parent.replay;
+        let previous_offset = usize::try_from(parent.offset).ok();
+        let adjacent_insert = removed == 0
+            && parent.removed == 0
+            && previous_offset.and_then(|p| p.checked_add(previous.inserted as usize)) == Some(offset)
+            && (previous.run_units as usize)
+                .checked_add(inserted)
+                .is_some_and(|n| n <= MERGED_INSERT_LIMIT);
+        let adjacent_delete = inserted == 0
+            && removed != 0
+            && previous.inserted == 0
+            && parent.removed != 0
+            && previous_offset.is_some_and(|p| offset == p || offset.checked_add(removed) == Some(p));
+        let joined = adjacent_insert || adjacent_delete;
+        let inserted = u32::try_from(inserted).unwrap_or(u32::MAX);
+        Self {
+            depth: previous.depth.saturating_add(1),
+            groups: previous.groups.saturating_add(u16::from(!joined)),
+            inserted,
+            run_units: if joined {
+                previous.run_units.saturating_add(inserted)
+            } else {
+                inserted
+            },
+            payload_units: previous.payload_units.saturating_add(inserted),
+        }
+    }
+
+    fn needs_snapshot(self, text_units: usize) -> bool {
+        // Small buffers retain the original 64-revision rule. Large ones can
+        // defer costly snapshots during compact typing runs, but never replay
+        // more groups than before or decode an unbounded chain/payload.
+        let scale = text_units.saturating_add(MIB_UNITS / 2) / MIB_UNITS;
+        let depth_limit = MAX_REPLAY_GROUPS * scale.clamp(1, 16) as u16;
+        self.depth >= depth_limit
+            || self.groups >= MAX_REPLAY_GROUPS
+            || (self.depth >= MAX_REPLAY_GROUPS
+                && text_units >= MIB_UNITS
+                && self.payload_units as usize >= (text_units / 4).max(256 * 1024))
+    }
+}
+
+// Coalesce only operations whose intermediate UTF-16 boundaries are known
+// to be legal. In particular, don't mask a malformed deletion that splits a
+// surrogate pair merely because a later deletion removes the other half.
+fn merge_replay(text: &[u16], previous: &mut Delta, next: &mut Delta) -> bool {
+    if previous.removed == 0
+        && next.removed == 0
+        && previous.offset.checked_add(previous.inserted.len()) == Some(next.offset)
+        && previous
+            .inserted
+            .len()
+            .checked_add(next.inserted.len())
+            .is_some_and(|n| n <= MERGED_INSERT_LIMIT)
+    {
+        previous.inserted.append(&mut next.inserted);
+        return true;
+    }
+    if previous.inserted.is_empty()
+        && next.inserted.is_empty()
+        && previous.removed != 0
+        && next.removed != 0
+    {
+        let Some(removed) = previous.removed.checked_add(next.removed) else {
+            return false;
+        };
+        let Some(end) = previous.offset.checked_add(previous.removed) else {
+            return false;
+        };
+        if next.offset == previous.offset && !text.get(end).is_some_and(|&c| low(c)) {
+            previous.removed = removed;
+            return true;
+        }
+        if next.offset.checked_add(next.removed) == Some(previous.offset)
+            && !text.get(previous.offset).is_some_and(|&c| low(c))
+        {
+            previous.offset = next.offset;
+            previous.removed = removed;
+            return true;
+        }
+    }
+    false
+}
 #[derive(Clone, Serialize, Deserialize)]
 struct Revision {
     parent: i32,
@@ -177,7 +276,7 @@ struct Revision {
     #[serde(default)]
     removed: usize,
     #[serde(skip)]
-    depth: usize,
+    replay: ReplayBudget,
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct History {
@@ -211,24 +310,51 @@ impl History {
         }
     }
     fn reconstruct(&self, mut i: usize) -> Option<Vec<u16>> {
+        let replay = self.nodes.get(i)?.replay;
         let mut chain = vec![];
         while self.nodes[i].offset >= 0 {
             chain.push(i);
             i = self.nodes[i].parent as usize;
         }
         let mut text = unpack(&self.nodes[i].text)?;
-        for j in chain.into_iter().rev() {
-            let n = &self.nodes[j];
-            if !apply(
-                &mut text,
-                Delta {
+        // Scattered edits have no adjacent replay runs. Preserve the original
+        // direct splice loop, without even testing merge eligibility per edit.
+        if replay.groups == replay.depth {
+            for j in chain.into_iter().rev() {
+                let n = &self.nodes[j];
+                if !apply(&mut text, Delta {
                     offset: n.offset as usize,
                     removed: n.removed,
                     inserted: unpack(&n.text)?,
-                },
-            ) {
+                }) {
+                    return None;
+                }
+            }
+            return Some(text);
+        }
+        let mut pending: Option<Delta> = None;
+        for j in chain.into_iter().rev() {
+            let n = &self.nodes[j];
+            let mut delta = Delta {
+                offset: n.offset as usize,
+                removed: n.removed,
+                inserted: unpack(&n.text)?,
+            };
+            if let Some(previous) = pending.as_mut()
+                && merge_replay(&text, previous, &mut delta)
+            {
+                continue;
+            }
+            if let Some(previous) = pending.replace(delta)
+                && !apply(&mut text, previous)
+            {
                 return None;
             }
+        }
+        if let Some(previous) = pending
+            && !apply(&mut text, previous)
+        {
+            return None;
         }
         Some(text)
     }
@@ -252,15 +378,16 @@ impl History {
             {
                 return None;
             }
-            let mut size = unpack(&n.text)?.len();
-            let mut depth = 0;
+            let inserted = unpack(&n.text)?.len();
+            let mut size = inserted;
+            let mut replay = ReplayBudget::default();
             if n.offset >= 0 {
                 let parent = n.parent as usize;
                 if (n.offset as usize).checked_add(n.removed)? > sizes[parent] {
                     return None;
                 }
                 size = size.checked_add(sizes[parent] - n.removed)?;
-                depth = h.nodes[parent].depth + 1;
+                replay = ReplayBudget::after(&h.nodes[parent], n.offset as usize, n.removed, inserted);
             }
             if size > i32::MAX as usize
                 || n.cursors
@@ -271,7 +398,7 @@ impl History {
                 return None;
             }
             sizes.push(size);
-            h.nodes[i].depth = depth;
+            h.nodes[i].replay = replay;
         }
         h.text = h.reconstruct(h.current as usize)?;
         h.retained_lossless = true;
@@ -312,16 +439,22 @@ impl History {
             }
             diff(&self.text, data)
         };
-        let mut depth = if parent < 0 {
-            0
+        let mut replay = if parent < 0 {
+            ReplayBudget::default()
         } else {
-            self.nodes[parent as usize].depth + 1
+            ReplayBudget::after(
+                &self.nodes[parent as usize],
+                delta.offset,
+                delta.removed,
+                delta.inserted.len(),
+            )
         };
-        if depth >= 64 {
-            depth = 0
+        let next_len = self.text.len() - delta.removed + delta.inserted.len();
+        if replay.needs_snapshot(next_len) {
+            replay = ReplayBudget::default();
         }
         let (offset, removed) = (delta.offset as i32, delta.removed);
-        let payload = (depth != 0).then(|| pack(&delta.inserted));
+        let payload = (replay.depth != 0).then(|| pack(&delta.inserted));
         let lossless = self.retained_lossless &&
             char::decode_utf16(delta.inserted.iter().copied()).all(|c|c.is_ok());
         if !apply(&mut self.text, delta) {
@@ -341,9 +474,9 @@ impl History {
             text: payload.unwrap_or_else(|| pack(&self.text)),
             time,
             cursors,
-            offset: if depth == 0 { -1 } else { offset },
-            removed: if depth == 0 { 0 } else { removed },
-            depth,
+            offset: if replay.depth == 0 { -1 } else { offset },
+            removed: if replay.depth == 0 { 0 } else { removed },
+            replay,
         });
         true
     }
@@ -641,6 +774,28 @@ impl History {
 mod branch_tests {
     use super::*;
     use serde_json::json;
+    fn sequential(h: &History, mut i: usize) -> Option<Vec<u16>> {
+        let mut chain = Vec::new();
+        while h.nodes.get(i)?.offset >= 0 {
+            chain.push(i);
+            i = h.nodes[i].parent.try_into().ok()?;
+        }
+        let mut text = unpack(&h.nodes.get(i)?.text)?;
+        for i in chain.into_iter().rev() {
+            let node = &h.nodes[i];
+            if !apply(&mut text, Delta {
+                offset: node.offset as usize,
+                removed: node.removed,
+                inserted: unpack(&node.text)?,
+            }) {
+                return None;
+            }
+        }
+        Some(text)
+    }
+    fn snapshots(h: &History) -> usize {
+        h.nodes.iter().filter(|n| n.offset < 0).count()
+    }
     #[test]
     fn qt_import_and_invalid_nodes() {
         let mut tree = json!({"current":0,"saved":0,"nodes":[{"parent":-1,"preferred":-1,"text":"AAAAB3gBCyxR+DB/RgMADOMDjQ==","time":"2025-01-01T12:00:00.000","cursors":[[0,5]]}]});
@@ -680,7 +835,8 @@ mod branch_tests {
         }
         let mut h = History::validated(&serde_json::to_string(&h).unwrap()).unwrap();
         for (i, v) in versions.iter().enumerate() {
-            assert_eq!(&h.reconstruct(i).unwrap(), v)
+            assert_eq!(&h.reconstruct(i).unwrap(), v);
+            assert_eq!(&sequential(&h,i).unwrap(), v);
         }
         h.jump(4, vec![], None).unwrap();
         assert!(h.record(&[65], -1, 0, 1, String::new(), vec![]));
@@ -762,5 +918,118 @@ mod branch_tests {
         h.jump(-3,vec![[i32::MAX,i32::MAX]],None).unwrap();
         assert_eq!(h.nodes[0].cursors,old);
         assert!(History::validated(&serde_json::to_string(&h).unwrap()).is_some());
+    }
+    #[test]
+    fn checkpoint_budget_and_contiguous_replay_survive_reload() {
+        let base = vec![65u16; 4 * MIB_UNITS];
+        let mut h = History::new();
+        assert!(h.record(&base,-1,0,base.len(),String::new(),vec![]));
+        for _ in 0..192 {
+            let pos=h.text.len();
+            assert!(h.record(&[66],pos as i32,0,pos+1,String::new(),vec![]));
+        }
+        assert_eq!(snapshots(&h),1);
+        assert_eq!(h.nodes[192].replay.groups,1);
+        assert_eq!(h.nodes[192].replay.depth,192);
+        for i in [1,63,127,191] {
+            assert_eq!(h.reconstruct(i),sequential(&h,i));
+        }
+        let serialized=serde_json::to_string(&h).unwrap();
+        let tree:serde_json::Value=serde_json::from_str(&serialized).unwrap();
+        assert!(tree["nodes"].as_array().unwrap().iter().all(|n| n.get("replay").is_none() && n.get("depth").is_none()));
+        let mut h=History::validated(&serialized).unwrap();
+        assert_eq!(h.nodes[192].replay.groups,1);
+        for _ in 192..256 {
+            let pos=h.text.len();
+            assert!(h.record(&[66],pos as i32,0,pos+1,String::new(),vec![]));
+        }
+        assert_eq!(snapshots(&h),2);
+        assert_eq!(h.nodes[256].offset,-1);
+        let far=h.reconstruct(255).unwrap();
+        h.jump(64,vec![],None).unwrap();
+        assert!(h.record(&[67],h.text.len() as i32,0,h.text.len()+1,String::new(),vec![]));
+        assert_eq!(h.nodes[h.current as usize].replay.depth,65);
+        assert_eq!(h.nodes[h.current as usize].replay.groups,1);
+        assert_eq!(h.reconstruct(255).unwrap(),far);
+        assert_eq!(h.reconstruct(h.current as usize).unwrap(),sequential(&h,h.current as usize).unwrap());
+        assert!(History::validated(&serde_json::to_string(&h).unwrap()).is_some());
+    }
+    #[test]
+    fn scattered_small_and_payload_budgets_remain_bounded() {
+        let base = vec![65u16; 4 * MIB_UNITS];
+        let mut scattered=History::new();
+        assert!(scattered.record(&base,-1,0,base.len(),String::new(),vec![]));
+        for i in 0..64 {
+            let pos=scattered.text.len()-if i%2==0 {8} else {16};
+            assert!(scattered.record(&[66],pos as i32,0,scattered.text.len()+1,String::new(),vec![]));
+        }
+        assert_eq!(scattered.nodes[63].replay.groups,63);
+        assert_eq!(snapshots(&scattered),2);
+        assert_eq!(scattered.reconstruct(63),sequential(&scattered,63));
+        let mut deletes=History::new();
+        assert!(deletes.record(&base,-1,0,base.len(),String::new(),vec![]));
+        for _ in 0..192 {
+            assert!(deletes.record(&[],deletes.text.len() as i32-1,1,deletes.text.len()-1,String::new(),vec![]));
+        }
+        assert_eq!(snapshots(&deletes),1);
+        assert_eq!(deletes.nodes[192].replay.groups,1);
+        assert_eq!(deletes.reconstruct(191),sequential(&deletes,191));
+        let mut payload=History::new();
+        assert!(payload.record(&base,-1,0,base.len(),String::new(),vec![]));
+        let large=vec![67u16;2*MIB_UNITS];
+        assert!(payload.record(&large,base.len() as i32,0,base.len()+large.len(),String::new(),vec![]));
+        assert_eq!(snapshots(&payload),1);
+        for _ in 1..64 {
+            assert!(payload.record(&[66],payload.text.len() as i32,0,payload.text.len()+1,String::new(),vec![]));
+        }
+        assert_eq!(snapshots(&payload),2);
+        let mut small=History::new();
+        assert!(small.record(&[65],-1,0,1,String::new(),vec![]));
+        for _ in 0..64 {
+            assert!(small.record(&[66],small.text.len() as i32,0,small.text.len()+1,String::new(),vec![]));
+        }
+        assert_eq!(snapshots(&small),2);
+    }
+    #[test]
+    fn coalescing_does_not_hide_invalid_unicode_intermediates() {
+        let base:Vec<_>="😀😃x".encode_utf16().collect();
+        for positions in [[0,0],[2,0]] {
+            let mut h=History::new();
+            assert!(h.record(&base,-1,0,base.len(),String::new(),vec![]));
+            for pos in positions {
+                assert!(h.record(&[],pos,2,h.text.len()-2,String::new(),vec![]));
+            }
+            assert_eq!(h.reconstruct(2),Some(vec![b'x' as u16]));
+            assert_eq!(h.reconstruct(2),sequential(&h,2));
+        }
+        for (first,second,removed,inserted) in [(0,0,1,vec![]),(1,0,1,vec![]),(1,2,0,vec![65])] {
+            let mut h=History::new();
+            assert!(h.record(&base,-1,0,base.len(),String::new(),vec![]));
+            let mut tree=serde_json::to_value(h).unwrap();
+            for (i,pos) in [first,second].into_iter().enumerate() {
+                tree["nodes"].as_array_mut().unwrap().push(json!({
+                    "parent":i,"preferred":-1,"text":pack(&inserted),"time":"","cursors":[],
+                    "offset":pos,"removed":removed
+                }));
+            }
+            tree["current"]=json!(2);
+            let mut malformed:History=serde_json::from_value(tree.clone()).unwrap();
+            malformed.nodes[2].replay.depth=2;
+            malformed.nodes[2].replay.groups=1;
+            assert!(sequential(&malformed,2).is_none());
+            assert!(malformed.reconstruct(2).is_none());
+            assert!(History::validated(&tree.to_string()).is_none());
+        }
+    }
+    #[test]
+    fn merged_insert_buffer_has_a_hard_bound() {
+        let mut first=Delta{offset:0,removed:0,inserted:vec![65;MERGED_INSERT_LIMIT-1]};
+        let mut next=Delta{offset:MERGED_INSERT_LIMIT-1,removed:0,inserted:vec![66]};
+        assert!(merge_replay(&[],&mut first,&mut next));
+        assert_eq!(first.inserted.len(),MERGED_INSERT_LIMIT);
+        let mut overflow=Delta{offset:MERGED_INSERT_LIMIT,removed:0,inserted:vec![67]};
+        assert!(!merge_replay(&[],&mut first,&mut overflow));
+        assert_eq!(first.inserted.len(),MERGED_INSERT_LIMIT);
+        assert_eq!(overflow.inserted,[67]);
     }
 }

@@ -1123,7 +1123,107 @@ static bool undoSpliceVisual() {
     editor.redo();
     return editor.toPlainText()==changed&&editor.document()->toPlainText()==changed;
 }
+static bool checkpointPerf() {
+    constexpr int edits=192;
+    for (int m : {4,16}) {
+        QString initial;
+        initial.resize(m*1024*1024);
+        auto *units=initial.data();quint32 seed=19317;
+        for(int i=0;i<initial.size();++i) {
+            seed^=seed<<13;seed^=seed>>17;seed^=seed<<5;
+            units[i]=i%65==64?QChar('\n'):QChar(m==4?'a'+i%23:'!'+seed%90);
+        }
+        for (int offset : {8,int(initial.size()/2),int(initial.size()-8)}) {
+            Editor editor;
+            editor.setLineWrapMode(QPlainTextEdit::NoWrap);
+            editor.resize(800,500);editor.show();
+            editor.highlight->overrideLanguage="Plain Text";
+            editor.setPlainText(initial);
+            QTextCursor c(editor.document());c.setPosition(offset);editor.setTextCursor(c);
+            editor.highlight->waitForHighlight();QApplication::processEvents();
+            QList<qint64> times;
+            for(int i=0;i<edits;++i) {
+                QKeyEvent key(QEvent::KeyPress,Qt::Key_X,Qt::NoModifier,"x");
+                QElapsedTimer timer;timer.start();QApplication::sendEvent(&editor,&key);
+                times.append(timer.nsecsElapsed()/1000);
+                if((i+1)%16==0)QApplication::processEvents();
+            }
+            auto expected=[&](int n){auto text=initial;text.insert(offset,QString(n,QChar('x')));return text;};
+            if(editor.toPlainText()!=expected(edits)||editor.document()->toPlainText()!=expected(edits))return false;
+            auto tree=editor.historyJson();auto nodes=tree["nodes"].toArray();
+            if(nodes.size()!=edits+1)return false;
+            int checkpoints=0;qsizetype encoded=0;
+            for(const auto &node:nodes){auto rev=node.toObject();encoded+=rev["text"].toString().size();
+                if(rev["offset"].toInt(-1)<0)++checkpoints;}
+            QList<qint64> sorted=times;std::sort(sorted.begin(),sorted.end());
+            fprintf(stderr,"typing %dMi UTF16 offset=%d p50=%lld p95=%lld p99=%lld max=%lld us; edits64/128/192=%lld/%lld/%lld us; snapshots=%d payload=%lld bytes\n",m,offset,
+                (long long)sorted[edits/2],(long long)sorted[edits*95/100],(long long)sorted[edits*99/100],(long long)sorted.last(),
+                (long long)times[63],(long long)times[127],(long long)times[191],checkpoints,(long long)encoded);
+            tree={};nodes={};
+            for(int target:{1,191,63,127}) {
+                QElapsedTimer timer;timer.start();editor.jumpHistory(target);auto elapsed=timer.nsecsElapsed()/1000;
+                if(editor.toPlainText()!=expected(target)||editor.document()->toPlainText()!=expected(target))return false;
+                fprintf(stderr,"branch %dMi offset=%d target=%d %lld us\n",m,offset,target,(long long)elapsed);
+            }
+        }
+    }
+    return true;
+}
+static bool checkpointExtraPerf() {
+    for (bool scattered : {true,false}) {
+        const int edits=scattered?192:1024;
+        QString initial;initial.resize(16*1024*1024);
+        auto *units=initial.data();quint32 seed=19317;
+        for(int i=0;i<initial.size();++i) {
+            seed^=seed<<13;seed^=seed>>17;seed^=seed<<5;
+            units[i]=i%65==64?QChar('\n'):QChar(scattered?'!'+seed%90:'a'+i%23);
+        }
+        Editor editor;editor.setLineWrapMode(QPlainTextEdit::NoWrap);
+        editor.resize(800,500);editor.show();editor.highlight->overrideLanguage="Plain Text";
+        editor.setPlainText(initial);
+        QTextCursor c(editor.document());c.setPosition(8);editor.setTextCursor(c);
+        editor.highlight->waitForHighlight();QApplication::processEvents();
+        QList<qint64> times;
+        for(int i=0;i<edits;++i) {
+            if(scattered){c=editor.textCursor();c.setPosition(i%2?16:8);editor.setTextCursor(c);}
+            QKeyEvent key(QEvent::KeyPress,Qt::Key_X,Qt::NoModifier,"x");
+            QElapsedTimer timer;timer.start();QApplication::sendEvent(&editor,&key);
+            times.append(timer.nsecsElapsed()/1000);
+            if((i+1)%16==0)QApplication::processEvents();
+        }
+        auto expected=[&](int n){
+            auto text=initial;
+            if(scattered) {
+                for(int i=0;i<n;++i)text.insert(i%2?16:8,QChar('x'));
+            } else {
+                text.insert(8,QString(n,QChar('x')));
+            }
+            return text;
+        };
+        if(editor.toPlainText()!=expected(edits)||editor.document()->toPlainText()!=expected(edits))return false;
+        auto tree=editor.historyJson();auto nodes=tree["nodes"].toArray();
+        if(nodes.size()!=edits+1)return false;
+        int checkpoints=0;qsizetype encoded=0;
+        for(const auto &node:nodes){auto rev=node.toObject();encoded+=rev["text"].toString().size();
+            if(rev["offset"].toInt(-1)<0)++checkpoints;}
+        QList<qint64> sorted=times;std::sort(sorted.begin(),sorted.end());
+        fprintf(stderr,"%s %d edits p50=%lld p95=%lld p99=%lld max=%lld us; edits64/128/last=%lld/%lld/%lld us; snapshots=%d payload=%lld bytes\n",
+            scattered?"scattered":"long contiguous",edits,(long long)sorted[edits/2],(long long)sorted[edits*95/100],(long long)sorted[edits*99/100],(long long)sorted.last(),
+            (long long)times[63],(long long)times[127],(long long)times.last(),checkpoints,(long long)encoded);
+        tree={};nodes={};
+        for(int target:{1,edits-1,edits/2-1,edits}) {
+            QElapsedTimer timer;timer.start();editor.jumpHistory(target);auto elapsed=timer.nsecsElapsed()/1000;
+            if(editor.toPlainText()!=expected(target)||editor.document()->toPlainText()!=expected(target))return false;
+            fprintf(stderr,"%s branch target=%d %lld us\n",scattered?"scattered":"long contiguous",target,(long long)elapsed);
+        }
+    }
+    return true;
+}
 static std::optional<int> runWindowChecks(QApplication &app) {
+    if (qEnvironmentVariableIsSet("MYTED_CHECKPOINT_EXTRA"))
+        return checkpointExtraPerf() ? 0 : 148;
+    if (qEnvironmentVariableIsSet("MYTED_CHECKPOINT_PERF"))
+        return checkpointPerf() ? 0 : 147;
     if (qEnvironmentVariableIsSet("MYTED_UNDO_SPLICE_VISUAL"))
         return undoSpliceVisual() ? 0 : 146;
     if (qEnvironmentVariableIsSet("MYTED_UNDO_SPLICE_PERF"))
