@@ -142,6 +142,12 @@ public:
             check(width()<=requested.width()+2&&height()<=requested.height()+2,"find bar does not impose desktop-width window",requested);
             verifySearch(requested);
         }
+        // Mirror the same responsive layout under RTL without recreating
+        // either line edit or losing their input.
+        const auto oldDirection=searchPanel->layoutDirection();auto *findIdentity=findField,*replaceIdentity=replaceField;
+        searchPanel->setLayoutDirection(Qt::RightToLeft);resize(360,540);settle();verifySearch(QSize(360,540));
+        check(findField==findIdentity&&replaceField==replaceIdentity&&replaceField->text()==QStringLiteral("replacement"),"RTL retains native search fields",QSize(360,540));
+        searchPanel->setLayoutDirection(oldDirection);resize(900,650);settle();
         historyPanel->show();settle();
         auto *graph=historyGraph;
         for(const QSize requested:{QSize(640,500),QSize(1250,240),QSize(500,850),QSize(900,650),QSize(540,420)}){

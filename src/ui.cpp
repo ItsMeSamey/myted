@@ -58,7 +58,9 @@ class SearchFlow final : public QLayout {
                     auto *item=items[i];if(item->isEmpty())continue;
                     const int w=qMin(available,preferredWidth(item)+(i==stretch?extra:0));
                     const int h=qMin(height,qMax(item->minimumSize().height(),item->sizeHint().height()));
-                    item->setGeometry(QRect(x,y+(height-h)/2,w,h));x+=w+spacing();
+                    const QRect geometry(x,y+(height-h)/2,w,h);
+                    const auto direction=parentWidget()?parentWidget()->layoutDirection():Qt::LeftToRight;
+                    item->setGeometry(QStyle::visualRect(direction,rect,geometry));x+=w+spacing();
                 }
             }
             y+=height;rows=true;first=end;

@@ -59,6 +59,10 @@ check() {
     local scale
     for scale in 1 1.25 2; do
         QT_QPA_PLATFORM=offscreen QT_STYLE_OVERRIDE=breeze QT_SCALE_FACTOR="$scale" XDG_STATE_HOME="$state" MYTED_SLIM_STYLE_SMOKE=1 "$srcdir/target/release/myted"
+        local layout_state
+        layout_state=$(mktemp -d "$srcdir/layout-edge.XXXXXX")
+        QT_QPA_PLATFORM=offscreen QT_STYLE_OVERRIDE=breeze QT_SCALE_FACTOR="$scale" XDG_STATE_HOME="$layout_state" MYTED_LAYOUT_EDGE_SMOKE=1 "$srcdir/target/release/myted"
+        rm -rf "$layout_state"
     done
     QT_QPA_PLATFORM=offscreen XDG_STATE_HOME="$state" MYTED_SEARCH_COUNT_COALESCING=1 "$srcdir/target/release/myted"
     QT_QPA_PLATFORM=offscreen XDG_STATE_HOME="$state" MYTED_SCROLL_END_SMOKE=1 "$srcdir/target/release/myted"
