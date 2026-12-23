@@ -1,4 +1,5 @@
 #include "editor.hpp"
+#include "sharp_style.hpp"
 #include <optional>
 
 class MenuBar : public QMenuBar {
@@ -834,8 +835,6 @@ class Window : public QMainWindow {
     void preference(const char *key, bool value = true) {
         auto was = prefs;
         prefs = workspace_preferences(model.get(), key, value);
-        if (prefs.dark != was.dark)
-            theme();
         if (prefs.systemTitle != was.systemTitle) {
             auto state = windowState();
             setWindowFlag(Qt::FramelessWindowHint, !prefs.systemTitle);
@@ -862,60 +861,39 @@ class Window : public QMainWindow {
         tabs->setCurrentIndex(workspace_cycle(model.get(), stack->currentIndex(), back));
     }
     void themeEditor(Editor *editor) {
-        auto palette=qApp->palette();
-        if(prefs.dark)palette.setColor(QPalette::Base,palette.color(QPalette::Base).darker(108));
-        editor->setPalette(palette);
-        editor->highlight->dark=prefs.dark;
+        // UI roles are inherited directly from Qt's live desktop palette.
+        // The syntax engine only needs to know which background it is on.
+        editor->highlight->dark=qApp->palette().color(QPalette::Base).lightness()<128;
+    }
+    bool paletteQueued=false;
+    void refreshPalette() {
+        paletteQueued=false;
+        for(auto &d:docs){
+            const bool usedDark=d.editor->highlight->dark;
+            themeEditor(d.editor);
+            if(usedDark!=d.editor->highlight->dark)d.editor->highlight->refresh();
+            if(d.editor->isVisible()){
+                d.editor->refreshGutter();
+                if(!d.editor->extra.isEmpty())d.editor->paintCursors(false);
+            }
+        }
+        if(historyPanel&&historyPanel->isVisible()&&!docs.isEmpty()){
+            if(isVisible()&&!isMinimized()&&(!windowHandle()||windowHandle()->isExposed()))
+                current().editor->showHistory(historyPanel,historyGraph);
+            else historyDeferred=true;
+        }
+    }
+    void queuePaletteRefresh(){
+        if(paletteQueued)return;
+        paletteQueued=true;
+        // Deliver once after Qt has propagated its new palette/style to the
+        // actual widgets. No polling or overriding the global palette.
+        QMetaObject::invokeMethod(this,[this]{refreshPalette();},Qt::QueuedConnection);
     }
     void theme() {
-        // Match desktop/MyFM native style, KDE palette and icon theme. Do not
-        // replace the style with Fusion or globally restyle menu controls.
-        QSettings kde(QStandardPaths::writableLocation(QStandardPaths::ConfigLocation)+"/kdeglobals",QSettings::IniFormat);
-        const auto iconTheme=kde.value("Icons/Theme").toString();
-        if(!iconTheme.isEmpty())QIcon::setThemeName(iconTheme);
-        auto roots=QIcon::themeSearchPaths();
-        for(const auto &root:QStandardPaths::locateAll(QStandardPaths::GenericDataLocation,"icons",QStandardPaths::LocateDirectory))
-            if(!roots.contains(root))roots<<root;
-        if(!roots.contains("/usr/share/icons"))roots<<"/usr/share/icons";
-        QIcon::setThemeSearchPaths(roots);
-        auto palette=qApp->style()->standardPalette();
-        auto read=[&](const char *group,const char *key,QColor fallback){
-            auto v=kde.value(QString("Colors:")+group+"/"+key);auto parts=v.toStringList();
-            if(parts.size()!=3)parts=v.toString().split(',');
-            if(parts.size()==3){bool ok[3];int rgb[3];for(int i=0;i<3;++i)rgb[i]=parts[i].toInt(&ok[i]);
-                if(ok[0]&&ok[1]&&ok[2]&&rgb[0]>=0&&rgb[0]<=255&&rgb[1]>=0&&rgb[1]<=255&&rgb[2]>=0&&rgb[2]<=255)return QColor(rgb[0],rgb[1],rgb[2]);}
-            return fallback;
-        };
-        const auto desktopBg=read("Window","BackgroundNormal",palette.color(QPalette::Window));
-        const bool match=(desktopBg.lightness()<128)==prefs.dark;
-        auto color=[&](QPalette::ColorRole role,const char *group,const char *key,const char *night,const char *day){
-            const QColor fallback(prefs.dark?night:day);
-            palette.setColor(role,match?read(group,key,fallback):fallback);
-        };
-        color(QPalette::Window,"Window","BackgroundNormal","#31363b","#eff0f1");
-        color(QPalette::WindowText,"Window","ForegroundNormal","#eff0f1","#232629");
-        color(QPalette::Base,"View","BackgroundNormal","#232629","#fcfcfc");
-        color(QPalette::Text,"View","ForegroundNormal","#eff0f1","#232629");
-        color(QPalette::AlternateBase,"View","BackgroundAlternate","#31363b","#eff0f1");
-        color(QPalette::Highlight,"Selection","BackgroundNormal","#3daee9","#3daee9");
-        color(QPalette::HighlightedText,"Selection","ForegroundNormal","#fcfcfc","#fcfcfc");
-        color(QPalette::Button,"Button","BackgroundNormal","#31363b","#eff0f1");
-        color(QPalette::ButtonText,"Button","ForegroundNormal","#eff0f1","#232629");
-        color(QPalette::Link,"View","ForegroundLink","#3daee9","#2980b9");
-        color(QPalette::LinkVisited,"View","ForegroundVisited","#9b59b6","#9b59b6");
-        color(QPalette::ToolTipBase,"Tooltip","BackgroundNormal","#31363b","#31363b");
-        color(QPalette::ToolTipText,"Tooltip","ForegroundNormal","#eff0f1","#eff0f1");
-        color(QPalette::PlaceholderText,"View","ForegroundInactive","#a1a9b1","#7f8c8d");
-        const auto bg=palette.color(QPalette::Window);
-        palette.setColor(QPalette::Mid,bg.lighter(140));palette.setColor(QPalette::Midlight,bg.lighter(120));
-        palette.setColor(QPalette::Light,bg.lighter(155));palette.setColor(QPalette::Dark,bg.darker(140));
-        palette.setColor(QPalette::Shadow,bg.darker(180));
-        for(auto role:{QPalette::WindowText,QPalette::Text,QPalette::ButtonText})
-            palette.setColor(QPalette::Disabled,role,palette.color(QPalette::PlaceholderText));
-        qApp->setPalette(palette);
         QFile sheet(":/myted.qss");
         if(sheet.open(QIODevice::ReadOnly))qApp->setStyleSheet(QString::fromUtf8(sheet.readAll()));
-        for(auto &d:docs){themeEditor(d.editor);d.editor->highlight->refresh();d.editor->refreshGutter();}
+        refreshPalette();
     }
 
 public:
@@ -1042,6 +1020,7 @@ public:
             a->setShortcut(key);
             addAction(a);
             connect(a, &QAction::triggered, this, fn);
+            return a;
         };
         action(view, "Document info", QKeySequence("Ctrl+I"), [this] { documentInfo(); });
         action(file, "New", QKeySequence::New, [this] { add(); });
@@ -1134,8 +1113,13 @@ public:
         });
         action(file, "Reopen closed file", QKeySequence("Ctrl+Shift+T"), [this] { reopenArchived(-1); });
         action(view, "Reset zoom", QKeySequence("Ctrl+0"), [this] { preference("reset"); });
-        action(edit, "Undo", QKeySequence::Undo, [this] { current().editor->undo(); });
-        action(edit, "Redo", QKeySequence::Redo, [this] { current().editor->redo(); });
+        // The editor owns history keys; a search/rename input must not
+        // accidentally undo the document when it has keyboard focus.
+        auto *undoAction=action(edit,"Undo",QKeySequence::Undo,[this]{current().editor->undo();});
+        undoAction->setShortcutContext(Qt::WidgetShortcut);
+        auto *redoAction=action(edit,"Redo",QKeySequence::Redo,[this]{current().editor->redo();});
+        redoAction->setShortcuts(historyRedoKeys());
+        redoAction->setShortcutContext(Qt::WidgetShortcut);
         action(edit, "Find / replace", QKeySequence::Find, [this] { findReplace(); });
         action(edit, "Add next occurrence", QKeySequence("Ctrl+D"),
                [this] { current().editor->addNext(); });
@@ -1182,7 +1166,6 @@ public:
         });
         action(file, "Next document", QKeySequence("Ctrl+Tab"), [this] { cycle(false); });
         action(file, "Previous document", QKeySequence("Ctrl+Shift+Tab"), [this] { cycle(true); });
-        action(view, "Toggle theme", QKeySequence(), [this] { preference("dark", !prefs.dark); });
         action(view, "Toggle wrap", QKeySequence(), [this] { preference("wrap", !prefs.wrap); });
         titleAction = view->addAction("System title bar");
         titleAction->setCheckable(true);
@@ -1252,8 +1235,13 @@ protected:
     }
     void hideEvent(QHideEvent *event) override {QMainWindow::hideEvent(event);syncVisualExposure();}
     void showEvent(QShowEvent *event) override {QMainWindow::showEvent(event);syncVisualExposure();}
-    void changeEvent(QEvent *event) override {QMainWindow::changeEvent(event);if(event->type()==QEvent::WindowStateChange)syncVisualExposure();}
+    void changeEvent(QEvent *event) override {
+        QMainWindow::changeEvent(event);
+        if(event->type()==QEvent::WindowStateChange)syncVisualExposure();
+        if(event->type()==QEvent::PaletteChange||event->type()==QEvent::StyleChange)queuePaletteRefresh();
+    }
     bool eventFilter(QObject *obj, QEvent *event) override {
+        if((obj==qApp||obj==this)&&event->type()==QEvent::ApplicationPaletteChange)queuePaletteRefresh();
         if(obj==windowHandle()&&event->type()==QEvent::Expose)syncVisualExposure();
 
         // ShortcutOverride is handled before QAction dispatch, and the
@@ -1361,6 +1349,7 @@ static void initIconResource() {
 }
 extern "C" int run_ui(int argc, char **argv) {
     QApplication app(argc, argv);
+    app.setStyle(new SharpMenuStyle(QStyleFactory::create(app.style()->objectName())));
     app.setApplicationName("MyTed");
     QFontDatabase::setApplicationEmojiFontFamilies({"Noto Color Emoji"});
     app.setDesktopFileName("myted");

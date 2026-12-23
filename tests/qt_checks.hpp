@@ -335,29 +335,123 @@ public:
         fprintf(stderr,"Search count empty no worker/snapshot, completion-driven latest query, hidden resume and stale clear PASS\n");
         return true;
     }
+    bool slimStyleSmoke() {
+        add({},QStringLiteral("scroll line\n").repeated(600),QStringLiteral("slim style"),false);
+        show();QApplication::processEvents();auto *e=current().editor;
+        auto *bar=e->displayVertical;
+        if(!bar||bar->width()!=6||bar->maximum()<=0)return false;
+        bar->setValue(bar->minimum());QApplication::processEvents();
+        auto sliderOption=[](QScrollBar *bar){
+            QStyleOptionSlider opt;opt.initFrom(bar);opt.rect=bar->rect();
+            opt.orientation=bar->orientation();opt.minimum=bar->minimum();opt.maximum=bar->maximum();
+            opt.sliderPosition=bar->sliderPosition();opt.sliderValue=bar->value();opt.pageStep=bar->pageStep();
+            opt.singleStep=bar->singleStep();opt.upsideDown=bar->invertedAppearance();
+            opt.subControls=QStyle::SC_All;return opt;
+        };
+        auto thumb=[&](QScrollBar *bar){auto opt=sliderOption(bar);return bar->style()->subControlRect(QStyle::CC_ScrollBar,&opt,QStyle::SC_ScrollBarSlider,bar);};
+        auto verifyBar=[&](QScrollBar *bar){
+            const auto opt=sliderOption(bar);
+            const auto slider=thumb(bar);
+            const auto groove=bar->style()->subControlRect(QStyle::CC_ScrollBar,&opt,QStyle::SC_ScrollBarGroove,bar);
+            const auto before=bar->style()->subControlRect(QStyle::CC_ScrollBar,&opt,QStyle::SC_ScrollBarSubPage,bar);
+            const auto after=bar->style()->subControlRect(QStyle::CC_ScrollBar,&opt,QStyle::SC_ScrollBarAddPage,bar);
+            const bool vertical=bar->orientation()==Qt::Vertical;
+            if(groove!=bar->rect()||!groove.contains(slider)||(vertical?slider.width():slider.height())!=6||
+               (vertical?groove.height()-slider.height():groove.width()-slider.width())!=
+               (vertical?before.height()+after.height():before.width()+after.width())||
+               !bar->style()->subControlRect(QStyle::CC_ScrollBar,&opt,QStyle::SC_ScrollBarAddLine,bar).isEmpty()||
+               !bar->style()->subControlRect(QStyle::CC_ScrollBar,&opt,QStyle::SC_ScrollBarSubLine,bar).isEmpty()||
+               bar->style()->hitTestComplexControl(QStyle::CC_ScrollBar,&opt,slider.center(),bar)!=QStyle::SC_ScrollBarSlider)return false;
+            const auto pix=bar->grab();const auto image=pix.toImage();const qreal dpr=pix.devicePixelRatio();
+            if(image.isNull())return false;
+            const auto at=[&](int x,int y){return image.pixelColor(qBound(0,qFloor((x+.5)*dpr),image.width()-1),qBound(0,qFloor((y+.5)*dpr),image.height()-1));};
+            const auto base=bar->palette().color(QPalette::Base),mid=bar->palette().color(QPalette::Mid),hot=bar->palette().color(QPalette::Highlight);
+            const auto a=vertical?at(0,slider.center().y()):at(slider.center().x(),0);
+            const auto b=vertical?at(slider.width()-1,slider.center().y()):at(slider.center().x(),slider.height()-1);
+            if(a!=b||(a!=mid&&a!=hot))return false;
+            const auto empty=!after.isEmpty()?after:before;
+            if(!empty.isEmpty()&&at(empty.center().x(),empty.center().y())!=base)return false;
+            return true;
+        };
+        if(!verifyBar(bar))return false;
+        // Real native mouse press/move/release: QScrollBar must still own
+        // dragging and the editor proxy must commit it to the hidden native bar.
+        auto drag=[&](QScrollBar *bar,QPoint from,QPoint to){
+            QMouseEvent press(QEvent::MouseButtonPress,QPointF(from),QPointF(bar->mapToGlobal(from)),Qt::LeftButton,Qt::LeftButton,Qt::NoModifier);
+            QApplication::sendEvent(bar,&press);if(!bar->isSliderDown())return false;
+            QMouseEvent move(QEvent::MouseMove,QPointF(to),QPointF(bar->mapToGlobal(to)),Qt::NoButton,Qt::LeftButton,Qt::NoModifier);
+            QApplication::sendEvent(bar,&move);
+            QMouseEvent release(QEvent::MouseButtonRelease,QPointF(to),QPointF(bar->mapToGlobal(to)),Qt::LeftButton,Qt::NoButton,Qt::NoModifier);
+            QApplication::sendEvent(bar,&release);return !bar->isSliderDown();
+        };
+        const QPoint from=thumb(bar).center(),to(from.x(),bar->height()/2);
+        if(!drag(bar,from,to)||bar->value()<=bar->minimum()||e->verticalScrollBar()->value()<=0||!verifyBar(bar))return false;
+        // Horizontal and inverted geometry on a real scrollbar sharing the
+        // scoped proxy, independent of whether wrapping currently needs one.
+        QScrollBar horizontal(Qt::Horizontal,this);horizontal.setObjectName("pixelHorizontalScrollBar");horizontal.setRange(-20,180);horizontal.setPageStep(20);
+        horizontal.resize(180,6);horizontal.setValue(80);horizontal.show();QApplication::processEvents();
+        if(!verifyBar(&horizontal))return false;
+        horizontal.setInvertedAppearance(true);horizontal.setValue(20);if(!verifyBar(&horizontal))return false;horizontal.hide();
+        bool menuOk=false;
+        QTimer::singleShot(0,this,[&]{
+            auto *menu=e->findChild<QMenu*>("editorContextMenu");if(!menu)return;
+            const auto actions=menu->actions();if(actions.size()!=9){menu->close();return;}
+            auto *selected=actions.last();menu->setActiveAction(selected);menu->repaint();
+            const auto row=menu->actionGeometry(selected);const auto pix=menu->grab();const auto image=pix.toImage();const qreal dpr=pix.devicePixelRatio();
+            const auto color=menu->palette().color(QPalette::Highlight);
+            auto edge=[&](QPoint p){return image.pixelColor(qBound(0,qFloor((p.x()+.5)*dpr),image.width()-1),qBound(0,qFloor((p.y()+.5)*dpr),image.height()-1));};
+            menuOk=!image.isNull()&&row.left()==0&&row.width()==menu->width()&&row.height()>=24&&
+              menu->style()->pixelMetric(QStyle::PM_MenuPanelWidth,nullptr,menu)==0&&
+              menu->style()->pixelMetric(QStyle::PM_SmallIconSize,nullptr,menu)==16&&
+              edge(row.topLeft()+QPoint(1,1))==color&&edge(row.topRight()+QPoint(-1,1))==color&&
+              edge(row.bottomLeft()+QPoint(1,-1))==color&&edge(row.bottomRight()+QPoint(-1,-1))==color;
+            if(!qEnvironmentVariableIsEmpty("MYTED_THEME_SHOTS"))pix.save(QDir(qEnvironmentVariable("MYTED_THEME_SHOTS")).filePath("editor-sharp-menu.png"));
+            selected->trigger();menu->close();
+        });
+        QContextMenuEvent right(QContextMenuEvent::Mouse,QPoint(30,30),e->viewport()->mapToGlobal(QPoint(30,30)));
+        QApplication::sendEvent(e->viewport(),&right);
+        if(!menuOk||!e->textCursor().hasSelection())return false;
+        fprintf(stderr,"SLIM_STYLE PASS dpr=%.2f width=%d native drag and square selected row pixels\n",devicePixelRatioF(),bar->width());
+        return true;
+    }
     bool themeVisibilitySmoke() {
-        QTemporaryDir themeDir; if(!themeDir.isValid())return false;
-        const auto oldConfig=qgetenv("XDG_CONFIG_HOME");
-        qputenv("XDG_CONFIG_HOME",themeDir.path().toUtf8());
-        {
-            QSettings kde(themeDir.filePath("kdeglobals"),QSettings::IniFormat);
-            kde.setValue("Colors:Window/BackgroundNormal",QStringList{"49","54","59"});
-            kde.setValue("Colors:View/BackgroundNormal",QStringList{"35","38","41"});
-            kde.setValue("Colors:Window/ForegroundNormal",QStringList{"239","240","241"});
-            kde.setValue("Icons/Theme","breeze-dark");kde.sync();
-        }
-        prefs.dark=true;theme();qputenv("XDG_CONFIG_HOME",oldConfig);
+        // Private app palette simulates the platform delivering its actual
+        // live theme; production must not override a single color role.
+        QPalette dark=qApp->palette();
+        dark.setColor(QPalette::Window,QColor(49,54,59));
+        dark.setColor(QPalette::Base,QColor(35,38,41));
+        dark.setColor(QPalette::Text,QColor(239,240,241));
+        dark.setColor(QPalette::WindowText,QColor(239,240,241));
+        dark.setColor(QPalette::Highlight,QColor(17,123,190));
+        qApp->setPalette(dark);theme();
         show();add({},"let value = 42;\n","theme.rs");QApplication::processEvents();
         auto *e=current().editor;e->setReadOnly(false);
-        if(qApp->palette().color(QPalette::Window)!=QColor(49,54,59)||
-           e->palette().color(QPalette::Base).lightness()>=qApp->palette().color(QPalette::Base).lightness()||
+        const auto rolesMatch=[&](const QPalette &expected){
+            for(auto role:{QPalette::Window,QPalette::Base,QPalette::Text,QPalette::WindowText,
+                           QPalette::Highlight,QPalette::HighlightedText,QPalette::Button,QPalette::ButtonText})
+                if(qApp->palette().color(role)!=expected.color(role)||e->palette().color(role)!=expected.color(role))return false;
+            return true;
+        };
+        if(!rolesMatch(dark)||!e->highlight->dark||
            qApp->styleSheet().contains("QMenu")||qApp->styleSheet().contains("QScrollBar"))return false;
+        QPalette light=dark;
+        light.setColor(QPalette::Window,QColor(239,236,233));
+        light.setColor(QPalette::Base,QColor(253,251,249));
+        light.setColor(QPalette::Text,QColor(20,25,30));
+        light.setColor(QPalette::WindowText,QColor(22,27,32));
+        light.setColor(QPalette::Highlight,QColor(160,50,170));
+        qApp->setPalette(light);
+        for(int i=0;i<3;++i)QApplication::processEvents();
+        if(!rolesMatch(light)||e->highlight->dark)return false;
+        qApp->setPalette(dark);for(int i=0;i<3;++i)QApplication::processEvents();
+        if(!rolesMatch(dark)||!e->highlight->dark)return false;
         e->moveCursor(QTextCursor::End);e->insertPlainText("next");auto edited=e->toPlainText();
         bool menuOk=false;QTimer::singleShot(0,this,[&]{
             auto *menu=e->findChild<QMenu*>("editorContextMenu");if(!menu)return;
             const auto actions=menu->actions();
             menuOk=actions.size()==9&&actions[0]->text()=="Undo"&&actions[0]->isEnabled()&&
-                actions[1]->text()=="Redo"&&!actions[1]->isEnabled()&&actions.last()->text()=="Select all";
+                actions[1]->text()=="Redo"&&!actions[1]->isEnabled()&&
+                actions[1]->shortcuts().contains(QKeySequence("Ctrl+Y"))&&actions[1]->shortcuts().contains(QKeySequence("Ctrl+Shift+Z"))&&actions.last()->text()=="Select all";
             if(!qEnvironmentVariableIsEmpty("MYTED_THEME_SHOTS"))
                 menu->grab().save(QDir(qEnvironmentVariable("MYTED_THEME_SHOTS")).filePath("editor-native-menu.png"));
             if(menuOk)actions[0]->trigger();
@@ -367,7 +461,26 @@ public:
         QApplication::sendEvent(e->viewport(),&right);
         if(!menuOk||e->toPlainText()==edited)return false;
         QApplication::processEvents();
-        e->redo();if(e->toPlainText()!=edited)return false;
+        e->setFocus();
+        auto chord=[](QWidget *target,int key,Qt::KeyboardModifiers modifiers){
+            QKeyEvent press(QEvent::KeyPress,key,modifiers);
+            QApplication::sendEvent(target,&press);
+            QKeyEvent release(QEvent::KeyRelease,key,modifiers);
+            QApplication::sendEvent(target,&release);
+        };
+        QAction *redoMenu=nullptr;
+        for(auto *action:actions())if(action->text()=="Redo")redoMenu=action;
+        if(!redoMenu||!redoMenu->shortcuts().contains(QKeySequence("Ctrl+Y"))||
+           !redoMenu->shortcuts().contains(QKeySequence("Ctrl+Shift+Z")))return false;
+        chord(e,Qt::Key_Y,Qt::ControlModifier);if(e->toPlainText()!=edited)return false;
+        chord(e,Qt::Key_Z,Qt::ControlModifier);if(e->toPlainText()==edited)return false;
+        chord(e,Qt::Key_Z,Qt::ControlModifier|Qt::ShiftModifier);if(e->toPlainText()!=edited)return false;
+        findReplace();findField->setText("needle");
+        chord(findField,Qt::Key_Z,Qt::ControlModifier);
+        chord(findField,Qt::Key_Y,Qt::ControlModifier);
+        chord(findField,Qt::Key_Z,Qt::ControlModifier|Qt::ShiftModifier);
+        if(e->toPlainText()!=edited)return false;
+        closeSearch();
         if(!qEnvironmentVariableIsEmpty("MYTED_THEME_SHOTS"))
             grab().save(QDir(qEnvironmentVariable("MYTED_THEME_SHOTS")).filePath("editor-native-theme.png"));
         hide();QApplication::processEvents();
@@ -1808,6 +1921,7 @@ static bool checkpointExtraPerf() {
     return true;
 }
 static std::optional<int> runWindowChecks(QApplication &app) {
+    if(qEnvironmentVariableIsSet("MYTED_SLIM_STYLE_SMOKE"))return QtChecks().slimStyleSmoke()?0:155;
     if(qEnvironmentVariableIsSet("MYTED_TAB_LIFETIME_SMOKE"))return QtChecks().tabLifetimeSmoke()?0:147;
     if (qEnvironmentVariableIsSet("MYTED_RECOVERY_WRITE_PERF"))
         return QtChecks().recoveryWritePerf() ? 0 : 149;

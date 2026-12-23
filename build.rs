@@ -42,6 +42,7 @@ fn main() {
     for source in [
         "src/ui.cpp",
         "src/editor.hpp",
+        "src/sharp_style.hpp",
         "src/history_graph.hpp",
         "src/highlight.hpp",
         "src/qt_bridge.hpp",

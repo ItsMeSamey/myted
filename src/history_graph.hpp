@@ -76,14 +76,14 @@ protected:
         const QPointF origin(horizontalScrollBar()->value(),verticalScrollBar()->value());const QRectF exposed=QRectF(event->rect()).translated(origin).adjusted(-2,-2,2,2);
         p.translate(-origin);p.setRenderHint(QPainter::Antialiasing);
         const int n=int(view.count);const int first=qBound(0,int(std::floor((exposed.top()-top)/rowHeight))-1,n-1),last=qBound(0,int(std::ceil((exposed.bottom()-top)/rowHeight))+1,n-1);
-        p.setPen(QPen(QColor("#8293a5"),1.5));p.setBrush(Qt::NoBrush);
+        p.setPen(QPen(palette().color(QPalette::Mid),1.5));p.setBrush(Qt::NoBrush);
         QPainterPath path;
         auto draw=[&](int i){const int parent=view.rows[size_t(i)].parent;if(parent<0)return;const auto a=point(parent),b=point(i);
             if(qMin(a.x(),b.x())>exposed.right()||qMax(a.x(),b.x())<exposed.left()||a.y()>exposed.bottom()||b.y()<exposed.top())return;
             ++lastEdges;if(a.y()<exposed.top()&&b.y()>exposed.bottom())++lastCrossing;if(a.x()==b.x())p.drawLine(a,b);else{path.clear();path.moveTo(a);path.cubicTo(a.x(),b.y()-12,b.x(),a.y()+12,b.x(),b.y());p.drawPath(path);}
         };
         history_graph_visit(graph.get(),first,last,&draw,[](void *context,int i){(*static_cast<decltype(draw)*>(context))(i);});
-        p.setPen(Qt::NoPen);const QBrush regular=palette().midlight(),active=QColor(dark?"#f3bd76":"#8a4c12");
+        p.setPen(Qt::NoPen);const QBrush regular=palette().midlight(),active=palette().highlight();
         for(int i=first;i<=last;++i){++lastRows;auto pt=point(i);if(pt.x()+8>=exposed.left()&&pt.x()-8<=exposed.right()){
             p.setBrush(i==view.current?active:regular);p.translate(pt);p.drawPath(marker(i));p.translate(-pt);
         }}
@@ -100,7 +100,7 @@ protected:
     }
     void mouseDoubleClickEvent(QMouseEvent *e)override{if(e->button()==Qt::LeftButton){int i=hit(e->position());if(i>=0&&activate){activate(i);e->accept();return;}}QAbstractScrollArea::mouseDoubleClickEvent(e);}
 public:
-    explicit HistoryGraph(QWidget *parent=nullptr):QAbstractScrollArea(parent){setViewportMargins(0,0,0,0);viewport()->setAttribute(Qt::WA_OpaquePaintEvent);setFocusPolicy(Qt::StrongFocus);}
+    explicit HistoryGraph(QWidget *parent=nullptr):QAbstractScrollArea(parent){verticalScrollBar()->setObjectName("historyVerticalScrollBar");horizontalScrollBar()->setObjectName("historyHorizontalScrollBar");setViewportMargins(0,0,0,0);viewport()->setAttribute(Qt::WA_OpaquePaintEvent);setFocusPolicy(Qt::StrongFocus);}
     std::function<void(int)> activate;
     void sync(QObject *source,quint64 generation,const void* history,const QFont& f,const QPalette& colors,bool isDark){
         const bool style=font()!=f||palette()!=colors||dark!=isDark;

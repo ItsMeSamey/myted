@@ -25,6 +25,22 @@ inline void coalesceScrollBar(QScrollBar *bar,QObject *owner,std::function<bool(
             });
 }
 
+// Keep both common redo chords independent of the platform's preferred
+// standard key binding. These are handled by the actual editor, not the
+// window when a search/rename field owns keyboard focus.
+static QList<QKeySequence> historyRedoKeys(){
+    QList<QKeySequence> keys{QKeySequence(QStringLiteral("Ctrl+Y")),QKeySequence(QStringLiteral("Ctrl+Shift+Z"))};
+    for(const auto &key:QKeySequence::keyBindings(QKeySequence::Redo))
+        if(!keys.contains(key))keys.append(key);
+    return keys;
+}
+static bool historyRedoKey(const QKeyEvent *event){
+    auto mods=event->modifiers();mods.setFlag(Qt::KeypadModifier,false);
+    return event->matches(QKeySequence::Redo)||
+        (mods==Qt::ControlModifier&&event->key()==Qt::Key_Y)||
+        (mods==(Qt::ControlModifier|Qt::ShiftModifier)&&event->key()==Qt::Key_Z);
+}
+
 class Editor : public QPlainTextEdit {
     QWidget *gutter;
     QTimer caretHold;
@@ -247,7 +263,7 @@ protected:
         if (extra.isEmpty())
             return;
         QPainter p(viewport());
-        p.setPen(QColor("#e8b675"));
+        p.setPen(palette().color(QPalette::Highlight));
         auto [lo, hi] = visibleRange();
         for (auto c : std::as_const(extra))
             if (!c.hasSelection() && c.pos >= lo && c.pos <= hi) {
@@ -762,12 +778,13 @@ protected:
             auto *action=menu->addAction(QIcon::fromTheme(icon),text);
             action->setShortcut(shortcut);action->setShortcutVisibleInContextMenu(true);action->setEnabled(enabled);
             connect(action,&QAction::triggered,this,[this,fn]{if(!retired_)fn();});
+            return action;
         };
         const bool editable=!isReadOnly(), selected=textCursor().hasSelection()||
             std::any_of(extra.cbegin(),extra.cend(),[](auto c){return c.hasSelection();});
         const unsigned historyActions=history_actions(history);
         item("edit-undo","Undo",QKeySequence::Undo,editable&&(historyActions&1),[this]{undo();});
-        item("edit-redo","Redo",QKeySequence::Redo,editable&&(historyActions&2),[this]{redo();});
+        item("edit-redo","Redo",QKeySequence::Redo,editable&&(historyActions&2),[this]{redo();})->setShortcuts(historyRedoKeys());
         menu->addSeparator();
         item("edit-cut","Cut",QKeySequence::Cut,editable&&selected,[this]{copySelection(true);});
         item("edit-copy","Copy",QKeySequence::Copy,selected,[this]{copySelection(false);});
@@ -882,12 +899,12 @@ protected:
     }
     void keyPressEvent(QKeyEvent *e) override {
         if(retired_){e->accept();return;}
-        if (e->matches(QKeySequence::Undo)) {
-            undo();
+        if (e->matches(QKeySequence::Undo) || (e->modifiers() == Qt::ControlModifier && e->key() == Qt::Key_Z)) {
+            e->accept();undo();
             return;
         }
-        if (e->matches(QKeySequence::Redo)) {
-            redo();
+        if (historyRedoKey(e)) {
+            e->accept();redo();
             return;
         }
         if (completionPopup && completionPopup->isVisible() && (e->key() == Qt::Key_Return || e->key() == Qt::Key_Enter ||
