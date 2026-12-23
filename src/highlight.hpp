@@ -20,12 +20,21 @@ class Highlight : public QObject {
     quint64 generation = 0, running = 0, formatGeneration = 0;
     std::function<QPair<int,int>()> paintRange;
     bool pending = false;
+    bool presented=true, deferredRefresh=false, deferredSlice=false, frameReady=false;
+    std::function<bool()> requestFrame;
+    void queueRefresh(int delay){if(presented)timer.start(delay);else deferredRefresh=true;}
+    bool permitFrame(){
+        if(!presented)return false;
+        return frameReady||!requestFrame||!requestFrame();
+    }
     int requestedStart = 0, runningStart = 0, coveredStart = -1, coveredEnd = -1;
     int nextBlock = 0;
     bool windowed() const { return doc->characterCount() > 65536 || doc->blockCount() > 2048; }
     bool formatSlice() {
         if (!doc || pending || formatGeneration != generation)
             return false;
+        if(!permitFrame()){deferredSlice=true;return false;}
+        deferredSlice=false;
         bool repaint = false, rangeKnown = false;
         QPair<int,int> visible;
         QElapsedTimer budget;
@@ -66,11 +75,31 @@ class Highlight : public QObject {
                 break;
             }
         }
+        if(!formatting.isActive())nextBlock=coveredEnd;
         if (repaint) editor->viewport()->update();
         return repaint;
     }
 
 public:
+    void setFrameRequest(std::function<bool()> request){requestFrame=std::move(request);}
+    bool visualWorkPending()const{return deferredRefresh||deferredSlice||timer.isActive()||formatting.isActive();}
+    bool visualTimerActive()const{return timer.isActive()||formatting.isActive();}
+    void setPresented(bool show){
+        if(presented==show)return;
+        presented=show;
+        if(!presented){
+            deferredRefresh|=timer.isActive();deferredSlice|=formatting.isActive();
+            timer.stop();formatting.stop();return;
+        }
+        if(deferredRefresh)refresh();
+        else if(deferredSlice)formatSlice();
+    }
+    void frameAvailable(){
+        if(!presented)return;
+        QScopedValueRollback<bool> permit(frameReady,true);
+        if(deferredRefresh)refresh();
+        else if(deferredSlice)formatSlice();
+    }
     void setPaintRange(std::function<QPair<int,int>()> query) { paintRange=std::move(query); }
     QString path, overrideLanguage, language = "Plain Text";
 
@@ -92,9 +121,9 @@ public:
                 nextBlock = coveredStart;
                 formatSlice();
             } else if (doc && !timer.isActive())
-                timer.start(0);
+                queueRefresh(0);
         });
-        timer.start(180);
+        queueRefresh(180);
     }
     void setDocument(QTextDocument *d) {
         if (doc)
@@ -104,11 +133,13 @@ public:
         doc = d;
         requestedStart = 0;
         coveredStart = coveredEnd = -1;
+        deferredSlice=false;
         spans.clear();
     }
     void retire() {
         setDocument(nullptr);
-        timer.stop();
+        timer.stop();deferredRefresh=deferredSlice=false;
+        requestFrame={};
     }
     void watchDocument(QTextDocument *d) {
         const QPointer<QTextDocument> owner(d);
@@ -119,7 +150,7 @@ public:
                 formatting.stop();
                 spans.clear();
                 coveredStart = coveredEnd = -1;
-                timer.start(180);
+                queueRefresh(180);
             }
         });
     }
@@ -129,12 +160,12 @@ public:
         if (generation == running && position >= coveredStart &&
             (position < coveredEnd - 8192 || coveredEnd == doc->characterCount() - 1))
             return;
-        if (position >= requestedStart && position < requestedStart + 16384 && timer.isActive())
+        if (position >= requestedStart && position < requestedStart + 16384 && (timer.isActive()||deferredRefresh))
             return;
         requestedStart = qMax(0, position - 8192);
         ++generation;
         formatting.stop();
-        timer.start(80);
+        queueRefresh(80);
     }
     void refresh() {
         timer.stop();
@@ -142,6 +173,8 @@ public:
         if (!document())
             return;
         ++generation;
+        if(!permitFrame()){deferredRefresh=true;deferredSlice=false;return;}
+        deferredRefresh=deferredSlice=false;
         if (pending)
             return;
         auto source = (overrideLanguage.isEmpty() ? path : "syntax:" + overrideLanguage).toUtf8();
@@ -212,11 +245,16 @@ public:
         // A launched newer worker must never reapply stale accepted spans.
         ++generation;running=generation;
         if(formatSlice())return false;
-        editor->hide();
-        if(apply(far,QColor(66,42,199))||far.layout()->formats().isEmpty())return false;
+        editor->hide();setPresented(false);
+        const auto hiddenFormats=far.layout()->formats();
+        if(apply(far,QColor(66,42,199))||far.layout()->formats()!=hiddenFormats||visualTimerActive())return false;
+        setPresented(true);
+        if(far.layout()->formats()==hiddenFormats)return false;
         return true;
     }
     void waitForHighlight() {
+        QScopedValueRollback<bool> present(presented,true), permit(frameReady,true);
+        if(deferredRefresh)refresh();else if(deferredSlice)formatSlice();
         for (int i = 0; i < 4; ++i) {
             if (pending) {
                 worker.waitForFinished();

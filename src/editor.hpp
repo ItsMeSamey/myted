@@ -218,6 +218,12 @@ protected:
         }
         return QPlainTextEdit::eventFilter(o, e);
     }
+    void showEvent(QShowEvent *event) override {
+        QPlainTextEdit::showEvent(event);setVisualExposure(true);
+    }
+    void hideEvent(QHideEvent *event) override {
+        setVisualExposure(false);QPlainTextEdit::hideEvent(event);
+    }
     void resizeEvent(QResizeEvent *e) override {
         QPlainTextEdit::resizeEvent(e);
         updateGutter();
@@ -350,6 +356,18 @@ public:
         history_free(history);
         pager_free(pager);
     }
+    void setVisualExposure(bool exposed){
+        if(retired_)return;
+        const bool visible=exposed&&isVisible()&&!window()->isMinimized();
+        highlight->setPresented(visible);
+        if(!visible){
+            caretHold.stop();
+            for(auto *bar:{displayVerticalBar(),displayHorizontalBar()})
+                if(auto *frame=bar->findChild<QTimer*>("mytedScrollFrame"))frame->stop();
+        }else{
+            highlight->viewportAt(firstVisibleBlock().position());
+        }
+    }
     void showNumbers(bool enabled) {
         numbers = enabled;
         updateGutter();
@@ -408,6 +426,7 @@ public:
         document()->setUndoRedoEnabled(false);
         bindChanges();
         highlight = new Highlight(this);
+        highlight->setPresented(false);
         highlight->setPaintRange([this]{return highlightPaintRange();});
         gutter = new QWidget(this);
         gutter->setAttribute(Qt::WA_OpaquePaintEvent);
@@ -433,7 +452,7 @@ public:
             if(retired_)return;
             updateActiveGutter();
             if(revealClippedCursor)revealClippedCursor();
-            caretHold.start(qMax(500, QApplication::cursorFlashTime()));
+            if(isVisible()&&!window()->isMinimized())caretHold.start(qMax(500, QApplication::cursorFlashTime()));
             viewport()->update(cursorRect());
         });
         updateGutter();
