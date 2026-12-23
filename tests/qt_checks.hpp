@@ -172,7 +172,7 @@ public:
         if(fields.isEmpty())return false;
         field=fields.last();field->setText("late ABA name");
         closeDoc();
-        QCoreApplication::sendPostedEvents(old,QEvent::DeferredDelete);
+        QCoreApplication::sendPostedEvents(old->scrollHost,QEvent::DeferredDelete);
         if(old||!replacement("ABA replacement"))return false;
         const auto replacementAddress=reinterpret_cast<quintptr>(current().editor);
         if(field&&address==replacementAddress){
@@ -302,11 +302,13 @@ public:
                 actions[1]->text()=="Redo"&&!actions[1]->isEnabled()&&actions.last()->text()=="Select all";
             if(!qEnvironmentVariableIsEmpty("MYTED_THEME_SHOTS"))
                 menu->grab().save(QDir(qEnvironmentVariable("MYTED_THEME_SHOTS")).filePath("editor-native-menu.png"));
-            if(menuOk)actions[0]->trigger();menu->close();
+            if(menuOk)actions[0]->trigger();
+            menu->close();
         });
         QContextMenuEvent right(QContextMenuEvent::Mouse,QPoint(30,30),e->viewport()->mapToGlobal(QPoint(30,30)));
         QApplication::sendEvent(e->viewport(),&right);
-        if(!menuOk||e->toPlainText()==edited)return false;QApplication::processEvents();
+        if(!menuOk||e->toPlainText()==edited)return false;
+        QApplication::processEvents();
         e->redo();if(e->toPlainText()!=edited)return false;
         if(!qEnvironmentVariableIsEmpty("MYTED_THEME_SHOTS"))
             grab().save(QDir(qEnvironmentVariable("MYTED_THEME_SHOTS")).filePath("editor-native-theme.png"));
@@ -431,12 +433,13 @@ public:
         if (bar->value() != target || changes < 10 || changes > 92 || !bar->hasTracking())
             return false;
         e->highlight->refresh();e->highlight->waitForHighlight();
-        auto visible=e->cursorForPosition(QPoint(1,1)).block();if(visible.layout()->formats().isEmpty())return false;
+        auto visible=e->cursorForPosition(QPoint(1,e->clippedRows().first+1)).block();if(visible.layout()->formats().isEmpty()){fprintf(stderr,"scroll syntax not applied visible=%d\n",visible.blockNumber());return false;}
         bar->setValue(0);QApplication::processEvents();const auto targetBlock=e->document()->findBlockByNumber(count/2);const int position=targetBlock.position();
         e->extra={{position,position+3},{position+6,position+6}};e->paintCursors();if(!e->extraSelections().isEmpty())return false;
-        bar->setValue(count/2);QApplication::processEvents();auto shown=e->extraSelections();if(shown.size()!=1||shown[0].cursor.selectionStart()!=position)return false;
+        const auto middle=int(qint64(count/2)*bar->maximum()/qMax(1,e->verticalScrollBar()->maximum()));
+        bar->setValue(middle);QApplication::processEvents();auto shown=e->extraSelections();if(shown.size()!=1||shown[0].cursor.selectionStart()!=position){fprintf(stderr,"scroll selection projection at native=%d middle=%d size=%lld\n",e->verticalScrollBar()->value(),middle,(long long)shown.size());return false;}
         bar->setValue(0);QApplication::processEvents();if(!e->extraSelections().isEmpty())return false;
-        bar->setValue(count/2);QApplication::processEvents();return e->extraSelections().size()==1;
+        bar->setValue(middle);QApplication::processEvents();return e->extraSelections().size()==1;
     }
     bool manyLinesSmoke() {
         QElapsedTimer elapsed;
