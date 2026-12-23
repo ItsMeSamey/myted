@@ -1,5 +1,6 @@
 #pragma once
 #include "highlight.hpp"
+#include <QVarLengthArray>
 class Editor : public QPlainTextEdit {
     QWidget *gutter;
     QTimer caretHold;
@@ -20,30 +21,30 @@ class Editor : public QPlainTextEdit {
                                      int end = document()->characterCount() - 1;
                                      if (pos > end || pos + added > end) {
                                          changeCount = 2;
+                                         changeInserted.clear();
                                          return;
                                      }
                                      if (!extra.isEmpty())
                                          cursor_adjust(extra.data(), extra.size(), pos, removed, added);
+                                     if(changeCount!=0){
+                                         changeCount=2;changeInserted.clear();return;
+                                     }
+                                     changeCount=1;changePos=pos;changeRemoved=removed;
+                                     if(!added){changeInserted.clear();return;}
                                      QTextCursor c(document());
                                      c.setPosition(pos);
                                      c.setPosition(pos + added, QTextCursor::KeepAnchor);
-                                     auto text = c.selectedText();
-                                     text.replace(QChar::ParagraphSeparator, '\n');
-                                     if (++changeCount == 1) {
-                                         changePos = pos;
-                                         changeRemoved = removed;
-                                         changeInserted = text;
-                                     }
+                                     changeInserted=c.selectedText();
+                                     changeInserted.replace(QChar::ParagraphSeparator, '\n');
                                  });
     }
     void *history = history_new();
     void *pager = pager_new();
     bool switching = false;
-    QList<int> cursorState() const {
-        QList<int> out{textCursor().anchor(), textCursor().position()};
-        out.reserve(2 * (extra.size() + 1));
-        for (auto c : extra)
-            out << c.anchor << c.pos;
+    QVarLengthArray<int,16> cursorState() const {
+        QVarLengthArray<int,16> out;const auto current=textCursor();
+        out.reserve(2*(extra.size()+1));out.append(current.anchor());out.append(current.position());
+        for(const auto &c:extra){out.append(c.anchor);out.append(c.pos);}
         return out;
     }
     void recordRevision() {
@@ -126,18 +127,37 @@ class Editor : public QPlainTextEdit {
     }
     QObject *documentOwner = new QObject(this);
     bool numbers = true;
+    int activeGutterBlock=-1;
     int gutterWidth() const {
-        return numbers
-                   ? fontMetrics().horizontalAdvance('9') * qMax(2, QString::number(blockCount()).size()) +
-                         12
-                   : 0;
+        if(!numbers)return 0;
+        int n=blockCount(),digits=2;while(n>=100){n/=10;++digits;}
+        return fontMetrics().horizontalAdvance('9')*digits+12;
     }
     void updateGutter() {
-        setViewportMargins(gutterWidth(), 0, 0, 0);
-        auto r = contentsRect();
-        gutter->setGeometry(r.left(), r.top(), gutterWidth(), r.height());
-        gutter->setVisible(numbers);
-        gutter->update();
+        const int w=gutterWidth();
+        if(viewportMargins()!=QMargins(w,0,0,0))setViewportMargins(w,0,0,0);
+        const auto r=contentsRect();const QRect desired(r.left(),r.top(),w,r.height());
+        if(gutter->geometry()!=desired)gutter->setGeometry(desired);
+        if(gutter->isHidden()==numbers)gutter->setVisible(numbers);
+        activeGutterBlock=textCursor().blockNumber();
+        if(numbers)gutter->update();
+    }
+    void updateActiveGutter(){
+        const int now=textCursor().blockNumber(),old=activeGutterBlock;activeGutterBlock=now;
+        if(now==old||!numbers||gutter->isHidden()||gutter->rect().isEmpty())return;
+        auto b=firstVisibleBlock();if(!b.isValid()){gutter->update();return;}
+        const int last=qMax(old,now);const QRect clip=gutter->rect();
+        qreal top=blockBoundingGeometry(b).translated(contentOffset()).top();int visited=0;
+        while(b.isValid()&&b.blockNumber()<=last&&top<qreal(clip.height())){
+            const qreal h=blockBoundingRect(b).height();
+            if(++visited>4096||!qIsFinite(top)||!qIsFinite(h)||h<0||(b.isVisible()&&h<=0)){gutter->update();return;}
+            if(b.isVisible()&&(b.blockNumber()==old||b.blockNumber()==now)){
+                const int y=qFloor(top),bottom=qCeil(top+h);
+                const auto dirty=QRect(0,y,clip.width(),bottom-y).intersected(clip);
+                if(!dirty.isEmpty())gutter->update(dirty);
+            }
+            top+=h;b=b.next();
+        }
     }
     void drawGutter(const QRect &dirty) {
         const int activeLine = textCursor().blockNumber(), lineHeight = fontMetrics().height();
@@ -379,7 +399,7 @@ public:
         caretHold.setSingleShot(true);
         connect(&caretHold, &QTimer::timeout, this, [this] { viewport()->update(cursorRect()); });
         connect(this, &QPlainTextEdit::cursorPositionChanged, this, [this] {
-            gutter->update();
+            updateActiveGutter();
             caretHold.start(qMax(500, QApplication::cursorFlashTime()));
             viewport()->update(cursorRect());
         });
