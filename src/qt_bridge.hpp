@@ -23,7 +23,7 @@ struct Search {
     Search(QString p, bool regex = true, bool sensitive = true, bool whole = false)
         : pattern(p), flags(regex | (sensitive << 1) | (whole << 2)) {}
     enum Mode { Count, All, Next, Previous, Replace, ReplaceAll };
-    SearchResult run(const QString &text, Mode mode, QTextCursor cursor = {},
+    SearchResult run(QStringView text, Mode mode, QTextCursor cursor = {},
                      const QString &value = {}) const {
         SearchResult result;
         auto receive=[](void *ctx, int count, const int *ranges, size_t n, const char *data, size_t size) {
@@ -36,12 +36,12 @@ struct Search {
         // Invalid UTF-16 follows Qt's original UTF-8 replacement behavior.
         if(flags==2&&mode<=Previous&&pattern.isValidUtf16()){
             if(mode==Next||text.isValidUtf16()){
-                search_literal_utf16(text.utf16(),size_t(text.size()),pattern.utf16(),size_t(pattern.size()),mode,start,end,&result,receive);
+                search_literal_utf16(reinterpret_cast<const ushort*>(text.utf16()),size_t(text.size()),pattern.utf16(),size_t(pattern.size()),mode,start,end,&result,receive);
                 // A successful forward match only observes its prefix. Validate
                 // that prefix rather than walking the entire document before
                 // finding a nearby match. Wrapped/no-match queries observe all.
                 if(mode!=Next||(result.ranges.size()==2&&result.ranges[0]>=end
-                    ?QStringView(text).left(result.ranges[1]).isValidUtf16():text.isValidUtf16())) return result;
+                    ?text.left(result.ranges[1]).isValidUtf16():text.isValidUtf16())) return result;
                 result=SearchResult{};
             }
         }

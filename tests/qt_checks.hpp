@@ -244,6 +244,18 @@ public:
             std::sort(before.begin(),before.end());std::sort(after.begin(),after.end());
             fprintf(stderr,"Literal search mode %d: old %lld us, direct UTF16 %lld us on %lld units\n",int(mode),(long long)before[2],(long long)after[2],(long long)text.size());
         }
+        // Measure the actual editor path too: the previous synchronous search
+        // copied the retained UTF16 history into a QString before searching.
+        show();add({},text.left(2*1024*1024),"Search borrow benchmark");
+        auto *editor=current().editor;
+        QList<qint64> copy,borrow;
+        for(int i=0;i<9;++i){
+            QElapsedTimer t;t.start();auto old=re.run(editor->searchSnapshot(),Search::Next);copy.append(t.nsecsElapsed()/1000);
+            t.restart();auto now=editor->searchCurrent(re,Search::Next);borrow.append(t.nsecsElapsed()/1000);
+            if(old.count!=now.count||old.ranges!=now.ranges)return false;
+        }
+        std::sort(copy.begin(),copy.end());std::sort(borrow.begin(),borrow.end());
+        fprintf(stderr,"Actual editor next match: snapshot %lld us, borrowed %lld us\n",(long long)copy[4],(long long)borrow[4]);
         // Malformed Qt UTF16 retains the conversion path's exact results.
         for(auto malformed:{QString("Delta")+QChar(0xd800),QString(QChar(0xd800))+QString("Delta"),QString(QChar(0xdc00))+QString("?")}){
             for(auto query:{QString("Delta"),QString("?"),QString(QChar(0xd800))}){

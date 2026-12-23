@@ -278,6 +278,14 @@ public:
         return QString(reinterpret_cast<const QChar *>(text), qsizetype(size));
     }
     QString toPlainText() const { return searchSnapshot(); }
+    SearchResult searchCurrent(const Search &search,Search::Mode mode,QTextCursor cursor={},const QString &replacement={}) const {
+        // A synchronous search only borrows the retained UTF-16 history.
+        // Background count jobs still own a snapshot; they never borrow live
+        // editor memory across a mutation or a thread boundary.
+        if(switching||changeCount){auto current=rawText();return search.run(current,mode,cursor,replacement);}
+        size_t len=0;const auto *data=history_text(history,&len);
+        return search.run(QStringView(reinterpret_cast<const QChar*>(data),qsizetype(len)),mode,cursor,replacement);
+    }
     ~Editor() override {
         QObject::disconnect(changeConnection);
         history_free(history);
@@ -432,7 +440,7 @@ public:
         applyRanges(command("next"));
     }
     QList<Selection> matches(const Search &re) {
-        auto result = re.run(toPlainText(), Search::All);
+        auto result = searchCurrent(re, Search::All);
         QList<Selection> out;
         out.reserve(result.ranges.size() / 2);
         for (int i = 0; i < result.ranges.size(); i += 2)

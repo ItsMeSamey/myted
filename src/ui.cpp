@@ -552,7 +552,7 @@ class Window : public QMainWindow {
         auto *e = current().editor;
         Search re(lastFind, lastRegex, lastCase, lastWhole);
         auto cursor = e->textCursor();
-        auto result = re.run(e->toPlainText(), backwards ? Search::Previous : Search::Next, cursor);
+        auto result = e->searchCurrent(re, backwards ? Search::Previous : Search::Next, cursor);
         if (result.ranges.isEmpty())
             return;
         int start = result.ranges[0], end = result.ranges[1];
@@ -681,7 +681,7 @@ class Window : public QMainWindow {
                 return;
             Search re(lastFind, lastRegex, lastCase, lastWhole);
             auto c = e->textCursor();
-            auto result = re.run(e->toPlainText(), Search::Replace, c, replaceField->text());
+            auto result = e->searchCurrent(re, Search::Replace, c, replaceField->text());
             if (result.ranges.isEmpty()) {
                 findAgain(false);
                 return;
