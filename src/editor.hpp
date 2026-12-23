@@ -2,6 +2,29 @@
 #include "highlight.hpp"
 #include "history_graph.hpp"
 #include <QVarLengthArray>
+inline void coalesceScrollBar(QScrollBar *bar,QObject *owner,std::function<bool()> alive) {
+            auto *frame = new QTimer(bar);
+            frame->setObjectName("mytedScrollFrame");
+            frame->setSingleShot(true);
+            frame->setTimerType(Qt::PreciseTimer);
+            auto last=std::make_shared<QElapsedTimer>();
+            auto commit=[alive,bar,last]{if(alive()&&bar->value()!=bar->sliderPosition()){last->start();bar->triggerAction(QAbstractSlider::SliderMove);}};
+            QObject::connect(bar,&QScrollBar::sliderPressed,owner,[alive,bar,last]{if(alive()){bar->setTracking(false);last->invalidate();}});
+            QObject::connect(bar,&QScrollBar::sliderMoved,owner,[alive,bar,frame,last,commit]{
+                if(!alive()||!bar->isSliderDown()||bar->value()==bar->sliderPosition())return;
+                const qint64 interval=qint64(qMax(1,int(1000/qBound(30.,bar->screen()->refreshRate(),240.))))*1000000;
+                if(!last->isValid()||last->nsecsElapsed()>=interval){frame->stop();commit();return;}
+                if(!frame->isActive())frame->start(qMax(1,int((interval-last->nsecsElapsed()+999999)/1000000)));
+            });
+            QObject::connect(frame,&QTimer::timeout,owner,commit);
+            QObject::connect(bar, &QScrollBar::sliderReleased, owner, [alive,bar, frame] {
+                frame->stop();
+                if(!alive())return;
+                bar->setValue(bar->sliderPosition());
+                bar->setTracking(true);
+            });
+}
+
 class Editor : public QPlainTextEdit {
     QWidget *gutter;
     QTimer caretHold;
@@ -307,7 +330,7 @@ public:
         if(retired_)return;
         retired_=true;
         caretHold.stop();
-        for(auto *bar:{verticalScrollBar(),horizontalScrollBar()})
+        for(auto *bar:{verticalScrollBar(),horizontalScrollBar(),displayVerticalBar(),displayHorizontalBar()})
             if(auto *frame=bar->findChild<QTimer*>("mytedScrollFrame"))frame->stop();
         if(completionPopup){
             // A completer popup may be top-level rather than a child of
@@ -337,6 +360,31 @@ public:
 public:
     std::function<void(const QList<QUrl> &)> fileDrop;
     std::function<void(bool)> pageScroll;
+    // A clipped presentation host supplies smooth pixel scrolling while
+    // QPlainTextEdit retains its native lazy visual-line layout and hit test.
+    QWidget *scrollHost=nullptr;
+    QScrollBar *displayVertical=nullptr,*displayHorizontal=nullptr;
+    QScrollBar *displayVerticalBar()const{return displayVertical?displayVertical:verticalScrollBar();}
+    QScrollBar *displayHorizontalBar()const{return displayHorizontal?displayHorizontal:horizontalScrollBar();}
+    std::function<void(qreal)> pixelScroll;
+    std::function<QPair<int,int>()> viewportClip;
+    std::function<void()> revealClippedCursor;
+    QPair<int,int> clippedRows() const {
+        return viewportClip?viewportClip():QPair<int,int>{0,viewport()->height()};
+    }
+    int currentLineStep() const {
+        auto b=firstVisibleBlock();
+        const int nominal=qMax(1,fontMetrics().lineSpacing());
+        if(!b.isValid())return nominal;
+        const qreal top=blockBoundingGeometry(b).translated(contentOffset()).top();
+        const auto rect=blockBoundingRect(b);
+        auto *layout=b.layout();
+        const int local=verticalScrollBar()->value()-b.firstLineNumber();
+        if(!layout||local<0||local>=layout->lineCount())return nominal;
+        const qreal next=local+1<layout->lineCount()?layout->lineAt(local).naturalTextRect().bottom():rect.height();
+        return qIsFinite(top+next)?qMax(1,qRound(top+next)):nominal;
+    }
+
     QList<Selection> extra;
     QTextCursor cursor(Selection s) const {
         QTextCursor c(document());
@@ -364,29 +412,8 @@ public:
         gutter = new QWidget(this);
         gutter->setAttribute(Qt::WA_OpaquePaintEvent);
         gutter->installEventFilter(this);
-        // Keep the native thumb tracking input, but lay out only the latest position per frame.
-        for (auto *bar : {verticalScrollBar(), horizontalScrollBar()}) {
-            auto *frame = new QTimer(bar);
-            frame->setObjectName("mytedScrollFrame");
-            frame->setSingleShot(true);
-            frame->setTimerType(Qt::PreciseTimer);
-            auto last=std::make_shared<QElapsedTimer>();
-            auto commit=[this,bar,last]{if(!retired_&&bar->value()!=bar->sliderPosition()){last->start();bar->triggerAction(QAbstractSlider::SliderMove);}};
-            connect(bar,&QScrollBar::sliderPressed,this,[this,bar,last]{if(!retired_){bar->setTracking(false);last->invalidate();}});
-            connect(bar,&QScrollBar::sliderMoved,this,[this,bar,frame,last,commit]{
-                if(retired_||!bar->isSliderDown()||bar->value()==bar->sliderPosition())return;
-                const qint64 interval=qint64(qMax(1,int(1000/qBound(30.,bar->screen()->refreshRate(),240.))))*1000000;
-                if(!last->isValid()||last->nsecsElapsed()>=interval){frame->stop();commit();return;}
-                if(!frame->isActive())frame->start(qMax(1,int((interval-last->nsecsElapsed()+999999)/1000000)));
-            });
-            connect(frame,&QTimer::timeout,this,commit);
-            connect(bar, &QScrollBar::sliderReleased, this, [this,bar, frame] {
-                frame->stop();
-                if(retired_)return;
-                bar->setValue(bar->sliderPosition());
-                bar->setTracking(true);
-            });
-        }
+        for(auto *bar:{verticalScrollBar(),horizontalScrollBar()})
+            coalesceScrollBar(bar,this,[this]{return !retired_;});
         connect(verticalScrollBar(), &QScrollBar::valueChanged, this, [this] {
             if(retired_)return;
             highlight->viewportAt(firstVisibleBlock().position());
@@ -405,6 +432,7 @@ public:
         connect(this, &QPlainTextEdit::cursorPositionChanged, this, [this] {
             if(retired_)return;
             updateActiveGutter();
+            if(revealClippedCursor)revealClippedCursor();
             caretHold.start(qMax(500, QApplication::cursorFlashTime()));
             viewport()->update(cursorRect());
         });
@@ -424,7 +452,7 @@ public:
                 });
     }
     QPair<int,int> highlightPaintRange() const {
-        const int h=viewport()->height();
+        const auto clip=clippedRows();const int h=clip.second;
         if (!viewport()->isVisible() || h<=0 || viewport()->width()<=0) return {0,0};
         const int all=document()->characterCount();
         auto block=firstVisibleBlock();
@@ -436,7 +464,7 @@ public:
         while(block.isValid() && top<qreal(h)) {
             const qreal height=blockBoundingRect(block).height();
             if(++visited>4096 || !qIsFinite(height) || height<0 || (block.isVisible()&&height<=0)) return {0,all};
-            if(block.isVisible() && top+height>0) end=block.position()+block.length();
+            if(block.isVisible() && top+height>clip.first) end=block.position()+block.length();
             top+=height;block=block.next();
         }
         const auto bottom=cursorForPosition(QPoint(0,h-1)).block();
@@ -728,16 +756,25 @@ protected:
         if(menu)menu->deleteLater();
     }
     void wheelEvent(QWheelEvent *e) override {
-        if (pageScroll && !(e->modifiers() & Qt::ControlModifier)) {
-            auto *bar = verticalScrollBar();
-            bool down = e->angleDelta().y() < 0;
-            if ((down && bar->value() == bar->maximum()) ||
-                (!down && e->angleDelta().y() > 0 && bar->value() == bar->minimum())) {
-                pageScroll(down);
-                e->accept();
-                return;
-            }
+        if(e->modifiers()&Qt::ControlModifier){QPlainTextEdit::wheelEvent(e);return;}
+        auto *bar=verticalScrollBar();
+        const auto pixel=e->pixelDelta(),angle=e->angleDelta();
+        // Native pixelDelta is already in device-independent pixels, including
+        // platform-delivered momentum. Never animate it a second time.
+        const bool byPixel=!pixel.isNull();
+        const qreal dy=byPixel?pixel.y():qreal(angle.y())*fontMetrics().lineSpacing()*QApplication::wheelScrollLines()/120.;
+        if(pageScroll&&dy!=0&&((dy<0&&bar->value()==bar->maximum())||(dy>0&&bar->value()==bar->minimum()&&clippedRows().first==0))){
+            pageScroll(dy<0);e->accept();return;
         }
+        if(pixelScroll&&(e->modifiers()&Qt::ShiftModifier)&&horizontalScrollBar()->maximum()>0){
+            auto *h=horizontalScrollBar();h->setValue(h->value()-qRound(byPixel?(pixel.x()!=0?pixel.x():pixel.y()):qreal(angle.x()!=0?angle.x():angle.y())*h->singleStep()/120.));e->accept();return;
+        }
+        if(pixelScroll&&dy!=0){
+            pixelScroll(-dy);e->accept();
+            if(pixel.x()!=0||angle.x()!=0){auto *h=horizontalScrollBar();h->setValue(h->value()-(byPixel?pixel.x():angle.x()*h->singleStep()/120));}
+            return;
+        }
+        if(pixelScroll&&e->phase()!=Qt::NoScrollPhase&&pixel.isNull()&&angle.isNull()){e->accept();return;}
         QPlainTextEdit::wheelEvent(e);
     }
     void dragEnterEvent(QDragEnterEvent *e) override {
@@ -793,6 +830,12 @@ protected:
             extra.last() = c;
             paintCursors();
             return;
+        }
+        const auto clip=clippedRows();
+        if((e->buttons()&Qt::LeftButton)&&viewportClip&&(e->position().y()<clip.first||e->position().y()>=clip.second)){
+            const qreal y=e->position().y()<clip.first?qMin(-1.,e->position().y()):qMax(qreal(viewport()->height()+1),e->position().y());
+            QMouseEvent mapped(e->type(),QPointF(e->position().x(),y),e->scenePosition(),e->globalPosition(),e->button(),e->buttons(),e->modifiers(),e->pointingDevice());
+            QPlainTextEdit::mouseMoveEvent(&mapped);return;
         }
         QPlainTextEdit::mouseMoveEvent(e);
     }
@@ -895,7 +938,8 @@ protected:
             if (k == Qt::Key_Down)
                 move = QTextCursor::Down;
             if (k == Qt::Key_PageUp || k == Qt::Key_PageDown) {
-                int lines = qMax(1, viewport()->height() / fontMetrics().height());
+                const auto clip=clippedRows();
+                int lines = qMax(1, (clip.second-clip.first) / fontMetrics().height());
                 each([&](auto &c) {
                     c.movePosition(k == Qt::Key_PageUp ? QTextCursor::Up : QTextCursor::Down, mode, lines);
                 });
@@ -926,5 +970,147 @@ protected:
             return;
         }
         QPlainTextEdit::keyPressEvent(e);
+    }
+};
+
+// Native editor stays a real QWidget so text/cursor/IME events, accessibility
+// and backingstore remain Qt-owned. A clipping parent moves the child by only
+// the residual pixel offset; Qt lays out ordinary visual lines lazily. The
+// proxy scroll position uses subline ticks rather than estimating document
+// pixel height or laying out all wrapped lines.
+class EditorScrollHost final : public QWidget {
+    Editor *editor;
+    QWidget *clip;
+    QScrollBar *vertical,*horizontal;
+    QScrollBar *lines,*columns;
+    int units=64,overscan=0,step=1;
+    qreal phase=0;
+    bool applying=false,layingOut=false;
+    int ticks(int line)const{return line*units;}
+    int phaseTicks()const{return qBound(0,qRound(phase*units/qMax(1,step)),units-1);}
+    void updateProxy(){
+        QSignalBlocker guard(vertical);
+        const int max=lines->maximum();
+        units=qMax(1,qMin(64,std::numeric_limits<int>::max()/qMax(1,max)));
+        vertical->setRange(0,ticks(max));
+        vertical->setSingleStep(units);
+        const qint64 visible=qMax(1,clip->height()/qMax(1,editor->fontMetrics().lineSpacing()));
+        vertical->setPageStep(int(qMin(qint64(std::numeric_limits<int>::max()),visible*units)));
+        if(!vertical->isSliderDown())vertical->setValue(ticks(lines->value())+phaseTicks());
+    }
+    void setOffset(qreal px){
+        phase=qBound(0.,px,std::nextafter(qreal(step),0.));
+        int shift=qRound(phase);
+        const int need=qMax(editor->fontMetrics().lineSpacing()*2,step+1);
+        if(overscan!=need&& (overscan<need||overscan>need*2)){overscan=need;editor->resize(clip->width(),clip->height()+overscan);}
+        if(editor->y()!=-shift){
+            editor->move(0,-shift);
+            if(editor->hasFocus())QGuiApplication::inputMethod()->update(Qt::ImCursorRectangle|Qt::ImAnchorRectangle);
+        }
+    }
+    void selectLine(int line){
+        lines->setValue(qBound(0,line,lines->maximum()));
+        // QPlainTextEdit may discover wrapped lines as the viewport lays out.
+        step=editor->currentLineStep();
+    }
+    void fromProxy(int value){
+        if(applying||editor->retired())return;
+        QScopedValueRollback<bool> guard(applying,true);
+        const int line=value/units,remainder=value%units;
+        selectLine(line);
+        setOffset(lines->value()==lines->maximum()?0.:qreal(remainder)*step/units);
+        updateProxy();
+    }
+    void fromNative(){
+        if(applying||editor->retired())return;
+        QScopedValueRollback<bool> guard(applying,true);
+        step=editor->currentLineStep();
+        setOffset(0);
+        updateProxy();
+    }
+    void layoutHost(){
+        if(layingOut)return;
+        QScopedValueRollback<bool> guard(layingOut,true);
+        QScopedValueRollback<bool> sync(applying,true);
+        // A fixed native-style vertical bar avoids width oscillation while Qt
+        // discovers wrapped content. Horizontal bar only when it has a range.
+        const int w=vertical->sizeHint().width(), h=columns->maximum()>0?horizontal->sizeHint().height():0;
+        clip->setGeometry(0,0,qMax(0,width()-w),qMax(0,height()-h));
+        vertical->setGeometry(clip->width(),0,w,clip->height());
+        horizontal->setGeometry(0,clip->height(),clip->width(),h);
+        horizontal->setVisible(h>0);
+        if(overscan<qMax(2,editor->fontMetrics().lineSpacing()*2))overscan=qMax(2,editor->fontMetrics().lineSpacing()*2);
+        editor->setGeometry(0,-qRound(phase),clip->width(),clip->height()+overscan);
+        step=editor->currentLineStep();setOffset(phase);
+        updateProxy();
+    }
+    void revealCursor(){
+        if(applying||editor->retired()||!isVisible())return;
+        const auto cursor=editor->cursorRect();
+        const int top=qRound(phase),bottom=top+clip->height();
+        if(cursor.top()<top&&cursor.bottom()>=0){
+            QScopedValueRollback<bool> guard(applying,true);setOffset(qMin(phase,qreal(qMax(0,cursor.top()))));updateProxy();
+        }else if(cursor.bottom()>=bottom&&cursor.top()<editor->viewport()->height()){
+            // Preserve exact existing Qt cursor behavior for offscreen jumps;
+            // only correct the one extra overscan line the host clips.
+            scrollPixels(cursor.bottom()-bottom+2);
+        }
+    }
+public:
+    explicit EditorScrollHost(Editor *e):editor(e),clip(new QWidget(this)),
+        vertical(new QScrollBar(Qt::Vertical,this)),horizontal(new QScrollBar(Qt::Horizontal,this)),
+        lines(e->verticalScrollBar()),columns(e->horizontalScrollBar()){
+        setFocusProxy(editor);clip->setAutoFillBackground(true);editor->setParent(clip);
+        editor->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+        editor->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+        vertical->setObjectName("pixelVerticalScrollBar");
+        horizontal->setObjectName("pixelHorizontalScrollBar");
+        editor->scrollHost=this;editor->displayVertical=vertical;editor->displayHorizontal=horizontal;
+        editor->pixelScroll=[this](qreal px){scrollPixels(px);};
+        editor->viewportClip=[this]{const int y=qRound(phase);return QPair<int,int>{y,y+clip->height()};};
+        editor->revealClippedCursor=[this]{revealCursor();};
+        coalesceScrollBar(vertical,this,[this]{return !editor->retired();});
+        coalesceScrollBar(horizontal,this,[this]{return !editor->retired();});
+        connect(vertical,&QScrollBar::valueChanged,this,[this](int value){fromProxy(value);});
+        connect(lines,&QScrollBar::valueChanged,this,[this]{fromNative();});
+        connect(lines,&QScrollBar::rangeChanged,this,[this]{if(!applying)updateProxy();});
+        connect(horizontal,&QScrollBar::valueChanged,columns,&QScrollBar::setValue);
+        connect(columns,&QScrollBar::valueChanged,this,[this](int value){if(!horizontal->isSliderDown()){QSignalBlocker block(horizontal);horizontal->setValue(value);}});
+        connect(columns,&QScrollBar::rangeChanged,this,[this](int min,int max){
+            QSignalBlocker block(horizontal);horizontal->setRange(min,max);horizontal->setSingleStep(columns->singleStep());
+            horizontal->setPageStep(columns->pageStep());
+            if(layingOut)QMetaObject::invokeMethod(this,[this]{if(!editor->retired())layoutHost();},Qt::QueuedConnection);else layoutHost();
+        });
+        editor->installEventFilter(this);
+        layoutHost();
+    }
+    void scrollPixels(qreal delta){
+        if(applying||editor->retired()||!qIsFinite(delta)||delta==0)return;
+        QScopedValueRollback<bool> guard(applying,true);
+        qreal next=phase+delta;
+        // Typical pixel or wheel event crosses only a handful of visual
+        // lines. Bound pathological injected deltas without walking a document.
+        if(qAbs(next)>qreal(qMax(1,step))*128){
+            qreal jump=qBound(qreal(-lines->value()),next/qMax(1,step),qreal(lines->maximum()-lines->value()));
+            selectLine(lines->value()+int(jump));next=0;
+        }
+        while(next>=step&&lines->value()<lines->maximum()){
+            next-=step;int old=lines->value();selectLine(old+1);if(lines->value()==old){next=0;break;}
+        }
+        while(next<0&&lines->value()>0){
+            int old=lines->value();selectLine(old-1);if(lines->value()==old){next=0;break;}next+=step;
+        }
+        if(lines->value()==lines->maximum())next=0;
+        setOffset(next);updateProxy();
+    }
+protected:
+    void resizeEvent(QResizeEvent *event) override {QWidget::resizeEvent(event);layoutHost();}
+    bool eventFilter(QObject *object,QEvent *event) override {
+        if(object==editor&&(event->type()==QEvent::FontChange||event->type()==QEvent::StyleChange)){
+            // Qt relayouts text in the same event turn; update after that
+            // without scheduling an idle periodic timer.
+            QMetaObject::invokeMethod(this,[this]{if(!editor->retired())layoutHost();},Qt::QueuedConnection);
+        }
+        return QWidget::eventFilter(object,event);
     }
 };

@@ -218,12 +218,13 @@ class Window : public QMainWindow {
         e->setFont(font);
         e->showNumbers(prefs.lineNumbers);
         docs.append({e, path, name, encoding, newline});
-        stack->addWidget(e);
+        auto *host=new EditorScrollHost(e);
+        stack->addWidget(host);
         {
             QSignalBlocker block(tabs);
             tabs->addTab(name);
         }
-        stack->setCurrentWidget(e);
+        stack->setCurrentWidget(host);
         e->historyChanged=[this,owner]{if(owner&&!owner->retired()&&historyPanel&&historyPanel->isVisible()&&!docs.isEmpty()&&current().editor==owner&&!historyRefresh->isActive())historyRefresh->start(16);};
         connect(e, &QPlainTextEdit::textChanged, this, [this,owner] {
             if(!owner||owner->retired())return;
@@ -517,12 +518,12 @@ class Window : public QMainWindow {
         editor->retire();
         altPressed=false;
         docs.removeAt(i);
-        stack->removeWidget(editor);
+        stack->removeWidget(editor->scrollHost);
         {
             QSignalBlocker block(tabs);
             tabs->removeTab(i);
         }
-        editor->deleteLater();
+        editor->scrollHost->deleteLater();
         if (docs.isEmpty())
             add();
         updateUi();
@@ -953,8 +954,8 @@ public:
             auto d = docs.takeAt(from);
             docs.insert(to, d);
             QSignalBlocker block(stack);
-            stack->removeWidget(d.editor);
-            stack->insertWidget(to, d.editor);
+            stack->removeWidget(d.editor->scrollHost);
+            stack->insertWidget(to,d.editor->scrollHost);
             stack->setCurrentWidget(active);
             updateUi();
             schedule();
@@ -1160,8 +1161,8 @@ public:
         connect(&timer, &QTimer::timeout, this, [this] {
             if (docs.isEmpty())
                 return;
-            if (writePoll.isActive() || current().editor->verticalScrollBar()->isSliderDown() ||
-                current().editor->horizontalScrollBar()->isSliderDown()) {
+            if (writePoll.isActive() || current().editor->displayVerticalBar()->isSliderDown() ||
+                current().editor->displayHorizontalBar()->isSliderDown()) {
                 schedule(!contentPending);
                 return;
             }

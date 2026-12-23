@@ -93,7 +93,7 @@ public:
         add({}, "alphabet alphanumeric al","Retired popup",false);
         old=current().editor;old->moveCursor(QTextCursor::End);old->suggest();
         QPointer<QAbstractItemView> popup=old->completer->popup();
-        auto *frame=old->verticalScrollBar()->findChild<QTimer*>("mytedScrollFrame");
+        auto *frame=old->displayVerticalBar()->findChild<QTimer*>("mytedScrollFrame");
         if(!frame||!popup)return false;
         frame->start(1000);
         QCoreApplication::postEvent(popup,new QKeyEvent(QEvent::KeyPress,Qt::Key_Alt,Qt::AltModifier));
@@ -277,6 +277,44 @@ public:
         return check.open(QIODevice::ReadOnly) && check.size() == 3LL * 1024 * 1024 * 1024 + 3 &&
                check.seek(at) && check.read(5) == "XYZaa";
     }
+    bool pixelScrollSmoke() {
+        show();add({},QString("a sample line with emoji 👨‍👩‍👧‍👦 and wrapped words ").repeated(10)+"\n"+QString("second physical paragraph\n").repeated(300),"pixel scroll");
+        auto *e=current().editor;e->highlight->overrideLanguage="Plain Text";resize(620,460);QApplication::processEvents();
+        auto *bar=e->displayVerticalBar();auto *native=e->verticalScrollBar();
+        if(!bar->isVisible()||bar==native||bar->maximum()<=native->maximum())return false;
+        const auto text=e->toPlainText();
+        QTextCursor probe(e->document());probe.setPosition(65);
+        auto visual=[&]{return e->viewport()->mapTo(e->scrollHost,e->cursorRect(probe).topLeft()).y();};
+        auto wheel=[&](int dy,Qt::ScrollPhase phase,bool pixel=true){
+            QPointF pos(20,40);QWheelEvent event(pos,e->viewport()->mapToGlobal(pos.toPoint()),pixel?QPoint(0,dy):QPoint(),pixel?QPoint():QPoint(0,dy),Qt::NoButton,Qt::NoModifier,phase,false);
+            QApplication::sendEvent(e->viewport(),&event);QApplication::processEvents();
+        };
+        bar->setValue(0);QApplication::processEvents();const int start=visual();
+        wheel(0,Qt::ScrollBegin);wheel(-1,Qt::ScrollUpdate);
+        if(native->value()!=0||visual()!=start-1||bar->value()==0)return false;
+        wheel(-2,Qt::ScrollUpdate);wheel(-3,Qt::ScrollMomentum);
+        if(visual()!=start-6)return false;
+        wheel(0,Qt::ScrollEnd);
+        if(visual()!=start-6)return false;
+        wheel(6,Qt::ScrollUpdate);if(native->value()!=0||visual()!=start)return false;
+        const int step=e->currentLineStep();
+        wheel(-(step+3),Qt::ScrollUpdate);
+        if(native->value()!=1||qAbs(visual()-(start-step-3))>1)return false;
+        // Selection and hit coordinates stay native-local after child motion.
+        QTextCursor selected(e->document());selected.setPosition(85);selected.setPosition(92,QTextCursor::KeepAnchor);e->setTextCursor(selected);
+        const auto center=e->cursorRect(selected).center();
+        if(qAbs(e->cursorForPosition(center).position()-selected.position())>1)return false;
+        const auto preserved=e->textCursor();
+        wheel(-1,Qt::ScrollMomentum);
+        if(e->textCursor()!=preserved||e->toPlainText()!=text)return false;
+        bar->setValue(bar->maximum()/2);QApplication::processEvents();
+        if(native->value()<native->maximum()/3||native->value()>native->maximum()*2/3)return false;
+        bar->setValue(bar->maximum());QApplication::processEvents();
+        if(native->value()!=native->maximum()||e->clippedRows().first!=0)return false;
+        bar->setValue(0);QApplication::processEvents();if(native->value()!=0)return false;
+        fprintf(stderr,"Pixel scroll actual wrapped subline, platform momentum, selection/hit and scrollbar PASS; line step=%d proxy max=%d native max=%d\n",step,bar->maximum(),native->maximum());
+        return true;
+    }
     bool scrollEndSmoke() {
         Editor e;
         e.resize(640, 480);
@@ -302,7 +340,7 @@ public:
         add({}, QString("let value = 123; // sample text\n").repeated(count), "scroll.rs");
         auto *e = current().editor;
         QApplication::processEvents();
-        auto *bar = e->verticalScrollBar();
+        auto *bar = e->displayVerticalBar();
         if (!bar->isVisible() || bar->maximum() < 100)
             return false;
         int changes = 0;
@@ -1063,7 +1101,7 @@ public:
             return false;
         auto *first = current().editor;
         tabs->moveTab(0, tabs->count() - 1);
-        if (docs.last().editor != first || stack->widget(stack->count() - 1) != first)
+        if (docs.last().editor != first || stack->widget(stack->count() - 1) != first->scrollHost)
             return false;
         numbersAction->setChecked(false);
         if (current().editor->visibleGutterWidth() != 0)
@@ -1690,6 +1728,7 @@ static std::optional<int> runWindowChecks(QApplication &app) {
         return QtChecks().syntaxSmoke() ? 0 : 120;
     if(qEnvironmentVariableIsSet("MYTED_LITERAL_PERF"))return QtChecks().literalSearchPerfSmoke()?0:144;
     if(qEnvironmentVariableIsSet("MYTED_METADATA_SMOKE"))return QtChecks().metadataCheckpointSmoke()?0:143;
+    if(qEnvironmentVariableIsSet("MYTED_PIXEL_SCROLL_SMOKE"))return QtChecks().pixelScrollSmoke()?0:151;
     if(qEnvironmentVariableIsSet("MYTED_GRAPH_TOPOLOGY_PERF"))return QtChecks().graphTopologyPerf()?0:150;
     if(qEnvironmentVariableIsSet("MYTED_HISTORY_PERF_SMOKE"))return QtChecks().historyPerfSmoke()?0:142;
     if (qEnvironmentVariableIsSet("MYTED_HISTORY_SMOKE"))
