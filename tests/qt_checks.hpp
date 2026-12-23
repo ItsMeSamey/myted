@@ -1154,6 +1154,54 @@ public:
             pixels.result().toHex().constData());
         return true;
     }
+    bool rootSeedSmoke() {
+        Editor e;e.highlight->overrideLanguage="Plain Text";
+        const auto cases=QList<QString>{QString(),QStringLiteral("one\r\ntwo\rthree\n"),
+            QStringLiteral("first\u2028second\u2029third\u00a0fourth"),
+            QStringLiteral("😀 e\u0301 \u4e00\n"),
+            QString::fromUtf16(u"embedded\0null",13)};
+        auto raw=[](const Editor &ed){auto v=ed.document()->toRawText();v.replace(QChar::ParagraphSeparator,'\n');return v;};
+        auto equalHistory=[&](Editor &ed,const QString &expected){
+            size_t n=0;const auto *data=history_text(ed.view().history,&n);
+            return n==size_t(expected.size())&&(n==0||memcmp(data,expected.utf16(),n*sizeof(ushort))==0);
+        };
+        for(const auto &input:cases){
+            e.setPlainText(input);
+            auto initial=raw(e);
+            if(!equalHistory(e,initial)||e.historyJson()["nodes"].toArray().size()!=1)return false;
+            e.markSaved();e.moveCursor(QTextCursor::End);e.insertPlainText("A😀");
+            auto first=raw(e);
+            if(!equalHistory(e,first)||!e.document()->isModified())return false;
+            e.undo();if(raw(e)!=initial||!equalHistory(e,initial)||e.document()->isModified())return false;
+            e.moveCursor(QTextCursor::End);e.insertPlainText("B");
+            auto second=raw(e);
+            if(!equalHistory(e,second))return false;
+            auto tree=e.historyJson();
+            if(tree["nodes"].toArray().size()!=3)return false;
+            Editor restored;restored.highlight->overrideLanguage="Plain Text";
+            restored.setPlainText(second);restored.loadHistory(tree);
+            restored.jumpHistory(1);if(raw(restored)!=first||!equalHistory(restored,first))return false;
+            restored.jumpHistory(2);if(raw(restored)!=second||!equalHistory(restored,second))return false;
+            restored.undo();if(raw(restored)!=initial||!equalHistory(restored,initial))return false;
+        }
+        fprintf(stderr,"ROOT_SEED_SMOKE normalized root/edit/undo/branch/recovery PASS\n");return true;
+    }
+    bool rootSeedPeak() {
+        const int rows=qEnvironmentVariableIntValue("MYTED_SEED_ROWS");
+        if(rows<1||rows>500000)return false;
+        QString input;input.reserve(rows*50);
+        const auto line=QString(49,'a')+'\n';
+        for(int i=0;i<rows;++i)input+=line;
+        Editor e;e.highlight->overrideLanguage="Plain Text";e.setLineWrapMode(QPlainTextEdit::NoWrap);
+        QElapsedTimer timer;timer.start();e.setPlainText(input);auto elapsed=timer.nsecsElapsed()/1000;
+        QFile stat("/proc/self/status");if(!stat.open(QIODevice::ReadOnly))return false;
+        const auto report=stat.readAll();QByteArray memory;
+        for(auto field:report.split('\n'))if(field.startsWith("VmHWM:")||field.startsWith("VmRSS:"))memory+=field+" ";
+        fprintf(stderr,"ROOT_SEED_PEAK rows=%d units=%lld us=%lld %s\n",rows,(long long)input.size(),(long long)elapsed,memory.constData());
+        size_t n=0;const auto *data=history_text(e.view().history,&n);
+        return n==size_t(input.size())&&memcmp(data,input.utf16(),n*sizeof(ushort))==0
+            &&e.historyJson()["nodes"].toArray().size()==1;
+    }
     bool historyPerfSmoke() {
         show();add({},"A","History perf");auto *e=current().editor;e->highlight->overrideLanguage="Plain Text";
         constexpr int revisions=10000;QTextCursor c(e->document());
@@ -2129,6 +2177,8 @@ static std::optional<int> runWindowChecks(QApplication &app) {
     if(qEnvironmentVariableIsSet("MYTED_THEME_VISIBILITY_SMOKE"))return QtChecks().themeVisibilitySmoke()?0:152;
     if(qEnvironmentVariableIsSet("MYTED_PIXEL_SCROLL_SMOKE"))return QtChecks().pixelScrollSmoke()?0:151;
     if(qEnvironmentVariableIsSet("MYTED_GRAPH_TOPOLOGY_PERF"))return QtChecks().graphTopologyPerf()?0:150;
+    if(qEnvironmentVariableIsSet("MYTED_ROOT_SEED_SMOKE"))return QtChecks().rootSeedSmoke()?0:156;
+    if(qEnvironmentVariableIsSet("MYTED_SEED_ROWS"))return QtChecks().rootSeedPeak()?0:157;
     if(qEnvironmentVariableIsSet("MYTED_HISTORY_PERF_SMOKE"))return QtChecks().historyPerfSmoke()?0:142;
     if (qEnvironmentVariableIsSet("MYTED_HISTORY_SMOKE"))
         return QtChecks().historyGraphSmoke() ? 0 : 117;

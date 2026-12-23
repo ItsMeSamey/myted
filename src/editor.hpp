@@ -62,6 +62,11 @@ class Editor : public QPlainTextEdit {
         changeConnection = connect(document(), &QTextDocument::contentsChange, this,
                                  [this,owner](int pos, int removed, int added) {
                                      if(retired_||!owner||owner!=document())return;
+                                     // Programmatic root/document replacement and revision
+                                     // restore explicitly seed/synchronize history afterwards.
+                                     // Do not copy an inserted Qt document into changeInserted
+                                     // only to discard it while switching.
+                                     if(switching){changeCount=0;changeInserted.clear();return;}
                                      // Qt includes an implicit final paragraph marker in some change
                                      // notifications.
                                      int end = document()->characterCount() - 1;

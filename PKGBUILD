@@ -46,6 +46,7 @@ check() {
     QT_QPA_PLATFORM=offscreen XDG_STATE_HOME="$metadata_state" MYTED_LITERAL_PERF=1 "$srcdir/target/release/myted"
     rm -rf "$metadata_state"
     QT_QPA_PLATFORM=offscreen XDG_STATE_HOME="$state" MYTED_HISTORY_SMOKE=1 "$srcdir/target/release/myted"
+    QT_QPA_PLATFORM=offscreen XDG_STATE_HOME="$state" MYTED_ROOT_SEED_SMOKE=1 "$srcdir/target/release/myted"
     QT_QPA_PLATFORM=offscreen XDG_STATE_HOME="$state" MYTED_UNDO_SPLICE_VISUAL=1 "$srcdir/target/release/myted"
     local recovery_state
     recovery_state=$(mktemp -d "$srcdir/recovery-write.XXXXXX")
