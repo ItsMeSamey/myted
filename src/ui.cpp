@@ -890,11 +890,7 @@ class Window : public QMainWindow {
         // actual widgets. No polling or overriding the global palette.
         QMetaObject::invokeMethod(this,[this]{refreshPalette();},Qt::QueuedConnection);
     }
-    void theme() {
-        QFile sheet(":/myted.qss");
-        if(sheet.open(QIODevice::ReadOnly))qApp->setStyleSheet(QString::fromUtf8(sheet.readAll()));
-        refreshPalette();
-    }
+    void theme() {refreshPalette();}
 
 public:
     Window() {
@@ -932,6 +928,7 @@ public:
         layout->setSpacing(0);
         auto *strip = new QWidget;
         strip->setObjectName("tabStrip");
+        strip->setBackgroundRole(QPalette::Window);strip->setAutoFillBackground(true);
         auto *bar = new QHBoxLayout(strip);
         bar->setContentsMargins(0, 0, 0, 0);
         bar->setSpacing(0);
@@ -1005,6 +1002,9 @@ public:
         resize(900, 650);
         setCentralWidget(body);
         notice->setObjectName("notice");
+        notice->setBackgroundRole(QPalette::Window);notice->setForegroundRole(QPalette::WindowText);
+        notice->setAutoFillBackground(true);notice->setFrameStyle(QFrame::StyledPanel|QFrame::Plain);
+        notice->setContentsMargins(10,6,10,6);
         notice->setTextFormat(Qt::PlainText);
         notice->setWordWrap(true);
         notice->setAttribute(Qt::WA_TransparentForMouseEvents);

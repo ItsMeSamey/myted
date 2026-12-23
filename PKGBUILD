@@ -32,6 +32,8 @@ build() {
 
 check() {
     cd "$startdir"
+    # Headless private fixtures must not load the host GTK platform theme.
+    unset QT_QPA_PLATFORMTHEME GTK_THEME
     CARGO_TARGET_DIR="$srcdir/target" cargo test --frozen
     local state
     state=$(mktemp -d "$srcdir/test.XXXXXX")

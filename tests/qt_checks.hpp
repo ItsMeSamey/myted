@@ -339,7 +339,8 @@ public:
         add({},QStringLiteral("scroll line\n").repeated(600),QStringLiteral("slim style"),false);
         show();QApplication::processEvents();auto *e=current().editor;
         auto *bar=e->displayVertical;
-        if(!bar||bar->width()!=6||bar->maximum()<=0)return false;
+        if(bar)fprintf(stderr,"STYLE_BAR width=%d height=%d range=%d min=%d hint=%d\n",bar->width(),bar->height(),bar->maximum(),bar->minimum(),bar->sizeHint().width());
+        if(!bar||bar->width()!=6||bar->maximum()<=0){fprintf(stderr,"STYLE_GATE FAILED at %d\n",__LINE__);return false;}
         bar->setValue(bar->minimum());QApplication::processEvents();
         auto sliderOption=[](QScrollBar *bar){
             QStyleOptionSlider opt;opt.initFrom(bar);opt.rect=bar->rect();
@@ -361,37 +362,37 @@ public:
                (vertical?before.height()+after.height():before.width()+after.width())||
                !bar->style()->subControlRect(QStyle::CC_ScrollBar,&opt,QStyle::SC_ScrollBarAddLine,bar).isEmpty()||
                !bar->style()->subControlRect(QStyle::CC_ScrollBar,&opt,QStyle::SC_ScrollBarSubLine,bar).isEmpty()||
-               bar->style()->hitTestComplexControl(QStyle::CC_ScrollBar,&opt,slider.center(),bar)!=QStyle::SC_ScrollBarSlider)return false;
+               bar->style()->hitTestComplexControl(QStyle::CC_ScrollBar,&opt,slider.center(),bar)!=QStyle::SC_ScrollBarSlider){fprintf(stderr,"STYLE_GATE FAILED at %d\n",__LINE__);return false;}
             const auto pix=bar->grab();const auto image=pix.toImage();const qreal dpr=pix.devicePixelRatio();
-            if(image.isNull())return false;
+            if(image.isNull()){fprintf(stderr,"STYLE_GATE FAILED at %d\n",__LINE__);return false;}
             const auto at=[&](int x,int y){return image.pixelColor(qBound(0,qFloor((x+.5)*dpr),image.width()-1),qBound(0,qFloor((y+.5)*dpr),image.height()-1));};
             const auto base=bar->palette().color(QPalette::Base),mid=bar->palette().color(QPalette::Mid),hot=bar->palette().color(QPalette::Highlight);
             const auto a=vertical?at(0,slider.center().y()):at(slider.center().x(),0);
             const auto b=vertical?at(slider.width()-1,slider.center().y()):at(slider.center().x(),slider.height()-1);
-            if(a!=b||(a!=mid&&a!=hot))return false;
+            if(a.rgba()!=b.rgba()||(a.rgba()!=mid.rgba()&&a.rgba()!=hot.rgba())){fprintf(stderr,"STYLE_THUMB actual=%s,%s expected=%s or %s dpr=%.2f pixel=%dx%d thumb=%d,%d %dx%d\n",qPrintable(a.name()),qPrintable(b.name()),qPrintable(mid.name()),qPrintable(hot.name()),dpr,image.width(),image.height(),slider.x(),slider.y(),slider.width(),slider.height());return false;}
             const auto empty=!after.isEmpty()?after:before;
-            if(!empty.isEmpty()&&at(empty.center().x(),empty.center().y())!=base)return false;
+            if(!empty.isEmpty()&&at(empty.center().x(),empty.center().y()).rgba()!=base.rgba()){fprintf(stderr,"STYLE_GATE FAILED at %d\n",__LINE__);return false;}
             return true;
         };
-        if(!verifyBar(bar))return false;
+        if(!verifyBar(bar)){fprintf(stderr,"STYLE_GATE FAILED at %d\n",__LINE__);return false;}
         // Real native mouse press/move/release: QScrollBar must still own
         // dragging and the editor proxy must commit it to the hidden native bar.
         auto drag=[&](QScrollBar *bar,QPoint from,QPoint to){
             QMouseEvent press(QEvent::MouseButtonPress,QPointF(from),QPointF(bar->mapToGlobal(from)),Qt::LeftButton,Qt::LeftButton,Qt::NoModifier);
-            QApplication::sendEvent(bar,&press);if(!bar->isSliderDown())return false;
+            QApplication::sendEvent(bar,&press);if(!bar->isSliderDown()){fprintf(stderr,"STYLE_GATE FAILED at %d\n",__LINE__);return false;}
             QMouseEvent move(QEvent::MouseMove,QPointF(to),QPointF(bar->mapToGlobal(to)),Qt::NoButton,Qt::LeftButton,Qt::NoModifier);
             QApplication::sendEvent(bar,&move);
             QMouseEvent release(QEvent::MouseButtonRelease,QPointF(to),QPointF(bar->mapToGlobal(to)),Qt::LeftButton,Qt::NoButton,Qt::NoModifier);
             QApplication::sendEvent(bar,&release);return !bar->isSliderDown();
         };
         const QPoint from=thumb(bar).center(),to(from.x(),bar->height()/2);
-        if(!drag(bar,from,to)||bar->value()<=bar->minimum()||e->verticalScrollBar()->value()<=0||!verifyBar(bar))return false;
+        if(!drag(bar,from,to)||bar->value()<=bar->minimum()||e->verticalScrollBar()->value()<=0||!verifyBar(bar)){fprintf(stderr,"STYLE_GATE FAILED at %d\n",__LINE__);return false;}
         // Horizontal and inverted geometry on a real scrollbar sharing the
         // scoped proxy, independent of whether wrapping currently needs one.
         QScrollBar horizontal(Qt::Horizontal,this);horizontal.setObjectName("pixelHorizontalScrollBar");horizontal.setRange(-20,180);horizontal.setPageStep(20);
         horizontal.resize(180,6);horizontal.setValue(80);horizontal.show();QApplication::processEvents();
-        if(!verifyBar(&horizontal))return false;
-        horizontal.setInvertedAppearance(true);horizontal.setValue(20);if(!verifyBar(&horizontal))return false;horizontal.hide();
+        if(!verifyBar(&horizontal)){fprintf(stderr,"STYLE_GATE FAILED at %d\n",__LINE__);return false;}
+        horizontal.setInvertedAppearance(true);horizontal.setValue(20);if(!verifyBar(&horizontal)){fprintf(stderr,"STYLE_GATE FAILED at %d\n",__LINE__);return false;}horizontal.hide();
         bool menuOk=false;
         QTimer::singleShot(0,this,[&]{
             auto *menu=e->findChild<QMenu*>("editorContextMenu");if(!menu)return;
@@ -403,14 +404,14 @@ public:
             menuOk=!image.isNull()&&row.left()==0&&row.width()==menu->width()&&row.height()>=24&&
               menu->style()->pixelMetric(QStyle::PM_MenuPanelWidth,nullptr,menu)==0&&
               menu->style()->pixelMetric(QStyle::PM_SmallIconSize,nullptr,menu)==16&&
-              edge(row.topLeft()+QPoint(1,1))==color&&edge(row.topRight()+QPoint(-1,1))==color&&
-              edge(row.bottomLeft()+QPoint(1,-1))==color&&edge(row.bottomRight()+QPoint(-1,-1))==color;
+              edge(row.topLeft()+QPoint(1,1)).rgba()==color.rgba()&&edge(row.topRight()+QPoint(-1,1)).rgba()==color.rgba()&&
+              edge(row.bottomLeft()+QPoint(1,-1)).rgba()==color.rgba()&&edge(row.bottomRight()+QPoint(-1,-1)).rgba()==color.rgba();
             if(!qEnvironmentVariableIsEmpty("MYTED_THEME_SHOTS"))pix.save(QDir(qEnvironmentVariable("MYTED_THEME_SHOTS")).filePath("editor-sharp-menu.png"));
             selected->trigger();menu->close();
         });
         QContextMenuEvent right(QContextMenuEvent::Mouse,QPoint(30,30),e->viewport()->mapToGlobal(QPoint(30,30)));
         QApplication::sendEvent(e->viewport(),&right);
-        if(!menuOk||!e->textCursor().hasSelection())return false;
+        if(!menuOk||!e->textCursor().hasSelection()){fprintf(stderr,"STYLE_GATE FAILED at %d\n",__LINE__);return false;}
         fprintf(stderr,"SLIM_STYLE PASS dpr=%.2f width=%d native drag and square selected row pixels\n",devicePixelRatioF(),bar->width());
         return true;
     }
@@ -429,11 +430,11 @@ public:
         const auto rolesMatch=[&](const QPalette &expected){
             for(auto role:{QPalette::Window,QPalette::Base,QPalette::Text,QPalette::WindowText,
                            QPalette::Highlight,QPalette::HighlightedText,QPalette::Button,QPalette::ButtonText})
-                if(qApp->palette().color(role)!=expected.color(role)||e->palette().color(role)!=expected.color(role))return false;
+                if(qApp->palette().color(role)!=expected.color(role)||e->palette().color(role)!=expected.color(role)){fprintf(stderr,"STYLE_ROLE %d expected=%s app=%s editor=%s\n",int(role),qPrintable(expected.color(role).name()),qPrintable(qApp->palette().color(role).name()),qPrintable(e->palette().color(role).name()));return false;}
             return true;
         };
         if(!rolesMatch(dark)||!e->highlight->dark||
-           qApp->styleSheet().contains("QMenu")||qApp->styleSheet().contains("QScrollBar"))return false;
+           qApp->styleSheet().contains("QMenu")||qApp->styleSheet().contains("QScrollBar")){fprintf(stderr,"STYLE_GATE FAILED at %d\n",__LINE__);return false;}
         QPalette light=dark;
         light.setColor(QPalette::Window,QColor(239,236,233));
         light.setColor(QPalette::Base,QColor(253,251,249));
@@ -442,9 +443,9 @@ public:
         light.setColor(QPalette::Highlight,QColor(160,50,170));
         qApp->setPalette(light);
         for(int i=0;i<3;++i)QApplication::processEvents();
-        if(!rolesMatch(light)||e->highlight->dark)return false;
+        if(!rolesMatch(light)||e->highlight->dark){fprintf(stderr,"STYLE_GATE FAILED at %d\n",__LINE__);return false;}
         qApp->setPalette(dark);for(int i=0;i<3;++i)QApplication::processEvents();
-        if(!rolesMatch(dark)||!e->highlight->dark)return false;
+        if(!rolesMatch(dark)||!e->highlight->dark){fprintf(stderr,"STYLE_GATE FAILED at %d\n",__LINE__);return false;}
         e->moveCursor(QTextCursor::End);e->insertPlainText("next");auto edited=e->toPlainText();
         bool menuOk=false;QTimer::singleShot(0,this,[&]{
             auto *menu=e->findChild<QMenu*>("editorContextMenu");if(!menu)return;
@@ -459,7 +460,7 @@ public:
         });
         QContextMenuEvent right(QContextMenuEvent::Mouse,QPoint(30,30),e->viewport()->mapToGlobal(QPoint(30,30)));
         QApplication::sendEvent(e->viewport(),&right);
-        if(!menuOk||e->toPlainText()==edited)return false;
+        if(!menuOk||e->toPlainText()==edited){fprintf(stderr,"STYLE_GATE FAILED at %d\n",__LINE__);return false;}
         QApplication::processEvents();
         e->setFocus();
         auto chord=[](QWidget *target,int key,Qt::KeyboardModifiers modifiers){
@@ -471,26 +472,26 @@ public:
         QAction *redoMenu=nullptr;
         for(auto *action:actions())if(action->text()=="Redo")redoMenu=action;
         if(!redoMenu||!redoMenu->shortcuts().contains(QKeySequence("Ctrl+Y"))||
-           !redoMenu->shortcuts().contains(QKeySequence("Ctrl+Shift+Z")))return false;
-        chord(e,Qt::Key_Y,Qt::ControlModifier);if(e->toPlainText()!=edited)return false;
-        chord(e,Qt::Key_Z,Qt::ControlModifier);if(e->toPlainText()==edited)return false;
-        chord(e,Qt::Key_Z,Qt::ControlModifier|Qt::ShiftModifier);if(e->toPlainText()!=edited)return false;
+           !redoMenu->shortcuts().contains(QKeySequence("Ctrl+Shift+Z"))){fprintf(stderr,"STYLE_GATE FAILED at %d\n",__LINE__);return false;}
+        chord(e,Qt::Key_Y,Qt::ControlModifier);if(e->toPlainText()!=edited){fprintf(stderr,"STYLE_GATE FAILED at %d\n",__LINE__);return false;}
+        chord(e,Qt::Key_Z,Qt::ControlModifier);if(e->toPlainText()==edited){fprintf(stderr,"STYLE_GATE FAILED at %d\n",__LINE__);return false;}
+        chord(e,Qt::Key_Z,Qt::ControlModifier|Qt::ShiftModifier);if(e->toPlainText()!=edited){fprintf(stderr,"STYLE_GATE FAILED at %d\n",__LINE__);return false;}
         findReplace();findField->setText("needle");
         chord(findField,Qt::Key_Z,Qt::ControlModifier);
         chord(findField,Qt::Key_Y,Qt::ControlModifier);
         chord(findField,Qt::Key_Z,Qt::ControlModifier|Qt::ShiftModifier);
-        if(e->toPlainText()!=edited)return false;
+        if(e->toPlainText()!=edited){fprintf(stderr,"STYLE_GATE FAILED at %d\n",__LINE__);return false;}
         closeSearch();
         if(!qEnvironmentVariableIsEmpty("MYTED_THEME_SHOTS"))
             grab().save(QDir(qEnvironmentVariable("MYTED_THEME_SHOTS")).filePath("editor-native-theme.png"));
         hide();QApplication::processEvents();
         e->moveCursor(QTextCursor::End);e->insertPlainText(" hidden");
         const auto hidden=e->toPlainText();
-        if(!hidden.endsWith(" hidden")||!e->highlight->visualWorkPending()||e->highlight->visualTimerActive())return false;
+        if(!hidden.endsWith(" hidden")||!e->highlight->visualWorkPending()||e->highlight->visualTimerActive()){fprintf(stderr,"STYLE_GATE FAILED at %d\n",__LINE__);return false;}
         QApplication::processEvents();e->undo();e->redo();
-        if(e->toPlainText()!=hidden||e->highlight->visualTimerActive())return false;
+        if(e->toPlainText()!=hidden||e->highlight->visualTimerActive()){fprintf(stderr,"STYLE_GATE FAILED at %d\n",__LINE__);return false;}
         show();QApplication::processEvents();e->highlight->waitForHighlight();
-        if(e->toPlainText()!=hidden)return false;
+        if(e->toPlainText()!=hidden){fprintf(stderr,"STYLE_GATE FAILED at %d\n",__LINE__);return false;}
         fprintf(stderr,"Native theme/context history and hidden/exposure-gated visual work PASS\n");
         return true;
     }

@@ -47,7 +47,6 @@ fn main() {
         "src/highlight.hpp",
         "src/qt_bridge.hpp",
         "tests/qt_checks.hpp",
-        "packaging/myted.qss",
     ] {
         println!("cargo:rerun-if-changed={source}");
     }

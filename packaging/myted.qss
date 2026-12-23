@@ -1,4 +1,0 @@
-/* Qt platform theme owns buttons, focus and fonts; the scoped proxy draws menus and slim editor/history bars. */
-#tabStrip { background: palette(window); }
-QToolButton#closeWindow:hover { background: palette(highlight); color: palette(highlighted-text); }
-QLabel#notice { background: palette(window); color: palette(window-text); padding: 6px 10px; border: 1px solid palette(mid); }
