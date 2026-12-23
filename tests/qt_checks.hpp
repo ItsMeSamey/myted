@@ -501,6 +501,139 @@ public:
         e->moveCursor(QTextCursor::Start);if(timer.remainingTime()>275)return false;
         return persist()&&!timer.isActive()&&!contentPending;
     }
+    bool recoveryWritePerf() {
+        const bool small=qEnvironmentVariableIsSet("MYTED_RECOVERY_WRITE_SMALL");
+        const int units=small?512:16*1024*1024;
+        const int edits=small?256:512;
+        QTemporaryDir dir;
+        const auto stateRoot=qEnvironmentVariable("XDG_STATE_HOME");
+        if(!dir.isValid()||stateRoot.isEmpty())return false;
+        const auto path=dir.filePath("write-budget.txt");
+        QString initial=QStringLiteral("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n").repeated((units+64)/65);
+        initial.truncate(units);
+        const auto originalBytes=initial.toUtf8();
+        QFile file(path);
+        if(!file.open(QIODevice::WriteOnly)||file.write(originalBytes)!=originalBytes.size())return false;
+        file.close();
+        auto statPath=[](const QString &p,struct stat &s){return ::stat(QFile::encodeName(p).constData(),&s)==0;};
+        auto sameVersion=[](const struct stat &a,const struct stat &b) {
+            return a.st_dev==b.st_dev&&a.st_ino==b.st_ino&&a.st_size==b.st_size&&
+                   a.st_mtim.tv_sec==b.st_mtim.tv_sec&&a.st_mtim.tv_nsec==b.st_mtim.tv_nsec;
+        };
+        auto processBytes=[]() -> quint64 {
+            QFile f("/proc/self/io");
+            if(!f.open(QIODevice::ReadOnly))return 0;
+            for(const auto &line:f.readAll().split('\n'))
+                if(line.startsWith("write_bytes:"))return line.mid(12).trimmed().toULongLong();
+            return 0;
+        };
+        struct stat sourceBefore{},sourceAfter{};
+        if(!statPath(path,sourceBefore))return false;
+        show();openPath(path);
+        auto *editor=current().editor;
+        if(current().largeSize||editor->toPlainText()!=initial)return false;
+        editor->moveCursor(QTextCursor::End);
+        editor->insertAll("A");editor->insertAll("B");editor->undo();editor->insertAll("C");
+        QString expected=initial+QStringLiteral("AC");
+        if(editor->document()->toPlainText()!=expected||editor->toPlainText()!=expected)return false;
+        add({},"small","Budget second tab",true);
+        auto *second=current().editor;
+        QString secondExpected="small";
+        second->moveCursor(QTextCursor::End);
+        if(!persist())return false;
+        const auto base=QDir(stateRoot).filePath("myted/session.json");
+        const auto patch=QDir(stateRoot).filePath("myted/session.patch");
+        struct stat basePrevious{},patchPrevious{};
+        if(!statPath(base,basePrevious))return false;
+        bool patchExisted=statPath(patch,patchPrevious);
+        const auto firstBaseBytes=quint64(basePrevious.st_size);
+        const auto ioBefore=processBytes();
+        quint64 committed=0,peakPatch=0;
+        int fullWrites=0,patchWrites=0,firstFull=-1;
+        QList<qint64> guiTimes,writerTimes;
+        for(int step=1;step<=edits;++step) {
+            editor->insertAll("x");expected.append(QChar('x'));
+            if(step%16==0){second->insertAll("y");secondExpected.append(QChar('y'));}
+            // Touch a revision in the persisted prefix, then return to the
+            // typing branch. Its cursor/preferred update must survive a patch.
+            if(step==edits/2) {
+                editor->jumpHistory(1);
+                editor->moveCursor(QTextCursor::Start);
+                editor->jumpHistory(3+step);
+            }
+            if(step==3*edits/4) {
+                editor->jumpHistory(3+step-16);
+                expected.chop(16);
+                editor->moveCursor(QTextCursor::End);
+                editor->insertAll("z");expected.append(QChar('z'));
+            }
+            if(step%4!=0)continue;
+            QElapsedTimer elapsed;elapsed.start();
+            if(!persist(true))return false;
+            guiTimes.append(elapsed.nsecsElapsed()/1000);
+            QDeadlineTimer deadline(15000);
+            int result=1;
+            while(result==1&&!deadline.hasExpired()) {
+                result=workspace_poll(model.get());
+                if(result==1)QThread::msleep(1);
+            }
+            writePoll.stop();
+            if(result!=0)return false;
+            writerTimes.append(elapsed.nsecsElapsed()/1000);
+            struct stat baseNow{},patchNow{};
+            if(!statPath(base,baseNow))return false;
+            const bool patchExists=statPath(patch,patchNow);
+            if(!sameVersion(basePrevious,baseNow)) {
+                if(patchExists)return false;
+                ++fullWrites;
+                if(firstFull<0)firstFull=step;
+                committed+=quint64(baseNow.st_size);
+            } else {
+                if(!patchExists||(patchExisted&&sameVersion(patchPrevious,patchNow)))return false;
+                ++patchWrites;
+                committed+=quint64(patchNow.st_size);
+                peakPatch=qMax(peakPatch,quint64(patchNow.st_size));
+            }
+            basePrevious=baseNow;patchPrevious=patchNow;patchExisted=patchExists;
+        }
+        const auto ioAfter=processBytes();
+        if(!statPath(path,sourceAfter)||!sameVersion(sourceBefore,sourceAfter)||
+           !file.open(QIODevice::ReadOnly)||file.readAll()!=originalBytes)return false;
+        file.close();
+        if(editor->toPlainText()!=expected||editor->document()->toPlainText()!=expected||
+           second->toPlainText()!=secondExpected||second->document()->toPlainText()!=secondExpected)return false;
+        const auto tree=editor->historyJson(),secondTree=second->historyJson();
+        if(tree["nodes"].toArray().size()!=edits+5)return false;
+        auto summary=[](QList<qint64> values,int percentile) {
+            std::sort(values.begin(),values.end());
+            return values.at(qMin(values.size()-1,values.size()*percentile/100));
+        };
+        fprintf(stderr,"recovery %s %d edits %d full/%d patch first_full=%d base=%llu committed=%llu peak_patch=%llu proc_write_bytes=%llu GUI_p50/p95/max=%lld/%lld/%lld us writer_p50/p95/max=%lld/%lld/%lld us\n",
+            small?"small":"large",edits,fullWrites,patchWrites,firstFull,(unsigned long long)firstBaseBytes,
+            (unsigned long long)committed,(unsigned long long)peakPatch,(unsigned long long)(ioAfter>=ioBefore?ioAfter-ioBefore:0),
+            (long long)summary(guiTimes,50),(long long)summary(guiTimes,95),(long long)summary(guiTimes,100),
+            (long long)summary(writerTimes,50),(long long)summary(writerTimes,95),(long long)summary(writerTimes,100));
+        // The same real startup replay must restore the dirty source and
+        // second tab, all branches, and pre-checkpoint cursor changes.
+        QtChecks resumed;
+        Editor *restored=nullptr,*restoredSecond=nullptr;
+        for(auto &doc:resumed.docs) {
+            if(doc.path==QFileInfo(path).canonicalFilePath())restored=doc.editor;
+            if(doc.name=="Budget second tab")restoredSecond=doc.editor;
+        }
+        if(!restored||!restoredSecond||!restored->document()->isModified()||
+           restored->document()->toPlainText()!=expected||restored->toPlainText()!=expected||
+           restoredSecond->toPlainText()!=secondExpected||restored->historyJson()!=tree||
+           restoredSecond->historyJson()!=secondTree)return false;
+        for(int target:{1,2,3,tree["current"].toInt()}) {
+            restored->jumpHistory(target);
+            const auto wanted=target==1?initial+"A":target==2?initial+"AB":target==3?initial+"AC":expected;
+            if(restored->document()->toPlainText()!=wanted||restored->toPlainText()!=wanted||
+               (target==1&&restored->textCursor().position()!=0))return false;
+        }
+        resumed.timer.stop();resumed.writePoll.stop();timer.stop();
+        return true;
+    }
     bool historyPerfSmoke() {
         show();add({},"A","History perf");auto *e=current().editor;e->highlight->overrideLanguage="Plain Text";
         constexpr int revisions=10000;QTextCursor c(e->document());
@@ -1445,6 +1578,8 @@ static bool checkpointExtraPerf() {
 }
 static std::optional<int> runWindowChecks(QApplication &app) {
     if(qEnvironmentVariableIsSet("MYTED_TAB_LIFETIME_SMOKE"))return QtChecks().tabLifetimeSmoke()?0:147;
+    if (qEnvironmentVariableIsSet("MYTED_RECOVERY_WRITE_PERF"))
+        return QtChecks().recoveryWritePerf() ? 0 : 149;
     if (qEnvironmentVariableIsSet("MYTED_CHECKPOINT_EXTRA"))
         return checkpointExtraPerf() ? 0 : 148;
     if (qEnvironmentVariableIsSet("MYTED_CHECKPOINT_PERF"))

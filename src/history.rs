@@ -298,6 +298,10 @@ impl History {
     pub fn len(&self) -> usize {
         self.nodes.len()
     }
+    #[cfg(test)]
+    pub(crate) fn record_fixture(&mut self,data:&[u16],pos:i32,removed:usize,total:usize)->bool {
+        self.record(data,pos,removed,total,String::new(),vec![])
+    }
     pub(crate) fn new() -> Self {
         Self {
             nodes: vec![],
@@ -463,7 +467,7 @@ impl History {
         self.retained_lossless = lossless;
         self.current = self.nodes.len() as i32;
         if parent >= 0 {
-            self.changed.insert(parent as usize);
+            self.mark_changed(parent as usize);
             self.nodes[parent as usize].preferred = self.current
         } else {
             self.saved = 0
@@ -525,11 +529,11 @@ impl History {
         // Pending Qt changes do not belong to the retained revision; their
         // cursor offsets can even exceed its length. Keep its recorded state.
         if live_before.is_none() && cursors.iter().flatten().all(|&p| p >= 0 && p as usize <= old_len) {
-            self.changed.insert(self.current as usize);
+            self.mark_changed(self.current as usize);
             self.nodes[self.current as usize].cursors = cursors;
         }
         if parent >= 0 {
-            self.changed.insert(parent as usize);
+            self.mark_changed(parent as usize);
             self.nodes[parent as usize].preferred = i
         }
         self.current = i;
@@ -630,10 +634,13 @@ unsafe extern "C" fn history_export(h: &mut History, c: *const [i32; 2], n: usiz
     // while Qt has uncommitted contentsChange notifications.
     if n != 0 && !c.is_null() {
         let cursors = unsafe { std::slice::from_raw_parts(c, n) };
-        if let Some(node) = h.nodes.get_mut(h.current as usize)
+        let i=h.current as usize;
+        if let Some(node) = h.nodes.get_mut(i)
+            && node.cursors != cursors
             && cursors.iter().flatten().all(|&p| p >= 0 && p as usize <= h.text.len())
         {
             node.cursors = cursors.to_vec();
+            h.mark_changed(i);
         }
     }
     super::output(serde_json::to_string(h).unwrap())
@@ -734,10 +741,22 @@ unsafe extern "C" fn history_sync(h: &mut History, c: *const [i32; 2], n: usize)
         && cursors.iter().flatten().all(|&p| p >= 0 && p as usize <= h.text.len())
     {
         node.cursors = cursors.to_vec();
-        h.changed.insert(i);
+        h.mark_changed(i);
     }
 }
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(crate) enum PatchTier {
+    Legacy,
+    Extended,
+}
 impl History {
+    fn mark_changed(&mut self, i: usize) {
+        // Appended revisions are serialized in full by every cumulative patch.
+        // Only modifications to nodes in the base need individual updates.
+        if i < self.checkpoint {
+            self.changed.insert(i);
+        }
+    }
     pub fn checkpoint(&mut self) {
         self.checkpoint = self.nodes.len();
         self.changed.clear();
@@ -748,14 +767,42 @@ impl History {
             .and_then(|node| node.cursors.first())
             .map_or(0, |c| c[1])
     }
-    // A cumulative patch can be replaced atomically without a journal replay chain.
-    pub fn patch(&self) -> Option<serde_json::Value> {
-        if self.checkpoint == 0
-            || self.nodes.len() - self.checkpoint >= 128
-            || self.changed.len() > 256
-        {
+    // Cheap shape preflight; the workspace admits extended patches only after
+    // checking their aggregate size and the actual bytes already written.
+    pub(crate) fn patch_tier(&self) -> Option<PatchTier> {
+        let append=self.nodes.len().checked_sub(self.checkpoint)?;
+        if self.checkpoint==0 || append>=1024 || self.changed.len()>256 {
             return None;
         }
+        // The old changed set included appended nodes. Counting all appends
+        // here conservatively identifies writes that cross its former limit.
+        Some(if append>=128 || self.changed.len().saturating_add(append)>256 {
+            PatchTier::Extended
+        } else {
+            PatchTier::Legacy
+        })
+    }
+    // Upper bound for compact JSON, including workspace-added dirty/cursor
+    // fields. Base64 is ASCII; times can contain escaped UTF-8/control bytes.
+    // Calculated only when any tab requests an extended patch.
+    pub(crate) fn patch_estimate(&self) -> u64 {
+        let mut bytes=160u64;
+        for node in &self.nodes[self.checkpoint..] {
+            bytes=bytes.saturating_add(192)
+                .saturating_add(node.text.len() as u64)
+                .saturating_add((node.time.len() as u64).saturating_mul(6))
+                .saturating_add((node.cursors.len() as u64).saturating_mul(32));
+        }
+        for &i in self.changed.range(..self.checkpoint) {
+            bytes=bytes.saturating_add(64)
+                .saturating_add((self.nodes[i].cursors.len() as u64).saturating_mul(32));
+        }
+        bytes
+    }
+    // A cumulative patch can be replaced atomically without a journal replay
+    // chain. Caller has preflighted every tab without mutating its history.
+    pub(crate) fn patch(&self) -> serde_json::Value {
+        debug_assert!(self.patch_tier().is_some());
         let updates: Vec<_> = self
             .changed
             .range(..self.checkpoint)
@@ -764,9 +811,7 @@ impl History {
                 (i, node.preferred, &node.cursors)
             })
             .collect();
-        Some(
-            serde_json::json!({"updates":updates,"current":self.current,"saved":self.saved,"append":&self.nodes[self.checkpoint..]}),
-        )
+        serde_json::json!({"updates":updates,"current":self.current,"saved":self.saved,"append":&self.nodes[self.checkpoint..]})
     }
 }
 
@@ -1031,5 +1076,36 @@ mod branch_tests {
         assert!(!merge_replay(&[],&mut first,&mut overflow));
         assert_eq!(first.inserted.len(),MERGED_INSERT_LIMIT);
         assert_eq!(overflow.inserted,[67]);
+    }
+    #[test]
+    fn cumulative_patch_tracks_only_prefix_and_bounds_escaped_json() {
+        let mut h=History::new();
+        assert!(h.record_fixture(&[65],-1,0,1));
+        assert!(h.record_fixture(&[66],1,0,2));
+        h.checkpoint();
+        let cursor=[[0,1]];
+        unsafe {
+            let exported=history_export(&mut h,cursor.as_ptr(),cursor.len());
+            crate::release_string(exported);
+        }
+        assert!(h.changed.contains(&1));
+        for i in 0..128 {
+            let pos=h.text.len();
+            let time=if i==5 {"\u{0001}\n\"\\🙂".to_owned()}else{String::new()};
+            assert!(h.record(&[67],pos as i32,0,pos+1,time,vec![[0,1],[1,2]]));
+            if i==126 { assert_eq!(h.patch_tier(),Some(PatchTier::Legacy)); }
+        }
+        assert_eq!(h.changed.len(),1);
+        assert!(h.changed.range(h.checkpoint..).next().is_none());
+        assert_eq!(h.patch_tier(),Some(PatchTier::Extended));
+        let mut patch=h.patch();
+        patch["dirty"]=json!(true);patch["cursor"]=json!(h.position());
+        assert!(serde_json::to_vec(&patch).unwrap().len() as u64<=h.patch_estimate());
+        assert_eq!(patch["updates"].as_array().unwrap().len(),1);
+        assert_eq!(patch["append"].as_array().unwrap().len(),128);
+        for _ in 128..1024 {
+            assert!(h.record_fixture(&[67],h.text.len() as i32,0,h.text.len()+1));
+        }
+        assert_eq!(h.patch_tier(),None);
     }
 }

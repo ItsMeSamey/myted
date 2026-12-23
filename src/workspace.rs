@@ -2,7 +2,7 @@
 //! policy. Qt lends the live editor state only for the duration of each call.
 use crate::preferences::Preferences;
 use crate::{
-    document, encoding, history::History, input, output, pager::Pager, session::Session,
+    document, encoding, history::{History,PatchTier}, input, output, pager::Pager, session::Session,
     session_path,
 };
 use serde::{Deserialize, Serialize};
@@ -23,13 +23,35 @@ struct Tab {
 #[derive(Default)]
 struct Workspace {
     session: Session,
-    writer: Option<std::thread::JoinHandle<io::Result<String>>>,
+    writer: Option<std::thread::JoinHandle<io::Result<WriteResult>>>,
+    base_bytes: u64,
+    extended_written: u64,
     prefs: Preferences,
     tabs: Vec<Tab>,
     serial: u64,
     closed: Vec<String>,
     structural_change: bool,
     blocked: bool,
+}
+const MAX_EXTENDED_PATCH_BYTES:u64=512*1024;
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum WriteKind { Full, LegacyPatch, ExtendedPatch }
+struct WriteResult {
+    generation:String,
+    kind:WriteKind,
+    bytes:u64,
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum PatchPlan { Legacy, Extended{limit:u64} }
+
+#[derive(Default)]
+struct JsonCounter(u64);
+impl io::Write for JsonCounter {
+    fn write(&mut self,bytes:&[u8])->io::Result<usize> {
+        self.0=self.0.saturating_add(bytes.len() as u64);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self)->io::Result<()> {Ok(())}
 }
 
 #[repr(C)]
@@ -208,17 +230,49 @@ impl Workspace {
         self.structural_change = true;
         Ok(t.label())
     }
+    fn note_base(&mut self,bytes:u64) {
+        self.base_bytes=bytes;
+        self.extended_written=0;
+    }
     fn finish_write(&mut self) -> bool {
         let Some(writer) = self.writer.take() else {
             return true;
         };
-        if let Ok(Ok(generation)) = writer.join() {
-            self.session.generation = generation;
+        if let Ok(Ok(result)) = writer.join() {
+            self.session.generation = result.generation;
+            match result.kind {
+                WriteKind::Full=>self.note_base(result.bytes),
+                WriteKind::ExtendedPatch=>self.extended_written=self.extended_written.saturating_add(result.bytes),
+                WriteKind::LegacyPatch=>{},
+            }
             true
         } else {
             self.structural_change = true;
             false
         }
+    }
+
+    fn patch_plan(&self,settings:&Value,views:&[Live])->Option<PatchPlan> {
+        if self.structural_change {return None;}
+        let mut extended=false;
+        for v in views {
+            extended|=v.history.patch_tier()?==PatchTier::Extended;
+        }
+        if !extended {return Some(PatchPlan::Legacy);}
+        // Extra cumulative replacements must cost no more than one deferred
+        // full base write. Small buffers keep the old cutoff, and no tab can
+        // push the aggregate extended patch above the bounded peak.
+        let limit=self.base_bytes.saturating_sub(self.extended_written).min(MAX_EXTENDED_PATCH_BYTES);
+        if limit==0{return None;}
+        let mut settings_bytes=JsonCounter::default();
+        serde_json::to_writer(&mut settings_bytes,settings).ok()?;
+        let mut estimate=settings_bytes.0.saturating_add(128)
+            .saturating_add((self.session.generation.len() as u64).saturating_mul(6));
+        for v in views {
+            estimate=estimate.saturating_add(v.history.patch_estimate());
+            if estimate>limit{return None;}
+        }
+        (estimate<=limit).then_some(PatchPlan::Extended{limit})
     }
 
     fn autosave(&mut self, path: &Path, mut settings: Value, views: &mut [Live]) -> io::Result<()> {
@@ -230,24 +284,21 @@ impl Workspace {
             generation: self.session.generation.clone(),
             ..Default::default()
         };
-        let patches: Option<Vec<_>> = if self.structural_change {
-            None
-        } else {
-            views
-                .iter()
-                .map(|v| {
-                    let mut patch = v.history.patch()?;
-                    patch["dirty"] = json!(v.dirty);
-                    patch["cursor"] = json!(v.history.position());
-                    Some(patch)
-                })
-                .collect()
-        };
-        if let Some(docs) = patches {
+        if let Some(plan)=self.patch_plan(&settings,views) {
+            let docs=views.iter().map(|v| {
+                let mut patch=v.history.patch();
+                patch["dirty"]=json!(v.dirty);
+                patch["cursor"]=json!(v.history.position());
+                patch
+            }).collect();
             settings["documents"] = Value::Array(docs);
+            let (limit,kind)=match plan {
+                PatchPlan::Legacy=>(None,WriteKind::LegacyPatch),
+                PatchPlan::Extended{limit}=>(Some(limit),WriteKind::ExtendedPatch),
+            };
             self.writer = Some(std::thread::Builder::new().spawn(move || {
-                session.save(&path, settings, true)?;
-                Ok(session.generation)
+                let bytes=session.save_patch(&path,settings,limit)?;
+                Ok(WriteResult{generation:session.generation,kind,bytes})
             })?);
         } else {
             // Only owned Rust data crosses threads. Convert UTF-16 and build
@@ -283,8 +334,8 @@ impl Workspace {
                         })
                         .collect(),
                 );
-                session.save(&path, settings, false)?;
-                Ok(session.generation)
+                let bytes=session.save(&path,settings,false)?;
+                Ok(WriteResult{generation:session.generation,kind:WriteKind::Full,bytes})
             })?);
             for v in views {
                 v.history.checkpoint()
@@ -334,12 +385,17 @@ impl Workspace {
         settings["active"] = json!(active);
         settings["documents"] = Value::Array(docs);
         // Never commit an archive entry and its still-open tab in separate writes.
-        if let Err(e) = self.session.save(path, settings, false) {
-            if archive {
-                self.session.archived.pop();
+        let bytes=match self.session.save(path,settings,false) {
+            Ok(bytes)=>bytes,
+            Err(e)=>{
+                if archive {self.session.archived.pop();}
+                // A directory fsync can fail after rename. Do not let the
+                // next autosave publish a patch against an uncertain base.
+                self.structural_change=true;
+                return Err(e);
             }
-            return Err(e);
-        }
+        };
+        self.note_base(bytes);
         if let Some((i, _)) = close {
             let removed = self.tabs.remove(i);
             if !removed.path.is_empty() && !archive {
@@ -392,6 +448,7 @@ extern "C" fn workspace_poll(w: &mut Workspace) -> i32 {
 }
 #[unsafe(no_mangle)]
 extern "C" fn workspace_load(w: &mut Workspace) -> *mut c_char {
+    w.note_base(0);
     let root = w.session.load(&session_path()).unwrap_or_else(|_| {
         w.blocked = true;
         json!({"blocked":true})
@@ -681,5 +738,155 @@ mod tests {
             w.save_file(0, alias.to_str().unwrap(), &view, false, true)
                 .is_err()
         );
+    }
+    #[test]
+    fn extended_patch_counts_actual_successful_bytes_and_forces_full_on_failure() {
+        use std::{fs,os::unix::fs::MetadataExt};
+        let dir=tempfile::tempdir().unwrap();
+        let path=dir.path().join("session.json");
+        let patch=path.with_extension("patch");
+        let mut w=Workspace::default();w.register(tab(""));
+        let mut h=History::new();
+        let base=vec![65u16;1024*1024];
+        assert!(h.record_fixture(&base,-1,0,base.len()));
+        let pager=Pager::default();
+        let mut views=[Live{history:&mut h,pager:&pager,syntax:"",dirty:true}];
+        let settings=json!({"active":0,"test":"\n\"🙂"});
+        w.persist(&path,settings.clone(),&mut views,false,None).unwrap();
+        let first=fs::metadata(&path).unwrap();
+        assert_eq!(w.base_bytes,first.len());
+        for _ in 0..128 {
+            let h=&mut views[0].history;let pos=h.text.len();
+            assert!(h.record_fixture(&[66],pos as i32,0,pos+1));
+        }
+        assert!(matches!(w.patch_plan(&settings,&views),Some(PatchPlan::Extended{..})));
+        w.autosave(&path,settings.clone(),&mut views).unwrap();
+        assert!(w.finish_write());
+        let patch_bytes=fs::metadata(&patch).unwrap().len();
+        assert_eq!(w.extended_written,patch_bytes);
+        assert_eq!(fs::metadata(&path).unwrap().ino(),first.ino());
+        // Even metadata-only replacements consume their real committed bytes.
+        w.autosave(&path,settings.clone(),&mut views).unwrap();
+        assert!(w.finish_write());
+        assert_eq!(w.extended_written,patch_bytes+fs::metadata(&patch).unwrap().len());
+        w.extended_written=w.base_bytes-1;
+        assert_eq!(w.patch_plan(&settings,&views),None);
+        w.autosave(&path,settings.clone(),&mut views).unwrap();
+        assert!(w.finish_write());
+        let newer=fs::metadata(&path).unwrap();
+        assert_ne!(newer.ino(),first.ino());
+        assert_eq!(w.base_bytes,newer.len());
+        assert_eq!(w.extended_written,0);
+        assert!(!patch.exists());
+        for _ in 0..128 {
+            let h=&mut views[0].history;let pos=h.text.len();
+            assert!(h.record_fixture(&[67],pos as i32,0,pos+1));
+        }
+        assert!(matches!(w.patch_plan(&settings,&views),Some(PatchPlan::Extended{..})));
+        fs::create_dir(&patch).unwrap();
+        w.autosave(&path,settings.clone(),&mut views).unwrap();
+        assert!(!w.finish_write());
+        assert!(w.structural_change);
+        assert_eq!(w.base_bytes,newer.len());
+        assert_eq!(w.extended_written,0);
+        assert_eq!(fs::metadata(&path).unwrap().ino(),newer.ino());
+        fs::remove_dir(&patch).unwrap();
+        w.autosave(&path,settings,&mut views).unwrap();
+        assert!(w.finish_write());
+        let recovered=Session::default().load(&path).unwrap();
+        assert_eq!(recovered["documents"][0]["text"],String::from_utf16(&views[0].history.text).unwrap());
+        assert_eq!(w.base_bytes,fs::metadata(&path).unwrap().len());
+        assert_eq!(w.extended_written,0);
+        let good_base=w.base_bytes;
+        assert!(!w.structural_change);
+        assert!(w.persist(&path.join("invalid"),json!({"active":0}),&mut views,false,None).is_err());
+        assert!(w.structural_change);
+        assert_eq!(w.base_bytes,good_base);
+    }
+    #[test]
+    fn in_flight_extended_patch_cannot_override_reordered_close() {
+        use std::fs;
+        let dir=tempfile::tempdir().unwrap();
+        let path=dir.path().join("session.json");
+        let patch=path.with_extension("patch");
+        let mut w=Workspace::default();
+        let mut a=tab("");a.name="A".into();w.register(a);
+        let mut b=tab("");b.name="B".into();w.register(b);
+        let mut first=History::new();let base=vec![65u16;1024*1024];
+        assert!(first.record_fixture(&base,-1,0,base.len()));
+        let mut second=History::new();assert!(second.record_fixture(&[66],-1,0,1));
+        let pager=Pager::default();
+        let mut views=[Live{history:&mut first,pager:&pager,syntax:"",dirty:true},
+                       Live{history:&mut second,pager:&pager,syntax:"",dirty:true}];
+        w.persist(&path,json!({"active":0}),&mut views,false,None).unwrap();
+        let old_generation=w.session.generation.clone();
+        for _ in 0..128 {
+            let h=&mut views[0].history;let pos=h.text.len();
+            assert!(h.record_fixture(&[67],pos as i32,0,pos+1));
+        }
+        assert!(matches!(w.patch_plan(&json!({"active":0}),&views),Some(PatchPlan::Extended{..})));
+        w.autosave(&path,json!({"active":0}),&mut views).unwrap();
+        assert!(w.writer.is_some());
+        w.reorder(0,1);views.swap(0,1);
+        w.persist(&path,json!({"active":1}),&mut views,false,Some((0,true))).unwrap();
+        assert!(w.writer.is_none());
+        assert_eq!(w.tabs.len(),1);
+        assert_eq!(w.tabs[0].name,"A");
+        assert_eq!(w.extended_written,0);
+        assert_eq!(w.base_bytes,fs::metadata(&path).unwrap().len());
+        assert_ne!(w.session.generation,old_generation);
+        assert!(!patch.exists());
+        // Even a stale patch surviving the unlink cannot replace the newer
+        // tab order or archived entry after the generation changed.
+        fs::write(&patch,serde_json::to_vec(&json!({"generation":old_generation,"documents":[],"active":99})).unwrap()).unwrap();
+        let mut loaded=Session::default();
+        let root=loaded.load(&path).unwrap();
+        assert_eq!(root["active"],0);
+        assert_eq!(root["documents"].as_array().unwrap().len(),1);
+        assert_eq!(root["documents"][0]["name"],"A");
+        assert_eq!(root["documents"][0]["text"],String::from_utf16(&views[1].history.text).unwrap());
+        assert_eq!(loaded.archived[0]["name"],"B");
+        assert_eq!(loaded.archived[0]["text"],"B");
+    }
+    #[test]
+    fn aggregate_extension_cap_preserves_legacy_and_small_base_policy() {
+        let pager=Pager::default();
+        let mut histories:Vec<_>=(0..24).map(|_|{
+            let mut h=History::new();
+            assert!(h.record_fixture(&[65],-1,0,1));
+            h.checkpoint();
+            for _ in 0..128 {
+                let pos=h.text.len();assert!(h.record_fixture(&[66],pos as i32,0,pos+1));
+            }
+            h
+        }).collect();
+        assert!(histories.iter().map(History::patch_estimate).sum::<u64>()>MAX_EXTENDED_PATCH_BYTES);
+        let mut views:Vec<_>=histories.iter_mut().map(|h|Live{history:h,pager:&pager,syntax:"",dirty:true}).collect();
+        let mut w=Workspace::default();
+        let settings=json!({"active":0});
+        w.base_bytes=10*1024*1024;
+        assert!(matches!(w.patch_plan(&settings,&views[..1]),Some(PatchPlan::Extended{..})));
+        assert_eq!(w.patch_plan(&settings,&views),None);
+        w.base_bytes=1024;
+        assert_eq!(w.patch_plan(&settings,&views[..1]),None);
+        views.clear();
+        // A large paste that was accepted by the old <128-node patch policy
+        // is still accepted there, but never opts into a large extension.
+        let mut large=History::new();assert!(large.record_fixture(&[65],-1,0,1));large.checkpoint();
+        let mut seed=481u32;
+        let random:Vec<u16>=(0..1024*1024).map(|_|{
+            seed^=seed<<13;seed^=seed>>17;seed^=seed<<5;(33+seed%90) as u16
+        }).collect();
+        assert!(large.record_fixture(&random,1,0,random.len()+1));
+        assert!(large.patch_estimate()>MAX_EXTENDED_PATCH_BYTES);
+        w.base_bytes=10*1024*1024;
+        let legacy=[Live{history:&mut large,pager:&pager,syntax:"",dirty:true}];
+        assert_eq!(w.patch_plan(&settings,&legacy),Some(PatchPlan::Legacy));
+        drop(legacy);
+        for _ in 1..128 {
+            let pos=large.text.len();assert!(large.record_fixture(&[66],pos as i32,0,pos+1));
+        }
+        let extended=[Live{history:&mut large,pager:&pager,syntax:"",dirty:true}];
+        assert_eq!(w.patch_plan(&settings,&extended),None);
     }
 }
