@@ -97,6 +97,7 @@ const ushort *history_text(const void *, size_t *);
 void *history_new();
 void history_free(void *);
 void history_saved(void *);
+unsigned history_actions(const void *);
 bool history_record(void *, const ushort *, size_t, int, size_t, size_t, const char *, const int *, size_t);
 bool history_load(void *, const char *);
 char *history_export(void *, const int *, size_t);

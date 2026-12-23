@@ -204,7 +204,7 @@ class Window : public QMainWindow {
                     openPath(url.toLocalFile());
         };
         e->highlight->path = path.isEmpty() ? name : path;
-        e->highlight->dark = prefs.dark;
+        themeEditor(e);
         e->cursorCountChanged = [this,owner] { if(owner&&!owner->retired())schedule(true); };
         e->setLineWrapMode(prefs.wrap && text.size() <= 8 * 1024 * 1024 ? QPlainTextEdit::WidgetWidth
                                                                         : QPlainTextEdit::NoWrap);
@@ -814,34 +814,61 @@ class Window : public QMainWindow {
     void cycle(bool back) {
         tabs->setCurrentIndex(workspace_cycle(model.get(), stack->currentIndex(), back));
     }
+    void themeEditor(Editor *editor) {
+        auto palette=qApp->palette();
+        if(prefs.dark)palette.setColor(QPalette::Base,palette.color(QPalette::Base).darker(108));
+        editor->setPalette(palette);
+        editor->highlight->dark=prefs.dark;
+    }
     void theme() {
-        qApp->setStyle("Fusion");
-        auto palette = qApp->style()->standardPalette();
-        auto color = [&](QPalette::ColorRole role, const char *night, const char *day) {
-            palette.setColor(role, QColor(prefs.dark ? night : day));
+        // Match desktop/MyFM native style, KDE palette and icon theme. Do not
+        // replace the style with Fusion or globally restyle menu controls.
+        QSettings kde(QStandardPaths::writableLocation(QStandardPaths::ConfigLocation)+"/kdeglobals",QSettings::IniFormat);
+        const auto iconTheme=kde.value("Icons/Theme").toString();
+        if(!iconTheme.isEmpty())QIcon::setThemeName(iconTheme);
+        auto roots=QIcon::themeSearchPaths();
+        for(const auto &root:QStandardPaths::locateAll(QStandardPaths::GenericDataLocation,"icons",QStandardPaths::LocateDirectory))
+            if(!roots.contains(root))roots<<root;
+        if(!roots.contains("/usr/share/icons"))roots<<"/usr/share/icons";
+        QIcon::setThemeSearchPaths(roots);
+        auto palette=qApp->style()->standardPalette();
+        auto read=[&](const char *group,const char *key,QColor fallback){
+            auto v=kde.value(QString("Colors:")+group+"/"+key);auto parts=v.toStringList();
+            if(parts.size()!=3)parts=v.toString().split(',');
+            if(parts.size()==3){bool ok[3];int rgb[3];for(int i=0;i<3;++i)rgb[i]=parts[i].toInt(&ok[i]);
+                if(ok[0]&&ok[1]&&ok[2]&&rgb[0]>=0&&rgb[0]<=255&&rgb[1]>=0&&rgb[1]<=255&&rgb[2]>=0&&rgb[2]<=255)return QColor(rgb[0],rgb[1],rgb[2]);}
+            return fallback;
         };
-        color(QPalette::Window, "#292e34", "#f3f4f5");
-        color(QPalette::WindowText, "#bac2cb", "#424953");
-        color(QPalette::Base, "#303841", "#ffffff");
-        color(QPalette::Text, "#d9dce2", "#26282c");
-        color(QPalette::AlternateBase, "#454d57", "#e1e4e8");
-        color(QPalette::Mid, "#606c79", "#b8c2cc");
-        color(QPalette::Midlight, "#505a65", "#d1d9e1");
-        color(QPalette::Highlight, "#526a80", "#c1dcf4");
-        color(QPalette::HighlightedText, "#ffffff", "#152634");
-        color(QPalette::Shadow, "#202226", "#e9edf0");
-        color(QPalette::Button, "#39434d", "#e1e7ed");
-        color(QPalette::ButtonText, "#d9dce2", "#293644");
-        color(QPalette::Link, "#91b9df", "#3573a7");
+        const auto desktopBg=read("Window","BackgroundNormal",palette.color(QPalette::Window));
+        const bool match=(desktopBg.lightness()<128)==prefs.dark;
+        auto color=[&](QPalette::ColorRole role,const char *group,const char *key,const char *night,const char *day){
+            const QColor fallback(prefs.dark?night:day);
+            palette.setColor(role,match?read(group,key,fallback):fallback);
+        };
+        color(QPalette::Window,"Window","BackgroundNormal","#31363b","#eff0f1");
+        color(QPalette::WindowText,"Window","ForegroundNormal","#eff0f1","#232629");
+        color(QPalette::Base,"View","BackgroundNormal","#232629","#fcfcfc");
+        color(QPalette::Text,"View","ForegroundNormal","#eff0f1","#232629");
+        color(QPalette::AlternateBase,"View","BackgroundAlternate","#31363b","#eff0f1");
+        color(QPalette::Highlight,"Selection","BackgroundNormal","#3daee9","#3daee9");
+        color(QPalette::HighlightedText,"Selection","ForegroundNormal","#fcfcfc","#fcfcfc");
+        color(QPalette::Button,"Button","BackgroundNormal","#31363b","#eff0f1");
+        color(QPalette::ButtonText,"Button","ForegroundNormal","#eff0f1","#232629");
+        color(QPalette::Link,"View","ForegroundLink","#3daee9","#2980b9");
+        color(QPalette::LinkVisited,"View","ForegroundVisited","#9b59b6","#9b59b6");
+        color(QPalette::ToolTipBase,"Tooltip","BackgroundNormal","#31363b","#31363b");
+        color(QPalette::ToolTipText,"Tooltip","ForegroundNormal","#eff0f1","#eff0f1");
+        color(QPalette::PlaceholderText,"View","ForegroundInactive","#a1a9b1","#7f8c8d");
+        const auto bg=palette.color(QPalette::Window);
+        palette.setColor(QPalette::Mid,bg.lighter(140));palette.setColor(QPalette::Midlight,bg.lighter(120));
+        palette.setColor(QPalette::Light,bg.lighter(155));palette.setColor(QPalette::Dark,bg.darker(140));
+        palette.setColor(QPalette::Shadow,bg.darker(180));
+        for(auto role:{QPalette::WindowText,QPalette::Text,QPalette::ButtonText})
+            palette.setColor(QPalette::Disabled,role,palette.color(QPalette::PlaceholderText));
         qApp->setPalette(palette);
         QFile sheet(":/myted.qss");
-        if (sheet.open(QIODevice::ReadOnly))
-            qApp->setStyleSheet(QString::fromUtf8(sheet.readAll()));
-        for (auto &d : docs) {
-            d.editor->highlight->dark = prefs.dark;
-            d.editor->highlight->refresh();
-            d.editor->refreshGutter();
-        }
+        if(sheet.open(QIODevice::ReadOnly))qApp->setStyleSheet(QString::fromUtf8(sheet.readAll()));
+        for(auto &d:docs){themeEditor(d.editor);d.editor->highlight->refresh();d.editor->refreshGutter();}
     }
 
 public:

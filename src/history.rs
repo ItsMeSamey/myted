@@ -659,6 +659,11 @@ impl History {
         })
     }
 }
+#[unsafe(no_mangle)]
+extern "C" fn history_actions(h: &History) -> u32 {
+    let Some(node) = usize::try_from(h.current).ok().and_then(|i| h.nodes.get(i)) else { return 0 };
+    u32::from(node.parent >= 0) | (u32::from(node.preferred >= 0) << 1)
+}
 #[repr(C)]
 struct HistoryJump {
     data: *const u16,

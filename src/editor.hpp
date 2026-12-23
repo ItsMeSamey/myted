@@ -8,7 +8,7 @@ class Editor : public QPlainTextEdit {
     bool retired_=false;
     QPointer<QAbstractItemView> completionPopup;
     QPointer<QLineEdit> renameField;
-    QPointer<QMenu> renameMenu;
+    QPointer<QMenu> renameMenu, contextMenu;
     QMetaObject::Connection changeConnection;
     int changeCount = 0, changePos = 0, changeRemoved = 0;
     QString changeInserted;
@@ -168,7 +168,7 @@ class Editor : public QPlainTextEdit {
     void drawGutter(const QRect &dirty) {
         const int activeLine = textCursor().blockNumber(), lineHeight = fontMetrics().height();
         QPainter p(gutter);
-        p.fillRect(dirty, highlight->dark ? QColor("#303841") : QColor("#f3f4f5"));
+        p.fillRect(dirty, palette().color(QPalette::Base));
         auto block = firstVisibleBlock();
         int top = qRound(blockBoundingGeometry(block).translated(contentOffset()).top());
         while (block.isValid() && top <= dirty.bottom()) {
@@ -177,9 +177,8 @@ class Editor : public QPlainTextEdit {
                 bool active = block.blockNumber() == activeLine;
                 if (active)
                     p.fillRect(0, top, gutter->width(), lineHeight,
-                               highlight->dark ? QColor("#454f5a") : QColor("#e0e5ea"));
-                p.setPen(active ? (highlight->dark ? QColor("#dce4ed") : QColor("#26323c"))
-                                : (highlight->dark ? QColor("#8996a3") : QColor("#77818b")));
+                               palette().color(QPalette::AlternateBase));
+                p.setPen(palette().color(active?QPalette::Text:QPalette::PlaceholderText));
                 p.drawText(0, top, gutter->width() - 6, lineHeight, Qt::AlignRight | Qt::AlignVCenter,
                            QString::number(block.blockNumber() + 1));
             }
@@ -318,6 +317,7 @@ public:
         }
         completer->setWidget(nullptr);
         if(renameMenu)renameMenu->close();
+        if(contextMenu)contextMenu->close();
         setRenameField(nullptr);
         highlight->retire();
         QObject::disconnect(changeConnection);
@@ -552,6 +552,12 @@ public:
     }
     void duplicate() { lineCommand("duplicate"); }
     void pasteAll() { insertAll(QApplication::clipboard()->text(), !extra.isEmpty()); }
+    void copySelection(bool cut) {
+        auto result=command("clipboard");
+        QApplication::clipboard()->setText(result["text"].toString());
+        if(cut&&!isReadOnly()){applyRanges(result);insertAll("");}
+    }
+
     void selectOccurrences() {
         auto c = textCursor();
         if (!c.hasSelection())
@@ -696,6 +702,31 @@ protected:
         if (data->hasText())
             insertAll(data->text(), !extra.isEmpty());
     }
+    void contextMenuEvent(QContextMenuEvent *e) override {
+        if(retired_)return;
+        const QPointer<Editor> self(this);
+        const QPointer<QMenu> menu(new QMenu(this));menu->setObjectName("editorContextMenu");contextMenu=menu;
+        auto item=[&](const char *icon,const QString &text,QKeySequence shortcut,bool enabled,auto fn){
+            auto *action=menu->addAction(QIcon::fromTheme(icon),text);
+            action->setShortcut(shortcut);action->setShortcutVisibleInContextMenu(true);action->setEnabled(enabled);
+            connect(action,&QAction::triggered,this,[this,fn]{if(!retired_)fn();});
+        };
+        const bool editable=!isReadOnly(), selected=textCursor().hasSelection()||
+            std::any_of(extra.cbegin(),extra.cend(),[](auto c){return c.hasSelection();});
+        const unsigned historyActions=history_actions(history);
+        item("edit-undo","Undo",QKeySequence::Undo,editable&&(historyActions&1),[this]{undo();});
+        item("edit-redo","Redo",QKeySequence::Redo,editable&&(historyActions&2),[this]{redo();});
+        menu->addSeparator();
+        item("edit-cut","Cut",QKeySequence::Cut,editable&&selected,[this]{copySelection(true);});
+        item("edit-copy","Copy",QKeySequence::Copy,selected,[this]{copySelection(false);});
+        item("edit-paste","Paste",QKeySequence::Paste,editable&&canPaste(),[this]{pasteAll();});
+        item("edit-delete","Delete",QKeySequence::Delete,editable&&selected,[this]{deleteAll(false,false);});
+        menu->addSeparator();
+        item("edit-select-all","Select all",QKeySequence::SelectAll,!document()->isEmpty(),[this]{clearCursors();selectAll();});
+        e->accept();menu->exec(e->globalPos());
+        if(self&&self->contextMenu==menu)self->contextMenu.clear();
+        if(menu)menu->deleteLater();
+    }
     void wheelEvent(QWheelEvent *e) override {
         if (pageScroll && !(e->modifiers() & Qt::ControlModifier)) {
             auto *bar = verticalScrollBar();
@@ -807,13 +838,7 @@ protected:
             return;
         }
         if (e->matches(QKeySequence::Copy) || e->matches(QKeySequence::Cut)) {
-            bool cut = e->matches(QKeySequence::Cut) && !isReadOnly();
-            auto result = command("clipboard");
-            QApplication::clipboard()->setText(result["text"].toString());
-            if (cut) {
-                applyRanges(result);
-                insertAll("");
-            }
+            copySelection(e->matches(QKeySequence::Cut) && !isReadOnly());
             return;
         }
         if (e->matches(QKeySequence::Paste)) {
