@@ -999,6 +999,39 @@ public:
             e.highlight->setPresented(false);
             if(e.highlight->visualTimerActive())return false;
         }
+        {
+            // All three rows fit in the physical viewport. A short first
+            // row cannot stand in for the horizontally distant giant rows,
+            // and one giant's window must not erase the other's formats.
+            Editor e;e.resize(650,280);e.setLineWrapMode(QPlainTextEdit::NoWrap);
+            const QString header="short header\n";
+            e.highlight->path="synthetic.log";e.setPlainText(header+text+"\n"+text);
+            e.show();QApplication::processEvents();
+            e.highlight->setPresented(true);e.highlight->refresh();e.highlight->waitForHighlight();
+            const int firstFar=header.size()+far,secondFar=header.size()+text.size()+1+far;
+            if(colorAt(e,firstFar).isValid()||colorAt(e,secondFar).isValid())return false;
+            QTextCursor cursor(e.document());cursor.setPosition(firstFar);e.setTextCursor(cursor);e.ensureCursorVisible();
+            QApplication::processEvents();QApplication::processEvents();
+            std::array<int,4> positions{};
+            const int count=e.highlightViewportPositions(positions);
+            if(count!=3||positions[0]!=0||positions[1]<32768||
+               positions[2]<header.size()+text.size()+32768){
+                fprintf(stderr,"MULTI_GIANT wrong visible geometry count=%d anchors=%d,%d,%d\n",count,positions[0],positions[1],positions[2]);return false;
+            }
+            e.highlight->waitForHighlight();QApplication::processEvents();
+            if(!e.highlight->revisionStyled()||e.highlight->multiViewportUnits()<=0||
+               e.highlight->multiViewportUnits()>32768||!colorAt(e,firstFar).isValid()||!colorAt(e,secondFar).isValid()){
+                fprintf(stderr,"MULTI_GIANT missing independent far syntax\n");return false;
+            }
+            // Shift both distant absolute positions without moving the
+            // horizontal scrollbar; dispatch must recalculate its slices.
+            const auto firstColor=colorAt(e,firstFar),secondColor=colorAt(e,secondFar);
+            QTextCursor edit(e.document());edit.setPosition(0);edit.insertText("x");
+            e.highlight->waitForHighlight();QApplication::processEvents();
+            if(!e.highlight->revisionStyled()||colorAt(e,firstFar+1)!=firstColor||
+               colorAt(e,secondFar+1)!=secondColor)return false;
+            fprintf(stderr,"MULTI_GIANT_HIGHLIGHT PASS short first row, two distant visible giant rows and shifted positions\n");
+        }
         fprintf(stderr,"LONG_LINE_HIGHLIGHT PASS wrapped and horizontal native scrolling, UTF16, bounded ranges, source language\n");return true;
     }
     bool syntaxSmoke() {

@@ -255,6 +255,7 @@ protected:
     void resizeEvent(QResizeEvent *e) override {
         QPlainTextEdit::resizeEvent(e);
         updateGutter();
+        if(visualExposed_&&giantViewportPotential())updateHighlightViewport();
         if (!extra.isEmpty())
             paintCursors(false);
     }
@@ -394,7 +395,11 @@ public:
             for(auto *bar:{displayVerticalBar(),displayHorizontalBar()})
                 if(auto *frame=bar->findChild<QTimer*>("mytedScrollFrame"))frame->stop();
         }else{
-            highlight->viewportAt(highlightViewportStart());
+            if(giantViewportPotential()){
+                std::array<int,4> positions{};
+                const int count=highlightViewportPositions(positions);
+                highlight->viewportAtMany(positions,count);
+            }else highlight->viewportAt(highlightViewportStart());
             if(changed&&!extra.isEmpty())paintCursors(false);
         }
     }
@@ -458,6 +463,7 @@ public:
         highlight = new Highlight(this);
         highlight->setPresented(false);
         highlight->setPaintRange([this]{return highlightPaintRange();});
+        highlight->setGiantPositions([this](std::array<int,4>& positions){return highlightViewportPositions(positions);});
         gutter = new QWidget(this);
         gutter->setAttribute(Qt::WA_OpaquePaintEvent);
         gutter->installEventFilter(this);
@@ -471,16 +477,18 @@ public:
             if(retired_)return;
             // Ordinary rows stay within the same bounded syntax window;
             // horizontal scrolling only needs a new request on a giant row.
-            const auto block=firstVisibleBlock();
-            if(block.isValid()&&block.length()>16384&&highlight->viewportWindowed())
-                updateHighlightViewport();
+            if(giantViewportPotential())updateHighlightViewport();
+        });
+        connect(horizontalScrollBar(),&QScrollBar::rangeChanged,this,[this](int,int){
+            // Lazy Qt geometry may discover a giant row after show/resize
+            // without changing the current horizontal position at all.
+            if(!retired_&&visualExposed_&&giantViewportPotential())updateHighlightViewport();
         });
         connect(this, &QPlainTextEdit::blockCountChanged, this, [this] { updateGutter(); });
         connect(this, &QPlainTextEdit::updateRequest, this, [this](const QRect &rect, int dy) {
             if (dy) {
                 gutter->scroll(0, dy);
-                const auto block=firstVisibleBlock();
-                if(block.isValid()&&block.length()>16384&&highlight->viewportWindowed())updateHighlightViewport();
+                if(giantViewportPotential())updateHighlightViewport();
             }
             else
                 gutter->update(0, rect.y(), gutter->width(), rect.height());
@@ -508,9 +516,18 @@ public:
                     setTextCursor(c);
                 });
     }
+    bool giantViewportPotential()const{
+        if(!highlight->viewportWindowed())return false;
+        const auto block=firstVisibleBlock();
+        // In NoWrap a giant row may be visible below an ordinary first row.
+        // Use the already known native horizontal extent as the cheap gate;
+        // normal documents never walk additional rows to request syntax.
+        return (block.isValid()&&block.length()>16384)||
+            (lineWrapMode()==QPlainTextEdit::NoWrap&&horizontalScrollBar()->maximum()>16384);
+    }
     void updateHighlightViewport(){
         const auto block=firstVisibleBlock();
-        if(!block.isValid()||block.length()<=16384||!highlight->viewportWindowed()){
+        if(!giantViewportPotential()){
             // Ordinary scrolling remains constant work, exactly as before.
             highlight->viewportAt(block.isValid()?block.position():0);return;
         }
@@ -521,11 +538,40 @@ public:
         highlightViewportQueued_=true;
         QTimer::singleShot(0,this,[this]{
             highlightViewportQueued_=false;
-            if(!retired_&&viewport()->isVisible())highlight->viewportAt(highlightViewportStart());
+            if(!retired_&&viewport()->isVisible()){
+                std::array<int,4> positions{};
+                const int count=highlightViewportPositions(positions);
+                highlight->viewportAtMany(positions,count);
+            }
         });
     }
-    int highlightViewportStart() const {
-        const auto block=firstVisibleBlock();
+    int highlightViewportStart() const {return highlightBlockViewportStart(firstVisibleBlock());}
+    int highlightViewportPositions(std::array<int,4>& positions) const {
+        const auto first=firstVisibleBlock();
+        positions[0]=highlightBlockViewportStart(first);
+        if(!first.isValid()||!giantViewportPotential()||
+           lineWrapMode()!=QPlainTextEdit::NoWrap||!viewport()->isVisible())return 1;
+        const auto clip=clippedRows();
+        if(clip.second<=clip.first)return 1;
+        int count=1;
+        auto block=first;
+        qreal top=blockBoundingGeometry(block).translated(contentOffset()).top();
+        // Only already-visible geometry; cap traversal even with a hostile
+        // tiny font/oversized viewport. Keep a slot for the caret's giant row.
+        const auto caret=textCursor().block();
+        for(int visited=0;block.isValid()&&qIsFinite(top)&&top<clip.second&&visited<128;++visited){
+            const qreal height=blockBoundingRect(block).height();
+            if(!qIsFinite(height)||height<0||(block.isVisible()&&height<=0))break;
+            if(block!=first&&block.isVisible()&&top+height>clip.first&&block.length()>16384){
+                const int anchor=highlightBlockViewportStart(block);
+                if(count<int(positions.size()))positions[count++]=anchor;
+                else if(block==caret)positions.back()=anchor;
+            }
+            top+=height;block=block.next();
+        }
+        return count;
+    }
+    int highlightBlockViewportStart(const QTextBlock &block) const {
         if(!block.isValid())return 0;
         // One QTextBlock may span many wrapped visual lines or a very wide
         // unwrapped viewport. Qt's cursorForPosition is a pointer hit test:

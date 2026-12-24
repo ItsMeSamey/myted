@@ -43,6 +43,56 @@ class Highlight : public QObject {
     QByteArray runningSource, languageSource;
     bool languageSourceValid=false;
     std::function<QPair<int,int>()> paintRange;
+    // Exceptional shared viewport windows only: at most four disjoint
+    // ranges, at most 32K UTF-16 units in total, independent of file size.
+    using Window=QPair<int,int>;
+    using Positions=std::array<int,4>;
+    std::function<int(Positions&)> giantPositions;
+    struct WindowPlan{
+        std::array<Window,4> ranges{};
+        size_t used=0;
+        auto begin(){return ranges.begin();}
+        auto end(){return begin()+used;}
+        auto begin()const{return ranges.begin();}
+        auto end()const{return begin()+used;}
+        bool empty()const{return used==0;}
+        size_t size()const{return used;}
+        void clear(){used=0;}
+        void resize(size_t n){used=qMin(n,used);}
+        void push_back(Window w){if(used<ranges.size())ranges[used++]=w;}
+        Window& operator[](size_t n){return ranges[n];}
+        const Window& front()const{return ranges.front();}
+        Window& back(){return ranges[used-1];}
+        bool operator==(const WindowPlan &w)const{return used==w.used&&std::equal(begin(),end(),w.begin());}
+    };
+    WindowPlan requestedMulti,coveredMulti,formatMulti;
+    size_t formatMultiIndex=0;
+    WindowPlan multiWindows(const Positions &positions,int count) const {
+        WindowPlan windows;
+        if(!doc||count<2||count>int(positions.size()))return windows;
+        const int units=doc->characterCount()-1, budget=32768/count;
+        for(int i=0;i<count;++i){
+            const int anchor=qBound(0,positions[i],units);
+            const auto block=doc->findBlock(anchor);
+            // Quantise to prevent resubmission on every pixel. Allocate
+            // leading context while keeping the actual anchor well inside.
+            const int stride=budget/4;
+            int start=qMax(0,(anchor/stride)*stride-stride);
+            if(block.isValid()&&start<block.position()&&anchor-block.position()<stride)
+                start=block.position();
+            const int end=int(qMin(qint64(units),qint64(start)+budget));
+            if(start<end)windows.push_back({start,end});
+        }
+        std::sort(windows.begin(),windows.end());
+        size_t n=0;
+        for(const auto &w:windows){
+            if(n&&w.first<=windows[n-1].second)
+                windows[n-1].second=qMax(windows[n-1].second,w.second);
+            else windows[n++]=w;
+        }
+        windows.resize(n);
+        return windows;
+    }
     bool pending = false;
     bool presented=true, deferredRefresh=false, deferredSlice=false;
     // One queued dispatch per event turn. While a job owns the cache,
@@ -54,7 +104,7 @@ class Highlight : public QObject {
     }
     void invalidate(){
         ++generation;formatting.stop();deferredSlice=false;
-        remainingCount=0;
+        remainingCount=0;formatMulti.clear();formatMultiIndex=0;
         queueRefresh();
     }
     int requestedStart = 0, runningStart = 0, coveredStart = -1, coveredEnd = -1;
@@ -63,7 +113,24 @@ class Highlight : public QObject {
     int remainingCount=0, sliceEnd=-1;
     void beginFormatting(){
         remainingCount=0;sliceEnd=coveredEnd;nextBlock=coveredStart;
+        formatMulti.clear();formatMultiIndex=0;
         if(!doc||!presented||coveredEnd<=coveredStart)return;
+        if(!coveredMulti.empty()){
+            // Process each actual block exactly once. Multiple disjoint
+            // windows from one giant block share one setFormats operation;
+            // no walk across intervening (potentially huge) document gaps.
+            for(const auto &w:coveredMulti){
+                const auto first=doc->findBlock(w.first),last=doc->findBlock(w.second-1);
+                if(!first.isValid()||!last.isValid())continue;
+                Window blocks{first.position(),last.position()+last.length()};
+                if(!formatMulti.empty()&&blocks.first<=formatMulti.back().second)
+                    formatMulti.back().second=qMax(formatMulti.back().second,blocks.second);
+                else formatMulti.push_back(blocks);
+            }
+            if(formatMulti.empty()){nextBlock=coveredEnd;sliceEnd=-1;return;}
+            nextBlock=formatMulti.front().first;sliceEnd=formatMulti.front().second;
+            return;
+        }
         // Finish the visible blocks first, then leading/trailing context.
         // Boundaries are whole Qt blocks, not arbitrary UTF-16 cuts.
         auto visible=paintRange?paintRange():QPair<int,int>{0,doc->characterCount()};
@@ -79,6 +146,14 @@ class Highlight : public QObject {
         nextBlock=begin;sliceEnd=end;
     }
     bool advanceFormatting(){
+        if(!formatMulti.empty()){
+            if(++formatMultiIndex<formatMulti.size()){
+                const auto &w=formatMulti[formatMultiIndex];
+                nextBlock=w.first;sliceEnd=w.second;return true;
+            }
+            formatMulti.clear();formatMultiIndex=0;nextBlock=coveredEnd;sliceEnd=-1;
+            return false;
+        }
         if(remainingCount==0){nextBlock=coveredEnd;sliceEnd=-1;return false;}
         const auto range=remaining[0];
         if(--remainingCount)remaining[0]=remaining[1];
@@ -90,6 +165,7 @@ class Highlight : public QObject {
             return false;
         if(!presented){deferredSlice=true;return false;}
         deferredSlice=false;
+        if(!coveredMulti.empty()&&sliceEnd<0&&nextBlock>=coveredEnd)return false;
         bool repaint = false, rangeKnown = false;
         QPair<int,int> visible;
         QElapsedTimer budget;
@@ -147,6 +223,9 @@ public:
     // Qt's inherited color on a newly inserted character.
     bool revisionStyled()const{return !pending&&formatGeneration==generation;}
     bool viewportWindowed()const{return doc&&windowed();}
+    int multiViewportUnits()const{
+        int units=0;for(const auto &w:coveredMulti)units+=w.second-w.first;return units;
+    }
     void setPresented(bool show){
         if(presented==show)return;
         presented=show;
@@ -161,6 +240,7 @@ public:
         else if(deferredSlice){beginFormatting();formatSlice();}
     }
     void setPaintRange(std::function<QPair<int,int>()> query) { paintRange=std::move(query); }
+    void setGiantPositions(std::function<int(Positions&)> query){giantPositions=std::move(query);}
     QString path, overrideLanguage, language = "Plain Text";
 
     bool dark = true;
@@ -193,6 +273,7 @@ public:
         ++generation;
         cancelJob();timer.stop();formatting.stop();
         remainingCount=0;sliceEnd=-1;
+        requestedMulti.clear();coveredMulti.clear();formatMulti.clear();formatMultiIndex=0;
         doc = d;
         requestedStart = 0;
         coveredStart = coveredEnd = -1;
@@ -241,6 +322,11 @@ public:
     void viewportAt(int position) {
         if (!document() || !windowed())
             return;
+        if(!requestedMulti.empty()){
+            requestedMulti.clear();
+            requestedStart=qMax(0,position-8192);
+            cancelJob();invalidate();return;
+        }
         if (generation == running && position >= coveredStart &&
             (position < coveredEnd - 8192 || coveredEnd == doc->characterCount() - 1))
             return;
@@ -250,12 +336,80 @@ public:
         cancelJob();
         invalidate();
     }
+    void viewportAtMany(const Positions &positions,int count){
+        if(count<2){viewportAt(positions[0]);return;}
+        if(!doc||!windowed())return;
+        auto windows=multiWindows(positions,count);
+        if(windows.empty()){viewportAt(positions[0]);return;}
+        if(windows==requestedMulti)return;
+        requestedMulti=std::move(windows);
+        requestedStart=qMax(0,positions[0]-8192);
+        cancelJob();invalidate();
+    }
     void refresh() {
         if(!document())return;
         cancelJob();
         invalidate();
     }
 private:
+    bool dispatchMulti(QByteArray source,bool theme){
+        if(requestedMulti.empty())return false;
+        // Edits can move either giant block. Re-read current native geometry
+        // after the event batch, not stale pre-edit integer coordinates.
+        if(giantPositions){
+            Positions positions{};
+            const int count=giantPositions(positions);
+            requestedMulti=multiWindows(positions,count);
+            if(requestedMulti.empty()){
+                requestedStart=qMax(0,positions[0]-8192);
+                return false;
+            }
+        }
+        struct Slice{int start;QString text;};
+        std::vector<Slice> slices;
+        forgetMirror();coveredMulti.clear();
+        for(const auto &w:requestedMulti){
+            QTextCursor c(doc);c.setPosition(w.first);c.setPosition(w.second,QTextCursor::KeepAnchor);
+            auto text=c.selectedText().replace(QChar::ParagraphSeparator,'\n');
+            int start=w.first;
+            if(!text.isEmpty()&&text.front().isLowSurrogate()){text.remove(0,1);++start;}
+            if(!text.isEmpty()&&text.back().isHighSurrogate())text.chop(1);
+            if(text.isEmpty())continue;
+            coveredMulti.push_back({start,start+int(text.size())});
+            slices.push_back({start,std::move(text)});
+        }
+        if(slices.empty())return false;
+        coveredStart=coveredMulti.front().first;coveredEnd=coveredMulti.back().second;
+        if(coveredStart>0&&overrideLanguage.isEmpty()&&language!="Plain Text"&&languageSourceValid&&source==languageSource&&!source.toLower().endsWith(".tsv"))
+            source=("syntax:"+language).toUtf8();
+        running=generation;pending=true;
+        cancel=std::make_shared<std::atomic_bool>(false);
+        worker.setFuture(QtConcurrent::run([source=std::move(source),slices=std::move(slices),theme,cache=cache,mirror=mirror,token=cancel]() mutable {
+            mirror->text.clear();
+            const auto cancelled=[](const void *p){return static_cast<const std::atomic_bool*>(p)->load(std::memory_order_relaxed);};
+            Result result;
+            struct Receiver{Result *result;int start;bool received=false;};
+            for(auto &slice:slices){
+                if(cancelled(token.get()))return Result{};
+                Receiver receiver{&result,slice.start};
+                auto receive=[](void *out,const char *language,const SyntaxSpan *spans,size_t count){
+                    auto &r=*static_cast<Receiver*>(out);r.received=true;
+                    if(r.result->language.isEmpty())r.result->language=QString::fromUtf8(language);
+                    for(size_t i=0;i<count;++i)r.result->spans.append({r.start+int(spans[i].start),int(spans[i].length),QColor::fromRgb(int((spans[i].rgb>>16)&255),int((spans[i].rgb>>8)&255),int(spans[i].rgb&255))});
+                };
+                // Sequential slices share the same per-tab parser; never
+                // allocate per-window parsers or submit independent workers.
+                QByteArray sliceSource=source;
+                if(!result.language.isEmpty()&&!source.startsWith("syntax:")&&!source.toLower().endsWith(".tsv"))
+                    sliceSource=("syntax:"+result.language).toUtf8();
+                syntax_batch_utf16(cache.get(),sliceSource.constData(),slice.text.utf16(),size_t(slice.text.size()),theme,token.get(),cancelled,&receiver,receive);
+                if(!receiver.received)return Result{};
+            }
+            if(cancelled(token.get()))return Result{};
+            result.valid=true;return result;
+        }));
+        return true;
+    }
     void dispatch() {
         if(!document()||pending)return;
         if(!presented){deferredRefresh=true;return;}
@@ -265,6 +419,8 @@ private:
         auto source = (overrideLanguage.isEmpty() ? path : "syntax:" + overrideLanguage).toUtf8();
         runningSource=source;
         bool theme = dark;
+        if(dispatchMulti(source,theme))return;
+        coveredMulti.clear();
         QString text;
         std::vector<Delta> changes;
         runningStart = 0;
