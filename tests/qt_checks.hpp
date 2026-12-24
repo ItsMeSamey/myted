@@ -634,7 +634,48 @@ public:
             {QPainter p(&pixels);menu.style()->drawControl(QStyle::CE_MenuItem,&item,&p,&menu);}
             if(pixels.pixelColor(0,0).rgba()!=native.color(QPalette::Highlight).rgba())return fail("native square selection");
         }
-        qApp->setPalette(original);fprintf(stderr,"THEME_REGIONS PASS live dark/light/flat palette and background pixels\n");return true;
+        // Distinguish the effective menu color groups; a solid checked
+        // marker uses exactly the same foreground as text (no glyph AA).
+        QPalette grouped=original;
+        grouped.setColor(QPalette::Active,QPalette::Base,QColor(26,30,35));
+        grouped.setColor(QPalette::Active,QPalette::Window,QColor(40,45,50));
+        grouped.setColor(QPalette::Active,QPalette::WindowText,QColor(250,250,250));
+        grouped.setColor(QPalette::Active,QPalette::Highlight,QColor(30,110,180));
+        grouped.setColor(QPalette::Active,QPalette::HighlightedText,QColor(255,255,255));
+        grouped.setColor(QPalette::Inactive,QPalette::Base,QColor(235,236,238));
+        grouped.setColor(QPalette::Inactive,QPalette::Window,QColor(210,215,220));
+        grouped.setColor(QPalette::Inactive,QPalette::WindowText,QColor(15,25,35));
+        grouped.setColor(QPalette::Inactive,QPalette::Highlight,QColor(170,200,230));
+        grouped.setColor(QPalette::Inactive,QPalette::HighlightedText,QColor(20,35,50));
+        grouped.setColor(QPalette::Disabled,QPalette::Base,QColor(80,82,84));
+        grouped.setColor(QPalette::Disabled,QPalette::Window,QColor(105,108,110));
+        grouped.setColor(QPalette::Disabled,QPalette::WindowText,QColor(160,164,168));
+        qApp->setPalette(grouped);QApplication::processEvents();
+        QMenu menu(this);QStyleOptionMenuItem item;item.initFrom(&menu);
+        item.rect=QRect(0,0,100,25);item.direction=Qt::LeftToRight;
+        item.menuItemType=QStyleOptionMenuItem::Normal;
+        item.menuHasCheckableItems=true;item.checkType=QStyleOptionMenuItem::Exclusive;item.checked=true;
+        for(auto group:{QPalette::Active,QPalette::Inactive,QPalette::Disabled}){
+            const bool enabled=group!=QPalette::Disabled;
+            item.palette=grouped;
+            // Explicit disabled state must win even when supplied an active palette.
+            item.palette.setCurrentColorGroup(enabled?group:QPalette::Active);
+            item.state=enabled?QStyle::State_Enabled:QStyle::State_None;
+            const auto surface=TedSurface::color(grouped,group,TedSurface::Region::Chrome);
+            const auto foreground=grouped.color(group,QPalette::WindowText);
+            const auto outline=TedSurface::mix(surface,foreground,.13);
+            QImage pixels(item.rect.size(),QImage::Format_ARGB32);pixels.fill(Qt::transparent);
+            {QPainter p(&pixels);menu.style()->drawPrimitive(QStyle::PE_PanelMenu,&item,&p,&menu);}
+            if(pixels.pixelColor(1,1).rgba()!=surface.rgba()||pixels.pixelColor(0,0).rgba()!=outline.rgba())return fail("menu color-group panel/frame");
+            {QPainter p(&pixels);menu.style()->drawControl(QStyle::CE_MenuItem,&item,&p,&menu);}
+            if(pixels.pixelColor(0,0).rgba()!=surface.rgba()||pixels.pixelColor(12,12).rgba()!=foreground.rgba())return fail("menu color-group row foreground/surface");
+            item.state|=QStyle::State_Selected;
+            {QPainter p(&pixels);menu.style()->drawControl(QStyle::CE_MenuItem,&item,&p,&menu);}
+            const auto selectedBg=enabled?grouped.color(group,QPalette::Highlight):surface;
+            const auto selectedFg=enabled?grouped.color(group,QPalette::HighlightedText):foreground;
+            if(pixels.pixelColor(0,0).rgba()!=selectedBg.rgba()||pixels.pixelColor(12,12).rgba()!=selectedFg.rgba())return fail("menu color-group selected contrast");
+        }
+        qApp->setPalette(original);fprintf(stderr,"THEME_REGIONS PASS live dark/light/flat palette and color-group pixels\n");return true;
     }
     bool themeVisibilitySmoke() {
         // Private app palette simulates the platform delivering its actual

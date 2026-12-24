@@ -8,13 +8,16 @@
 // QMenu and QScrollBar still own navigation, actions and input dispatch.
 class SharpMenuStyle final:public QProxyStyle{
  static constexpr int pad=7,iconSize=16,iconGap=4,arrowWidth=12,checkWidth=15;
- static QColor menuSurface(const QPalette &p){
+ static QPalette::ColorGroup menuGroup(const QStyleOption &o){
+  return o.state&State_Enabled?o.palette.currentColorGroup():QPalette::Disabled;
+ }
+ static QColor menuSurface(const QStyleOption &o){
   // Popup menus can inherit a local chrome Window role; always start from
   // native application colors to avoid accumulating tints through submenus.
-  return TedSurface::color(qApp->palette(),p.currentColorGroup(),TedSurface::Region::Chrome);
+  return TedSurface::color(qApp->palette(),menuGroup(o),TedSurface::Region::Chrome);
  }
  static void menuFrame(const QStyleOption &o,QPainter *p){
-  const auto edge=TedSurface::mix(menuSurface(o.palette),o.palette.color(QPalette::WindowText),.13);
+  const auto edge=TedSurface::mix(menuSurface(o),o.palette.color(menuGroup(o),QPalette::WindowText),.13);
   p->save();p->setPen(edge);p->setBrush(Qt::NoBrush);p->drawRect(o.rect.adjusted(0,0,-1,-1));p->restore();
  }
  static bool menu(const QStyleOption*o,const QWidget*w){return qobject_cast<const QMenu*>(w)||qstyleoption_cast<const QStyleOptionMenuItem*>(o);}
@@ -126,19 +129,19 @@ public:
  }
  void drawPrimitive(PrimitiveElement element,const QStyleOption*o,QPainter*p,const QWidget*w=nullptr)const override{
   if(o&&element==PE_PanelMenuBar){p->fillRect(o->rect,o->palette.window());return;}
-  if(o&&menu(o,w)){if(element==PE_PanelMenu){p->fillRect(o->rect,menuSurface(o->palette));menuFrame(*o,p);return;}if(element==PE_FrameMenu){menuFrame(*o,p);return;}}
+  if(o&&menu(o,w)){if(element==PE_PanelMenu){p->fillRect(o->rect,menuSurface(*o));menuFrame(*o,p);return;}if(element==PE_FrameMenu){menuFrame(*o,p);return;}}
   QProxyStyle::drawPrimitive(element,o,p,w);
  }
  void drawControl(ControlElement element,const QStyleOption*o,QPainter*p,const QWidget*w=nullptr)const override{
   if(o&&element==CE_MenuBarEmptyArea){p->fillRect(o->rect,o->palette.window());return;}
-  if(o&&element==CE_MenuEmptyArea&&menu(o,w)){p->fillRect(o->rect,menuSurface(o->palette));return;}
+  if(o&&element==CE_MenuEmptyArea&&menu(o,w)){p->fillRect(o->rect,menuSurface(*o));return;}
   if(element!=CE_MenuItem){QProxyStyle::drawControl(element,o,p,w);return;}
   auto*m=qstyleoption_cast<const QStyleOptionMenuItem*>(o);if(!m){QProxyStyle::drawControl(element,o,p,w);return;}
   const auto r=m->rect;const bool enabled=m->state&State_Enabled,selected=enabled&&(m->state&State_Selected);
-  p->save();p->fillRect(r,selected?m->palette.color(QPalette::Highlight):menuSurface(m->palette));
-  if(m->menuItemType==QStyleOptionMenuItem::Separator){auto line=m->palette.color(QPalette::Mid);line.setAlpha(120);p->setPen(line);p->drawLine(r.left()+pad,r.center().y(),r.right()-pad,r.center().y());p->restore();return;}
+  const auto group=menuGroup(*m);
+  p->save();p->fillRect(r,selected?m->palette.color(group,QPalette::Highlight):menuSurface(*m));
+  if(m->menuItemType==QStyleOptionMenuItem::Separator){auto line=m->palette.color(group,QPalette::Mid);line.setAlpha(120);p->setPen(line);p->drawLine(r.left()+pad,r.center().y(),r.right()-pad,r.center().y());p->restore();return;}
   if(m->menuItemType!=QStyleOptionMenuItem::Normal&&m->menuItemType!=QStyleOptionMenuItem::DefaultItem&&m->menuItemType!=QStyleOptionMenuItem::SubMenu){p->restore();QProxyStyle::drawControl(element,o,p,w);return;}
-  const auto group=enabled?QPalette::Active:QPalette::Disabled;
   const auto fg=m->palette.color(group,selected?QPalette::HighlightedText:QPalette::WindowText);
   const auto vr=[&](QRect a){return visualRect(m->direction,r,a);};
   const int check=checkSpace(*m),icons=iconSpace(*m),cy=r.center().y(),left=r.left()+pad;
