@@ -611,6 +611,10 @@ public:
             const auto chrome=TedSurface::color(native,TedSurface::Region::Chrome);
             const auto side=TedSurface::color(native,TedSurface::Region::Side);
             const auto popup=chrome;
+            const auto tooltip=QToolTip::palette();
+            for(auto group:{QPalette::Active,QPalette::Inactive,QPalette::Disabled})
+                if(tooltip.color(group,QPalette::ToolTipBase)!=TedSurface::color(native,group,TedSurface::Region::Chrome)||
+                   tooltip.color(group,QPalette::ToolTipText)!=native.color(group,QPalette::WindowText))return fail("tooltip fallback or stale palette");
             if(chrome.rgba()==base.rgba()||side.rgba()==base.rgba()||side.rgba()==chrome.rgba())return fail("indistinguishable surfaces");
             if(e->palette().color(QPalette::Base).rgba()!=base.rgba()||qApp->palette().color(QPalette::Base).rgba()!=base.rgba()||
                 e->palette().color(QPalette::Text).rgba()!=text.rgba())return fail("editor or global roles overridden");

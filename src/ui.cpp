@@ -3,6 +3,18 @@
 #include "surface_palette.hpp"
 #include "icon_theme.hpp"
 #include <optional>
+#include <QToolTip>
+
+// Qt tooltips use a separate inactive palette, which some platform themes
+// leave at the default pale-yellow fallback even on a dark desktop.
+static void refreshTooltipPalette(const QPalette &native){
+    auto next=QToolTip::palette();
+    for(auto group:{QPalette::Active,QPalette::Inactive,QPalette::Disabled}){
+        next.setColor(group,QPalette::ToolTipBase,TedSurface::color(native,group,TedSurface::Region::Chrome));
+        next.setColor(group,QPalette::ToolTipText,native.color(group,QPalette::WindowText));
+    }
+    if(next!=QToolTip::palette())QToolTip::setPalette(next);
+}
 
 class MenuBar : public QMenuBar {
 protected:
@@ -958,6 +970,7 @@ class Window : public QMainWindow {
     void refreshPalette() {
         paletteQueued=false;
         const auto native=qApp->palette();
+        refreshTooltipPalette(native);
         const auto chrome=TedSurface::palette(native,TedSurface::Region::Chrome);
         const auto side=TedSurface::palette(native,TedSurface::Region::Side);
         for(auto *region:{tabStrip,searchPanel,static_cast<QWidget*>(menuBar())})
@@ -1475,6 +1488,7 @@ static void initIconResource() {
 extern "C" int run_ui(int argc, char **argv) {
     QApplication app(argc, argv);
     app.setStyle(new SharpMenuStyle(QStyleFactory::create(app.style()->objectName())));
+    refreshTooltipPalette(app.palette());
     IconThemeFollower iconTheme;
     app.setApplicationName("MyTed");
     QFontDatabase::setApplicationEmojiFontFamilies({"Noto Color Emoji"});
