@@ -3,9 +3,13 @@
 // identical fixture with MYTED_LIVE_HIGHLIGHT_BASELINE=1 (no latency gate).
 static int liveHighlightSmoke() {
     struct PaintProbe : QObject {
-        int paints=0;
+        int matchingPaints=0;
+        std::function<bool()> expected;
         bool eventFilter(QObject *obj,QEvent *event) override {
-            if(event->type()==QEvent::Paint)++paints;
+            // Observe the new accepted generation and changed visible
+            // foreground at the start of a real viewport paint. A paint
+            // from the key event before the syntax result cannot count.
+            if(event->type()==QEvent::Paint&&expected&&expected())++matchingPaints;
             return QObject::eventFilter(obj,event);
         }
     };
@@ -31,12 +35,14 @@ static int liveHighlightSmoke() {
         const QString line="let value = 123; // unicode 😀\n";
         const QString prefix=line.repeated(large?30000:24);
         const QString suffix=line.repeated(large?30000:24);
-        const QString target="let live = 1;\n";
-        const int digit=int(prefix.size()+target.indexOf('1'));
+        const QString target="let live = 1 / 2;\n";
+        const int digit=int(prefix.size()+target.indexOf('2'));
+        const int slash=int(prefix.size()+target.indexOf('/')+1);
+        const int comment=int(prefix.size()-line.size()+line.indexOf("unicode"));
         e.setPlainText(prefix+target+suffix);
         e.show();
         QApplication::processEvents();
-        QTextCursor c(e.document());c.setPosition(digit+1);
+        QTextCursor c(e.document());c.setPosition(slash);
         e.setTextCursor(c);e.ensureCursorVisible();
         QApplication::processEvents();
         e.highlight->setPresented(true);
@@ -44,8 +50,9 @@ static int liveHighlightSmoke() {
         e.highlight->refresh();
         e.highlight->waitForHighlight();
         QApplication::processEvents();
-        const auto expected=colorAt(e,digit);
-        if(!expected.isValid()||!e.highlight->revisionStyled()){
+        const auto expected=colorAt(e,digit),commentColor=colorAt(e,comment);
+        if(!expected.isValid()||!commentColor.isValid()||expected==commentColor||
+           !e.highlight->revisionStyled()){
             fprintf(stderr,"LIVE_SYNTAX initial failed large=%d\n",large);
             return 201;
         }
@@ -53,29 +60,40 @@ static int liveHighlightSmoke() {
         const int cadence=large?45:26, count=32;
         QList<qint64> keyUs,shownUs;
         int styled=0, painted=0;
-        // The repeated numeric token stays valid while its length grows;
-        // every key must reach a new accepted generation. Qt alone may
-        // inherit the old color, which must not satisfy this test.
+        // A single Slash key changes the existing numeric token "2"
+        // into a line comment; Backspace turns it into a number again.
+        // Unlike extending an already-colored number, each keystroke
+        // requires a new and observably different syntax foreground.
         for(int i=0;i<count;++i){
-            const int pos=e.textCursor().position(),oldPaint=probe.paints;
+            const bool insert=(i%2)==0;
+            const int pos=e.textCursor().position();
+            const int changedDigit=digit+(insert?1:0);
+            const QColor wanted=insert?commentColor:expected;
+            const int oldPaint=probe.matchingPaints;
+            probe.expected=[&,changedDigit,wanted]{
+                return e.highlight->revisionStyled()&&colorAt(e,changedDigit)==wanted;
+            };
             QElapsedTimer t;t.start();
-            QKeyEvent key(QEvent::KeyPress,Qt::Key_2,Qt::NoModifier,"2");
+            QKeyEvent key(QEvent::KeyPress,insert?Qt::Key_Slash:Qt::Key_Backspace,
+                          Qt::NoModifier,insert?QString("/"):QString());
             QApplication::sendEvent(&e,&key);
             keyUs.append(t.nsecsElapsed()/1000);
-            if(e.textCursor().position()!=pos+1)return 202;
+            if(e.textCursor().position()!=pos+(insert?1:-1))return 202;
             bool accepted=false,rendered=false;
             while(t.elapsed()<cadence) {
                 pump();
-                if(e.highlight->revisionStyled()&&colorAt(e,pos)==expected){
-                    if(!accepted){shownUs.append(t.nsecsElapsed()/1000);++styled;accepted=true;}
-                    if(!rendered&&probe.paints>oldPaint){++painted;rendered=true;}
+                if(probe.expected()&&!accepted){
+                    shownUs.append(t.nsecsElapsed()/1000);++styled;accepted=true;
                 }
+                if(probe.matchingPaints>oldPaint&&!rendered){++painted;rendered=true;}
             }
+            probe.expected={};
         }
         QElapsedTimer settle;settle.start();
-        while(settle.elapsed()<2500&&!e.highlight->revisionStyled())pump();
-        if(!e.highlight->revisionStyled()||colorAt(e,digit+count)!=expected||
-           e.toPlainText()!=prefix+QString("let live = 1")+QString(count,QChar('2'))+";\n"+suffix)
+        while(settle.elapsed()<2500&&
+              (!e.highlight->revisionStyled()||colorAt(e,digit)!=expected))pump();
+        if(!e.highlight->revisionStyled()||colorAt(e,digit)!=expected||
+           e.toPlainText()!=prefix+target+suffix)
             return 203;
         std::sort(keyUs.begin(),keyUs.end());
         std::sort(shownUs.begin(),shownUs.end());
