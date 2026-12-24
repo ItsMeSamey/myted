@@ -1115,7 +1115,32 @@ public:
         if(historyGraph->count()!=3||historyGraph->parentRow(1)!=0||historyGraph->parentRow(2)!=0||historyGraph->hit(historyGraph->viewportPoint(1))!=1)return false;
         auto at=historyGraph->viewportPoint(1);QMouseEvent jump(QEvent::MouseButtonDblClick,at,at,Qt::LeftButton,Qt::LeftButton,Qt::NoModifier);QApplication::sendEvent(historyGraph->viewport(),&jump);
         if(e->toPlainText()!="Initial text A")return false;
+        // Leave the dock logically open while the window is hidden. Neither
+        // a hidden edit nor a current-tab change may import presentation
+        // rows; the latest active tab catches up once actually exposed.
+        const auto imports=historyGraph->rowsImported(),refreshes=historyGraph->refreshCount();
+        hide();QApplication::processEvents();
+        e->moveCursor(QTextCursor::End);e->insertPlainText(" hidden");
+        add({}, "Second root", "Hidden history tab");
+        auto *second=current().editor;
+        second->moveCursor(QTextCursor::End);second->insertPlainText(" updated");
+        QApplication::processEvents();
+        if(historyGraph->rowsImported()!=imports||historyGraph->refreshCount()!=refreshes||
+           historyRefresh->isActive()||!historyDeferred){
+            fprintf(stderr,"HISTORY_EXPOSURE hidden mutation/tab change refreshed graph\n");return false;
+        }
+        show();
+        QElapsedTimer exposure;exposure.start();
+        while(exposure.elapsed()<1000&&(!historyExposed()||historyDeferred||historyGraph->count()!=2)){
+            QApplication::processEvents();QThread::msleep(1);
+        }
+        if(!historyExposed()||historyDeferred||historyGraph->count()!=2||
+           historyGraph->activeRevision()!=1||historyGraph->rowsImported()!=imports+2||
+           historyRefresh->isActive()){
+            fprintf(stderr,"HISTORY_EXPOSURE graph did not catch up exactly once\n");return false;
+        }
         dock->hide();if(historyGraph->count()!=0||historyRefresh->isActive())return false;
+        fprintf(stderr,"HISTORY_EXPOSURE PASS hidden mutation/tab change, exposed catchup and dock release\n");
         return true;
     }
     bool literalSearchPerfSmoke(){

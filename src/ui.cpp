@@ -351,7 +351,11 @@ class Window : public QMainWindow {
             tabs->addTab(name);
         }
         stack->setCurrentWidget(host);
-        e->historyChanged=[this,owner]{if(owner&&!owner->retired()&&historyPanel&&historyPanel->isVisible()&&!docs.isEmpty()&&current().editor==owner){if(!isVisible()||isMinimized())historyDeferred=true;else if(!historyRefresh->isActive())historyRefresh->start(16);}};
+        e->historyChanged=[this,owner]{
+            if(!owner||owner->retired()||!historyRequested()||current().editor!=owner)return;
+            if(!historyExposed())historyDeferred=true;
+            else if(!historyRefresh->isActive())historyRefresh->start(16);
+        };
         connect(e, &QPlainTextEdit::textChanged, this, [this,owner] {
             if(!owner||owner->retired())return;
             if(searchPanel&&!searchPanel->isHidden()&&!findField->text().isEmpty()&&!docs.isEmpty()&&stack->currentIndex()>=0&&current().editor==owner)
@@ -779,18 +783,31 @@ class Window : public QMainWindow {
     QDockWidget *historyPanel=nullptr;
     QTimer *historyRefresh=nullptr;
     bool historyDeferred=false;
+    bool windowVisualExposed() const {
+        return isVisible()&&!isMinimized()&&(!windowHandle()||windowHandle()->isExposed());
+    }
+    bool historyRequested() const {
+        const int index=stack->currentIndex();
+        return historyPanel&&historyRefresh&&!historyPanel->isHidden()&&index>=0&&index<docs.size();
+    }
+    bool historyExposed() const {
+        return historyRequested()&&windowVisualExposed()&&historyPanel->isVisible();
+    }
+    void refreshHistoryIfExposed(){
+        if(!historyRequested()){historyDeferred=false;return;}
+        if(!historyExposed()){historyDeferred=true;return;}
+        historyDeferred=false;
+        current().editor->showHistory(historyPanel,historyGraph);
+    }
     void syncVisualExposure(){
-        const bool exposed=isVisible()&&!isMinimized()&&(!windowHandle()||windowHandle()->isExposed());
+        const bool exposed=windowVisualExposed();
         const int index=stack->currentIndex();
         auto *active=index>=0&&index<docs.size()?docs[index].editor:nullptr;
         for(auto &d:docs)d.editor->setVisualExposure(exposed&&d.editor==active);
         syncSearchExposure(exposed);
         if(!exposed){
             if(historyRefresh&&historyRefresh->isActive()){historyRefresh->stop();historyDeferred=true;}
-        }else if(historyDeferred){
-            historyDeferred=false;
-            if(historyPanel&&historyPanel->isVisible()&&!docs.isEmpty())current().editor->showHistory(historyPanel,historyGraph);
-        }
+        }else if(historyDeferred)refreshHistoryIfExposed();
     }
 
     QWidget *searchPanel = nullptr, *replaceRow = nullptr, *tabStrip = nullptr;
@@ -806,7 +823,7 @@ class Window : public QMainWindow {
     quint64 deferredCountVersion=0;
     bool searchRequested() const {const int index=stack->currentIndex();return searchPanel&&!searchPanel->isHidden()&&index>=0&&index<docs.size();}
     bool searchExposed() const {
-        return searchRequested()&&isVisible()&&!isMinimized()&&(!windowHandle()||windowHandle()->isExposed());
+        return searchRequested()&&windowVisualExposed();
     }
     void showCount(const SearchResult &result) {
         searchMessage->setText(result.count<0?result.output:QString("%1 matches").arg(result.count));
@@ -1036,7 +1053,7 @@ class Window : public QMainWindow {
                 d.editor->setLineWrapMode(prefs.wrap ? QPlainTextEdit::WidgetWidth
                                                      : QPlainTextEdit::NoWrap);
         }
-        if(historyPanel&&historyPanel->isVisible()&&!docs.isEmpty())current().editor->showHistory(historyPanel,historyGraph);
+        refreshHistoryIfExposed();
         persist();
     }
     void cycle(bool back) {
@@ -1067,11 +1084,7 @@ class Window : public QMainWindow {
                 if(!d.editor->extra.isEmpty())d.editor->paintCursors(false);
             }
         }
-        if(historyPanel&&historyPanel->isVisible()&&!docs.isEmpty()){
-            if(isVisible()&&!isMinimized()&&(!windowHandle()||windowHandle()->isExposed()))
-                current().editor->showHistory(historyPanel,historyGraph);
-            else historyDeferred=true;
-        }
+        refreshHistoryIfExposed();
     }
     void queuePaletteRefresh(){
         if(paletteQueued)return;
@@ -1233,11 +1246,17 @@ public:
         auto *historyTree = new HistoryGraph;historyDock->setWidget(historyTree);
         addDockWidget(Qt::RightDockWidgetArea,historyDock);historyDock->hide();
         historyGraph=historyTree;historyPanel=historyDock;historyRefresh=new QTimer(historyDock);historyRefresh->setSingleShot(true);
-        auto refreshHistory=[this,historyDock,historyTree]{if(historyDock->isVisible()&&!docs.isEmpty())current().editor->showHistory(historyDock,historyTree);};
-        connect(historyRefresh,&QTimer::timeout,this,[this,refreshHistory]{if(!isVisible()||isMinimized()||(windowHandle()&&!windowHandle()->isExposed())){historyDeferred=true;return;}refreshHistory();});
+        connect(historyRefresh,&QTimer::timeout,this,[this]{refreshHistoryIfExposed();});
         action(view,"Edit history",QKeySequence("Ctrl+Shift+H"),[historyDock]{historyDock->setVisible(!historyDock->isVisible());});
-        connect(historyDock,&QDockWidget::visibilityChanged,this,[this,refreshHistory,historyTree,historyDock](bool visible){if(visible)refreshHistory();else{historyRefresh->stop();if(historyDock->isHidden()){historyDeferred=false;historyTree->clear();}else historyDeferred=true;}});
-        connect(stack,&QStackedWidget::currentChanged,this,[this,refreshHistory]{historyRefresh->stop();refreshHistory();});
+        connect(historyDock,&QDockWidget::visibilityChanged,this,[this,historyTree,historyDock](bool visible){
+            if(visible)refreshHistoryIfExposed();
+            else{
+                historyRefresh->stop();
+                if(historyDock->isHidden()){historyDeferred=false;historyTree->clear();}
+                else historyDeferred=historyRequested();
+            }
+        });
+        connect(stack,&QStackedWidget::currentChanged,this,[this]{historyRefresh->stop();refreshHistoryIfExposed();});
         historyTree->activate=[this](int index){if(!docs.isEmpty())current().editor->jumpHistory(index);};
         auto *syntaxMenu = view->addMenu("Syntax");
         auto *automatic = syntaxMenu->addAction("Automatic");
