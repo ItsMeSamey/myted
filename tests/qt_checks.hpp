@@ -398,6 +398,36 @@ public:
         show();
         return confirmClose(true) == 1;
     }
+    bool secondaryDialogSmoke(){
+        show();
+        auto larger=font();larger.setPointSizeF(qMax(16.,larger.pointSizeF()*1.5));setFont(larger);
+        add({},"draft",QStringLiteral("a very long document name ").repeated(16),true);
+        if(confirmClose(true)!=1||confirmClose(false,Keep)!=Keep||
+           confirmClose(false,QMessageBox::Save)!=QMessageBox::Save||
+           confirmClose(false,QMessageBox::Cancel)!=QMessageBox::Cancel)return false;
+        const QJsonArray rows{QJsonObject{{"name","same.txt"},{"path","/synthetic/first/same.txt"}},
+                              QJsonObject{{"name","same.txt"},{"path","/synthetic/second/same.txt"}},
+                              QJsonObject{{"name","Draft"},{"path",""}}};
+        bool sane=false;
+        QTimer::singleShot(0,this,[&]{
+            auto *d=findChild<QDialog*>("closedBuffersDialog");
+            if(!d)return;
+            auto *list=d->findChild<QTreeWidget*>("closedBuffersList");
+            auto *box=d->findChild<QDialogButtonBox*>();
+            QPushButton *open=nullptr;
+            if(box)for(auto *button:box->buttons())if(box->buttonRole(button)==QDialogButtonBox::AcceptRole)
+                open=qobject_cast<QPushButton*>(button);
+            if(!list||!open||list->topLevelItemCount()!=3){d->reject();return;}
+            sane=list->currentItem()==list->topLevelItem(2)&&open->isEnabled()&&
+                list->topLevelItem(0)->text(1)=="/synthetic/first/same.txt"&&
+                list->topLevelItem(1)->text(1)=="/synthetic/second/same.txt";
+            list->clearSelection();sane&=!open->isEnabled();
+            list->setCurrentItem(list->topLevelItem(0),0,QItemSelectionModel::ClearAndSelect);
+            sane&=open->isEnabled();d->accept();
+        });
+        const int selected=chooseClosedBuffer(rows);
+        return sane&&selected==0&&chooseClosedBuffer({})==-1;
+    }
     void crashFixture() {
         add({}, "unsaved recovery", "Crash draft", true);
         persist();
@@ -2310,6 +2340,7 @@ static std::optional<int> runWindowChecks(QApplication &app) {
         return QtChecks().interactionSmoke() ? 0 : 83;
     if (qEnvironmentVariableIsSet("MYTED_REFRESH_CHECK"))
         return QtChecks().refreshFixture() ? 0 : 82;
+    if(qEnvironmentVariableIsSet("MYTED_SECONDARY_DIALOG_SMOKE"))return QtChecks().secondaryDialogSmoke()?0:157;
     if (qEnvironmentVariableIsSet("MYTED_DIALOG_SCREENSHOT"))
         return QtChecks().dialogSmoke() ? 0 : 55;
     if (qEnvironmentVariableIsSet("MYTED_RECOVERY_CHECK"))

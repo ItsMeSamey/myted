@@ -4,6 +4,9 @@
 #include "icon_theme.hpp"
 #include <optional>
 #include <QToolTip>
+#include <QDialogButtonBox>
+#include <QTreeWidget>
+#include <QHeaderView>
 
 // Qt tooltips use a separate inactive palette, which some platform themes
 // leave at the default pale-yellow fallback even on a dark desktop.
@@ -533,47 +536,107 @@ class Window : public QMainWindow {
         persist();
         return true;
     }
+    // Keep native dialog margins and control sizes. The close prompt used
+    // to fix all four buttons to 76x28 and elide the filename before the
+    // actual font/style had a chance to lay it out.
     int confirmClose(bool preview = false, int testAnswer = 0) {
         QDialog dialog(this);
+        dialog.setObjectName("closeDocumentDialog");
         dialog.setWindowTitle("Close document");
-        dialog.setWindowFlags(Qt::Dialog | Qt::FramelessWindowHint);
         auto *layout = new QVBoxLayout(&dialog);
-        layout->setContentsMargins(14, 12, 14, 12);
-        layout->setSpacing(9);
         auto *label = new QLabel("Save changes before closing?");
         layout->addWidget(label);
-        auto *name = new QLabel(current().name);
-        name->setTextFormat(Qt::PlainText);
-        name->setMaximumWidth(300);
-        name->setWordWrap(false);
-        name->setText(name->fontMetrics().elidedText(current().name, Qt::ElideMiddle, 290));
+        auto *name = new QLineEdit(current().name);
+        name->setReadOnly(true);
+        name->setFrame(false);
+        name->setCursorPosition(0);
+        name->setAccessibleName("Document name");
+        const auto fullPath=current().path.isEmpty()?current().name:current().path;
+        name->setToolTip(QStringLiteral("<qt>%1</qt>").arg(fullPath.toHtmlEscaped()));
+        name->setSizePolicy(QSizePolicy::Expanding,QSizePolicy::Fixed);
         layout->addWidget(name);
-        auto *row = new QHBoxLayout;
-        row->setSpacing(6);
-        row->addStretch();
-        for (auto pair : {std::pair{"Cancel", int(QMessageBox::Cancel)},
-                          std::pair{"Discard", int(QMessageBox::Discard)}, std::pair{"Keep", Keep},
-                          std::pair{"Save", int(QMessageBox::Save)}}) {
-            auto *button = new QPushButton(pair.first);
-            button->setFixedSize(76, 28);
-            row->addWidget(button);
-            if (pair.second == QMessageBox::Save)
-                button->setDefault(true);
-            if (testAnswer == pair.second)
-                QTimer::singleShot(0, button, &QPushButton::click);
-            connect(button, &QPushButton::clicked, &dialog, [&dialog, pair] { dialog.done(pair.second); });
+        auto *buttons = new QDialogButtonBox(&dialog);
+        auto *cancel=buttons->addButton(QDialogButtonBox::Cancel);
+        auto *discard=buttons->addButton(QDialogButtonBox::Discard);
+        auto *keep=buttons->addButton("Keep",QDialogButtonBox::ActionRole);
+        auto *save=buttons->addButton(QDialogButtonBox::Save);
+        keep->setToolTip("Keep the document in closed buffer history");
+        save->setDefault(true);
+        for (auto pair : {std::pair{cancel,int(QMessageBox::Cancel)},
+                          std::pair{discard,int(QMessageBox::Discard)},
+                          std::pair{keep,Keep},std::pair{save,int(QMessageBox::Save)}}) {
+            connect(pair.first,&QPushButton::clicked,&dialog,[&dialog,pair]{dialog.done(pair.second);});
+            if(testAnswer==pair.second)QTimer::singleShot(0,pair.first,&QPushButton::click);
         }
-        layout->addLayout(row);
-        dialog.setFixedWidth(360);
+        layout->addWidget(buttons);
         dialog.adjustSize();
-        dialog.setFixedHeight(dialog.sizeHint().height());
+        save->setFocus();
         if (preview) {
             dialog.show();
             QApplication::processEvents();
-            dialog.grab().save(qEnvironmentVariable("MYTED_DIALOG_SCREENSHOT"));
-            return dialog.width() == 360 && dialog.height() < 160 ? 1 : 0;
+            const auto available=buttons->rect();
+            bool fits=available.isValid()&&name->text()==current().name;
+            for(auto *button:{cancel,discard,keep,save})
+                fits&=available.contains(button->geometry())&&button->width()>=button->sizeHint().width()
+                    &&button->height()>=button->sizeHint().height();
+            const auto screenshot=qEnvironmentVariable("MYTED_DIALOG_SCREENSHOT");
+            if(!screenshot.isEmpty())dialog.grab().save(screenshot);
+            return fits?1:0;
         }
         return dialog.exec();
+    }
+    int chooseClosedBuffer(const QJsonArray &rows) {
+        if(rows.isEmpty())return -1;
+        QDialog dialog(this);
+        dialog.setObjectName("closedBuffersDialog");
+        dialog.setWindowTitle("Closed buffers");
+        auto *layout=new QVBoxLayout(&dialog);
+        auto *list=new QTreeWidget(&dialog);
+        list->setObjectName("closedBuffersList");
+        list->setHeaderLabels({"Document","Location"});
+        list->setRootIsDecorated(false);
+        list->setAlternatingRowColors(true);
+        list->setSortingEnabled(false);
+        list->setUniformRowHeights(true);
+        list->setSelectionMode(QAbstractItemView::SingleSelection);
+        list->setSelectionBehavior(QAbstractItemView::SelectRows);
+        list->setTextElideMode(Qt::ElideMiddle);
+        list->verticalScrollBar()->setObjectName("closedBuffersScrollBar");
+        list->horizontalScrollBar()->setObjectName("closedBuffersScrollBar");
+        const auto scratch=tr("Unsaved buffer");
+        for(int index=0;index<rows.size();++index){
+            const auto entry=rows[index].toObject();
+            const auto path=entry["path"].toString();
+            auto *item=new QTreeWidgetItem(list,{entry["name"].toString(),path.isEmpty()?scratch:path});
+            item->setData(0,Qt::UserRole,index);
+            item->setToolTip(0,QStringLiteral("<qt>%1</qt>").arg(item->text(0).toHtmlEscaped()));
+            if(!path.isEmpty())item->setToolTip(1,QStringLiteral("<qt>%1</qt>").arg(path.toHtmlEscaped()));
+        }
+        list->header()->setSectionResizeMode(0,QHeaderView::Interactive);
+        list->header()->setSectionResizeMode(1,QHeaderView::Stretch);
+        list->header()->resizeSection(0,qMax(list->fontMetrics().horizontalAdvance("Document")*2,
+            list->fontMetrics().averageCharWidth()*24));
+        layout->addWidget(list);
+        auto *buttons=new QDialogButtonBox(QDialogButtonBox::Cancel,&dialog);
+        auto *open=buttons->addButton("Reopen",QDialogButtonBox::AcceptRole);
+        open->setDefault(true);
+        layout->addWidget(buttons);
+        auto updateOpen=[list,open]{open->setEnabled(list->currentItem()&&list->currentItem()->isSelected());};
+        connect(list,&QTreeWidget::itemSelectionChanged,&dialog,updateOpen);
+        connect(buttons,&QDialogButtonBox::accepted,&dialog,&QDialog::accept);
+        connect(buttons,&QDialogButtonBox::rejected,&dialog,&QDialog::reject);
+        connect(list,&QTreeWidget::itemDoubleClicked,&dialog,[&dialog](QTreeWidgetItem *,int){dialog.accept();});
+        // The most recently closed item is the same one Ctrl+Shift+T
+        // would reopen. Keep backend order and a stored index for every row.
+        list->setCurrentItem(list->topLevelItem(list->topLevelItemCount()-1));
+        updateOpen();
+        list->setFocus();
+        const auto cap=screen()->availableGeometry().size();
+        const auto em=list->fontMetrics().averageCharWidth(),line=list->fontMetrics().height();
+        dialog.resize(qMin(cap.width(),qMax(dialog.sizeHint().width(),em*72)),
+                      qMin(cap.height(),qMax(dialog.minimumSizeHint().height(),line*17)));
+        return dialog.exec()==QDialog::Accepted&&list->currentItem()&&list->currentItem()->isSelected()
+            ?list->currentItem()->data(0,Qt::UserRole).toInt():-1;
     }
     bool renameScratch(int index, QString name) {
         if (index < 0 || index >= docs.size() || !docs[index].path.isEmpty())
@@ -1240,25 +1303,8 @@ public:
         file->addSeparator();
         action(file,"Close buffer",QKeySequence::Close,[this]{closeDoc();});
         action(file, "Closed buffer history...", QKeySequence("Ctrl+Shift+O"), [this] {
-            QStringList names;
-            for (auto v : archived())
-                names << v.toObject()["name"].toString();
-            if (names.isEmpty())
-                return;
-            QDialog dialog(this);
-            dialog.setWindowTitle("Closed buffers");
-            auto *layout = new QVBoxLayout(&dialog);
-            auto *list = new QListWidget;
-            list->verticalScrollBar()->setObjectName("closedBuffersScrollBar");
-            list->horizontalScrollBar()->setObjectName("closedBuffersScrollBar");
-            list->addItems(names);
-            layout->addWidget(list);
-            auto *open = new QPushButton("Reopen");
-            layout->addWidget(open);
-            connect(open, &QPushButton::clicked, &dialog, &QDialog::accept);
-            connect(list, &QListWidget::itemDoubleClicked, &dialog, &QDialog::accept);
-            if (dialog.exec() == QDialog::Accepted && list->currentRow() >= 0)
-                reopenArchived(list->currentRow());
+            const int index=chooseClosedBuffer(archived());
+            if(index>=0)reopenArchived(index);
         });
         action(file, "Reopen last closed buffer", QKeySequence("Ctrl+Shift+T"), [this] { reopenArchived(-1); });
         editorAction(edit,"Undo",QKeySequence::Undo,[this]{current().editor->undo();});
