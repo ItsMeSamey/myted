@@ -575,7 +575,7 @@ public:
             const auto actions=menu->actions();if(actions.size()!=9){menu->close();return;}
             auto *selected=actions.last();menu->setActiveAction(selected);menu->repaint();
             const auto row=menu->actionGeometry(selected);const auto pix=menu->grab();const auto image=pix.toImage();const qreal dpr=pix.devicePixelRatio();
-            const auto color=menu->palette().color(QPalette::Highlight);
+            const auto color=TedSurface::mix(TedSurface::color(qApp->palette(),menu->palette().currentColorGroup(),TedSurface::Region::Chrome),menu->palette().color(QPalette::Highlight),.32);
             auto edge=[&](QPoint p){return image.pixelColor(qBound(0,qFloor((p.x()+.5)*dpr),image.width()-1),qBound(0,qFloor((p.y()+.5)*dpr),image.height()-1));};
             menuOk=!image.isNull()&&row.left()==1&&row.width()==menu->width()-2&&row.height()>=24&&
               menu->style()->pixelMetric(QStyle::PM_MenuPanelWidth,nullptr,menu)==1&&
@@ -621,6 +621,21 @@ public:
             for(auto *region:{tabStrip,searchPanel,static_cast<QWidget*>(menuBar())})
                 if(region->palette().color(QPalette::Window).rgba()!=chrome.rgba())return fail("navigation/search palette not refreshed");
             if(findField->palette().color(QPalette::Base).rgba()!=base.rgba())return fail("line edit base overridden");
+            // Exercise the actual editor's scoped native tab shape with
+            // dark/light/flat palettes, not an unrelated standalone painter.
+            QStyleOptionTab tab;tab.initFrom(tabs);tab.rect=QRect(0,0,100,26);
+            tab.shape=QTabBar::RoundedNorth;tab.state=QStyle::State_Enabled|QStyle::State_Selected;
+            QImage tabPixels(tab.rect.size(),QImage::Format_ARGB32);
+            {QPainter p(&tabPixels);tabs->style()->drawControl(QStyle::CE_TabBarTabShape,&tab,&p,tabs);}
+            if(tabPixels.pixelColor(50,5).rgba()!=tab.palette.color(QPalette::Base).rgba()||
+               tabPixels.pixelColor(50,25).rgba()!=tab.palette.color(QPalette::Highlight).rgba()||
+               tabPixels.pixelColor(50,23).rgba()!=tab.palette.color(QPalette::Base).rgba())return fail("flat accent tab");
+            tab.state=QStyle::State_Enabled|QStyle::State_MouseOver;
+            {QPainter p(&tabPixels);tabs->style()->drawControl(QStyle::CE_TabBarTabShape,&tab,&p,tabs);}
+            if(tabPixels.pixelColor(50,5).rgba()!=TedSurface::mix(tab.palette.color(QPalette::Window),tab.palette.color(QPalette::Highlight),.12).rgba())return fail("tab hover tint");
+            auto*close=qobject_cast<QToolButton*>(tabs->tabButton(tabs->currentIndex(),QTabBar::RightSide));
+            if(!close||close->icon().isNull()||close->width()<close->iconSize().width()+4||!newBufferButton||newBufferButton->height()<newBufferButton->fontMetrics().height()+8||
+               !minimizeButton||minimizeButton->icon().isNull()||!maximizeButton||maximizeButton->icon().isNull()||!closeWindowButton||closeWindowButton->icon().isNull())return fail("native chrome icon geometry");
             e->showHistory(historyPanel,historyGraph);QApplication::processEvents();
             if(historyGraph->palette().color(QPalette::Base).rgba()!=side.rgba())return fail("history theme not refreshed");
             const auto image=historyGraph->viewport()->grab().toImage();
@@ -636,7 +651,7 @@ public:
             if(pixels.pixelColor(0,0).rgba()!=popup.rgba())return fail("menu row tint");
             item.state|=QStyle::State_Selected;
             {QPainter p(&pixels);menu.style()->drawControl(QStyle::CE_MenuItem,&item,&p,&menu);}
-            if(pixels.pixelColor(0,0).rgba()!=native.color(QPalette::Highlight).rgba())return fail("native square selection");
+            if(pixels.pixelColor(0,0).rgba()!=TedSurface::mix(popup,native.color(QPalette::Highlight),.32).rgba())return fail("subtle square selection");
         }
         // Distinguish the effective menu color groups; a solid checked
         // marker uses exactly the same foreground as text (no glyph AA).
@@ -675,11 +690,21 @@ public:
             if(pixels.pixelColor(0,0).rgba()!=surface.rgba()||pixels.pixelColor(12,12).rgba()!=foreground.rgba())return fail("menu color-group row foreground/surface");
             item.state|=QStyle::State_Selected;
             {QPainter p(&pixels);menu.style()->drawControl(QStyle::CE_MenuItem,&item,&p,&menu);}
-            const auto selectedBg=enabled?grouped.color(group,QPalette::Highlight):surface;
-            const auto selectedFg=enabled?grouped.color(group,QPalette::HighlightedText):foreground;
+            const auto selectedBg=enabled?TedSurface::mix(surface,grouped.color(group,QPalette::Highlight),.32):surface;
+            const auto selectedFg=foreground;
             if(pixels.pixelColor(0,0).rgba()!=selectedBg.rgba()||pixels.pixelColor(12,12).rgba()!=selectedFg.rgba())return fail("menu color-group selected contrast");
         }
-        qApp->setPalette(original);fprintf(stderr,"THEME_REGIONS PASS live dark/light/flat palette and color-group pixels\n");return true;
+        // Real native menu layout: later shortcut cannot consume the
+        // already measured earlier title, and no submenu column is charged
+        // when none exists. Qt still owns shortcut dispatch and positioning.
+        QMenu columnsMenu(this);
+        auto *first=columnsMenu.addAction("A reasonably long first menu action");
+        auto *last=columnsMenu.addAction("Later");last->setShortcut(QKeySequence("Ctrl+Shift+Alt+K"));last->setShortcutVisibleInContextMenu(true);
+        columnsMenu.ensurePolished();columnsMenu.resize(columnsMenu.sizeHint());
+        const auto fm=columnsMenu.fontMetrics();
+        const int titleWidth=fm.horizontalAdvance(first->text()),shortcutWidth=fm.horizontalAdvance(last->shortcut().toString(QKeySequence::NativeText));
+        if(columnsMenu.actionGeometry(first).width()<titleWidth+14||columnsMenu.actionGeometry(last).width()<fm.horizontalAdvance(last->text())+shortcutWidth+26)return fail("native menu shortcut geometry");
+        qApp->setPalette(original);fprintf(stderr,"THEME_REGIONS PASS live dark/light/flat palette, tab shape, icons and menu pixels\n");return true;
     }
     bool themeVisibilitySmoke() {
         // Private app palette simulates the platform delivering its actual

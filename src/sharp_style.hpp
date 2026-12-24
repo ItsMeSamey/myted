@@ -26,6 +26,34 @@ class SharpMenuStyle final:public QProxyStyle{
  static QString label(const QStyleOptionMenuItem&m){return m.text.section('\t',0,0);}
  static QString shortcut(const QStyleOptionMenuItem&m){const auto tab=m.text.indexOf('\t');return tab<0?QString():m.text.mid(tab+1);}
  static QFont itemFont(const QStyleOptionMenuItem&m){auto f=m.font;if(m.menuItemType==QStyleOptionMenuItem::DefaultItem)f.setBold(true);return f;}
+ static QFont keysFont(const QStyleOptionMenuItem&m,const QWidget*w){return w?w->font():m.font;}
+ // Qt adds its final maximum shortcut width after per-row measurement.
+ // Reserve the same gap/arrow column for every row, not a rolling width
+ // which clips an earlier long title after a later shortcut is discovered.
+ struct Columns{int arrows=0,keys=0;};
+ static Columns columns(const QStyleOptionMenuItem&m,const QWidget*w,bool measure){
+  Columns c;const QFontMetrics fm(keysFont(m,w),w);
+  c.keys=qMax(m.reservedShortcutWidth,fm.horizontalAdvance(shortcut(m)));
+  if(m.menuItemType==QStyleOptionMenuItem::SubMenu)c.arrows=arrowWidth;
+  if(auto*menu=qobject_cast<const QMenu*>(w))for(auto*a:menu->actions()){
+   if(!a->isVisible()||a->isSeparator())continue;
+   if(a->menu())c.arrows=arrowWidth;
+   if(!measure){if(c.arrows)break;continue;}
+   const auto text=a->text();const int tab=text.indexOf('\t');
+   const auto keys=tab>=0?text.mid(tab+1):a->shortcut().toString(QKeySequence::NativeText);
+   c.keys=qMax(c.keys,fm.horizontalAdvance(keys));
+  }
+  return c;
+ }
+ static constexpr int keyGap=12;
+ static bool editorTab(const QWidget*w){return w&&w->objectName()==QLatin1String("editorTabs")&&qobject_cast<const QTabBar*>(w);}
+ static void tabShape(const QStyleOptionTab&t,QPainter*p){
+  const auto group=t.palette.currentColorGroup();const bool selected=t.state&State_Selected,hover=t.state&State_MouseOver;
+  const auto chrome=t.palette.color(group,QPalette::Window),accent=t.palette.color(group,QPalette::Highlight);
+  const auto bg=selected?t.palette.color(group,QPalette::Base):hover?TedSurface::mix(chrome,accent,.12):chrome;
+  p->fillRect(t.rect,bg);
+  if(selected&&t.rect.height()>0)p->fillRect(QRect(t.rect.left(),t.rect.bottom()-qMin(2,t.rect.height())+1,t.rect.width(),qMin(2,t.rect.height())),accent);
+ }
  static bool slimBar(const QWidget *w){
   if(!qobject_cast<const QScrollBar*>(w))return false;
   const auto &name=w->objectName();
@@ -120,9 +148,15 @@ public:
   if(type==CT_MenuItem)if(const auto*m=qstyleoption_cast<const QStyleOptionMenuItem*>(o)){
    if(m->menuItemType==QStyleOptionMenuItem::Separator)return QSize(1,7);
    if(m->menuItemType==QStyleOptionMenuItem::Normal||m->menuItemType==QStyleOptionMenuItem::DefaultItem||m->menuItemType==QStyleOptionMenuItem::SubMenu){
-    const QFontMetrics fm(itemFont(*m));const int title=fm.size(Qt::TextShowMnemonic,label(*m)).width();
-    const int keys=qMax(m->reservedShortcutWidth,fm.horizontalAdvance(shortcut(*m)));
-    return QSize(2*pad+checkSpace(*m)+iconSpace(*m)+title+(keys?12+keys:0)+arrowWidth,qMax(24,fm.height()+8));
+    const QFontMetrics fm(itemFont(*m),w);const auto c=columns(*m,w,true);
+    const int title=fm.size(Qt::TextSingleLine|Qt::TextShowMnemonic,label(*m)).width()+2;
+    int width=2*pad+checkSpace(*m)+iconSpace(*m)+title+(c.keys?keyGap:0)+c.arrows;
+    if(!qobject_cast<const QMenu*>(w))width+=c.keys;
+    if(w&&w->screen()){
+     const int screenWidth=w->screen()->availableGeometry().width()-2*pixelMetric(PM_MenuDesktopFrameWidth,o,w)-2;
+     width=qMin(width,qMax(1,qMin(screenWidth,w->maximumWidth()-2)-c.keys));
+    }
+    return QSize(qMax(1,width),qMax(24,fm.height()+8));
    }
   }
   return QProxyStyle::sizeFromContents(type,o,s,w);
@@ -133,16 +167,21 @@ public:
   QProxyStyle::drawPrimitive(element,o,p,w);
  }
  void drawControl(ControlElement element,const QStyleOption*o,QPainter*p,const QWidget*w=nullptr)const override{
+  if(editorTab(w)&&(element==CE_TabBarTab||element==CE_TabBarTabShape))if(auto*t=qstyleoption_cast<const QStyleOptionTab*>(o)){
+   // Native Qt keeps tab geometry, drag, scrolling, focus/text and close
+   // buttons. Only the editor tab shape follows Vow's flat accent line.
+   tabShape(*t,p);if(element==CE_TabBarTab)QProxyStyle::drawControl(CE_TabBarTabLabel,o,p,w);return;
+  }
   if(o&&element==CE_MenuBarEmptyArea){p->fillRect(o->rect,o->palette.window());return;}
   if(o&&element==CE_MenuEmptyArea&&menu(o,w)){p->fillRect(o->rect,menuSurface(*o));return;}
   if(element!=CE_MenuItem){QProxyStyle::drawControl(element,o,p,w);return;}
   auto*m=qstyleoption_cast<const QStyleOptionMenuItem*>(o);if(!m){QProxyStyle::drawControl(element,o,p,w);return;}
   const auto r=m->rect;const bool enabled=m->state&State_Enabled,selected=enabled&&(m->state&State_Selected);
   const auto group=menuGroup(*m);
-  p->save();p->fillRect(r,selected?m->palette.color(group,QPalette::Highlight):menuSurface(*m));
+  p->save();p->setClipRect(r,Qt::IntersectClip);p->fillRect(r,selected?TedSurface::mix(menuSurface(*m),m->palette.color(group,QPalette::Highlight),.32):menuSurface(*m));
   if(m->menuItemType==QStyleOptionMenuItem::Separator){auto line=m->palette.color(group,QPalette::Mid);line.setAlpha(120);p->setPen(line);p->drawLine(r.left()+pad,r.center().y(),r.right()-pad,r.center().y());p->restore();return;}
   if(m->menuItemType!=QStyleOptionMenuItem::Normal&&m->menuItemType!=QStyleOptionMenuItem::DefaultItem&&m->menuItemType!=QStyleOptionMenuItem::SubMenu){p->restore();QProxyStyle::drawControl(element,o,p,w);return;}
-  const auto fg=m->palette.color(group,selected?QPalette::HighlightedText:QPalette::WindowText);
+  const auto fg=m->palette.color(group,QPalette::WindowText);
   const auto vr=[&](QRect a){return visualRect(m->direction,r,a);};
   const int check=checkSpace(*m),icons=iconSpace(*m),cy=r.center().y(),left=r.left()+pad;
   if(m->checkType!=QStyleOptionMenuItem::NotCheckable){
@@ -150,13 +189,20 @@ public:
    if(m->checked){if(m->checkType==QStyleOptionMenuItem::Exclusive)p->fillRect(box.adjusted(3,3,-3,-3),fg);
     else{QPen pen(fg,1.5,Qt::SolidLine,Qt::SquareCap);p->setPen(pen);p->drawLine(box.left()+2,box.top()+5,box.left()+4,box.top()+7);p->drawLine(box.left()+4,box.top()+7,box.right()-1,box.top()+2);}}
   }
-  if(!m->icon.isNull()){auto ir=vr(QRect(left+check,cy-iconSize/2,iconSize,iconSize));m->icon.paint(p,ir,Qt::AlignCenter,enabled?(selected?QIcon::Selected:QIcon::Normal):QIcon::Disabled,m->checked?QIcon::On:QIcon::Off);}
+  if(!m->icon.isNull()){auto ir=vr(QRect(left+check,cy-iconSize/2,iconSize,iconSize));m->icon.paint(p,ir,Qt::AlignCenter,enabled?QIcon::Normal:QIcon::Disabled,m->checked?QIcon::On:QIcon::Off);}
   const auto f=itemFont(*m);p->setFont(f);p->setPen(fg);
-  const auto keys=shortcut(*m);const int keyWidth=qMax(m->reservedShortcutWidth,QFontMetrics(f).horizontalAdvance(keys));const int right=r.right()-pad-arrowWidth;
-  auto titleRect=vr(QRect(left+check+icons,r.top(),qMax(0,right-(left+check+icons)-(keyWidth?keyWidth+12:0)+1),r.height()));
+  const auto keys=shortcut(*m);const auto c=columns(*m,w,false);
+  const int right=r.right()-pad-c.arrows,leading=left+check+icons;
+  const int available=qMax(0,right-leading+1);
+  const int keyWidth=keys.isEmpty()?0:qMin(c.keys,qMax(0,available-keyGap-20));
+  const int titleRoom=qMax(0,available-(keyWidth?keyWidth+keyGap:0));
+  const auto titleRect=vr(QRect(leading,r.top(),titleRoom,r.height()));
   const int mnemonic=styleHint(SH_UnderlineShortcut,m,w)?Qt::TextShowMnemonic:Qt::TextHideMnemonic;
-  p->drawText(titleRect,int(Qt::AlignLeading|Qt::AlignVCenter)|mnemonic,label(*m));
-  if(!keys.isEmpty()){auto k=vr(QRect(right-keyWidth+1,r.top(),keyWidth,r.height()));p->drawText(k,Qt::AlignTrailing|Qt::AlignVCenter,keys);}
+  const QFontMetrics fm(f,w);const bool rtl=m->direction==Qt::RightToLeft;
+  p->drawText(titleRect,int(Qt::AlignAbsolute|(rtl?Qt::AlignRight:Qt::AlignLeft)|Qt::AlignVCenter|Qt::TextSingleLine)|mnemonic,
+    fm.elidedText(label(*m),Qt::ElideRight,titleRoom,mnemonic));
+  if(keyWidth){const auto k=vr(QRect(right-keyWidth+1,r.top(),keyWidth,r.height()));const auto kf=keysFont(*m,w);p->setFont(kf);
+   p->drawText(k,Qt::AlignAbsolute|(rtl?Qt::AlignLeft:Qt::AlignRight)|Qt::AlignVCenter|Qt::TextSingleLine,QFontMetrics(kf,w).elidedText(keys,Qt::ElideLeft,keyWidth));}
   if(m->menuItemType==QStyleOptionMenuItem::SubMenu){const auto a=vr(QRect(r.right()-pad-arrowWidth+1,cy-4,arrowWidth,8));const int sign=m->direction==Qt::RightToLeft?-1:1;const int x=a.center().x();p->setPen(QPen(fg,1.2));p->drawLine(x-2*sign,cy-4,x+2*sign,cy);p->drawLine(x+2*sign,cy,x-2*sign,cy+4);}
   p->restore();
  }

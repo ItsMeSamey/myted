@@ -133,6 +133,7 @@ class Window : public QMainWindow {
     bool lastRegex = false, lastCase = false, lastWhole = false;
     Preferences prefs{};
     QWidget *controls = nullptr;
+    QToolButton *minimizeButton=nullptr,*maximizeButton=nullptr,*closeWindowButton=nullptr,*newBufferButton=nullptr;
     QAction *titleAction = nullptr;
     QAction *numbersAction = nullptr;
     QAction *pageEditAction=nullptr,*pageNextAction=nullptr,*pagePreviousAction=nullptr,*pageOffsetAction=nullptr;
@@ -234,6 +235,23 @@ class Window : public QMainWindow {
         persist();
     }
     Doc &current() { return docs[stack->currentIndex()]; }
+    void chromeButton(QToolButton *b,QStyle::StandardPixmap symbol,bool compact=false){
+        if(!b)return;
+        const int icon=qMax(12,qMax(b->style()->pixelMetric(QStyle::PM_SmallIconSize,nullptr,b),b->fontMetrics().height()-2));
+        b->setIcon(b->style()->standardIcon(symbol,nullptr,b));b->setIconSize(QSize(icon,icon));
+        b->setFixedSize(compact?QSize(icon+4,icon+4):QSize(qMax(32,icon+16),qMax(26,icon+10)));
+    }
+    void refreshChromeControls(){
+        chromeButton(minimizeButton,QStyle::SP_TitleBarMinButton);
+        chromeButton(maximizeButton,isMaximized()?QStyle::SP_TitleBarNormalButton:QStyle::SP_TitleBarMaxButton);
+        chromeButton(closeWindowButton,QStyle::SP_TitleBarCloseButton);
+        if(newBufferButton){
+            const int h=qMax(26,newBufferButton->fontMetrics().height()+10);
+            newBufferButton->setFixedSize(qMax(28,h),h);
+        }
+        for(int i=0;i<tabs->count();++i)if(auto*b=qobject_cast<QToolButton*>(tabs->tabButton(i,QTabBar::RightSide)))chromeButton(b,QStyle::SP_TitleBarCloseButton,true);
+        tabs->update();
+    }
     void updateUi() {
         if (docs.isEmpty())
             return;
@@ -248,10 +266,10 @@ class Window : public QMainWindow {
             tabs->setTabText(i, doc.name + (doc.editor->document()->isModified() ? "  *" : ""));
             if (!tabs->tabButton(i, QTabBar::RightSide)) {
                 auto *close = new QToolButton;
-                close->setText("×");
                 close->setToolTip("Close tab");
-                close->setFixedSize(18, 18);
+                close->setAccessibleName("Close tab");
                 close->setAutoRaise(true);
+                chromeButton(close,QStyle::SP_TitleBarCloseButton,true);
                 tabs->setTabButton(i, QTabBar::RightSide, close);
                 connect(close, &QToolButton::clicked, this, [this, close] {
                     for (int j = 0; j < tabs->count(); ++j)
@@ -971,6 +989,7 @@ class Window : public QMainWindow {
         paletteQueued=false;
         const auto native=qApp->palette();
         refreshTooltipPalette(native);
+        refreshChromeControls();
         const auto chrome=TedSurface::palette(native,TedSurface::Region::Chrome);
         const auto side=TedSurface::palette(native,TedSurface::Region::Side);
         for(auto *region:{tabStrip,searchPanel,static_cast<QWidget*>(menuBar())})
@@ -1010,14 +1029,14 @@ public:
         row->setSpacing(0);
         for (auto label : {"−", "□", "×"}) {
             auto *b = new QToolButton;
-            b->setText(label);
-            if (QString(label) == "×")
-                b->setObjectName("closeWindow");
+            if(QString(label)=="×"){b->setObjectName("closeWindow");closeWindowButton=b;}
+            else if(QString(label)=="−"){b->setObjectName("minimizeWindow");minimizeButton=b;}
+            else{b->setObjectName("maximizeWindow");maximizeButton=b;}
             b->setToolTip(QString(label) == "×"   ? "Close"
                           : QString(label) == "−" ? "Minimize"
                                                   : "Maximize or restore");
+            b->setAccessibleName(b->toolTip());
             b->setAutoRaise(true);
-            b->setFixedSize(32, 26);
             row->addWidget(b);
             connect(b, &QToolButton::clicked, this, [this, label] {
                 if (QString(label) == "−")
@@ -1040,7 +1059,7 @@ public:
         auto *bar = new QHBoxLayout(strip);
         bar->setContentsMargins(0, 0, 0, 0);
         bar->setSpacing(0);
-        tabs->setContextMenuPolicy(Qt::CustomContextMenu);
+        tabs->setObjectName("editorTabs");tabs->setContextMenuPolicy(Qt::CustomContextMenu);
         connect(tabs, &QTabBar::customContextMenuRequested, this, [this](QPoint point) {
             int i = tabs->tabAt(point);
             if (i < 0 || i >= docs.size() || !docs[i].path.isEmpty())
@@ -1064,12 +1083,13 @@ public:
         tabs->setTabsClosable(false);
         tabs->setDrawBase(false);
         bar->addWidget(tabs, 1);
-        auto *plus = new QToolButton;
-        plus->setText("+");
+        auto *plus = newBufferButton = new QToolButton;
+        plus->setObjectName("newBufferButton");plus->setText("+");
+        plus->setToolTip("New buffer");plus->setAccessibleName("New buffer");
         plus->setAutoRaise(true);
-        plus->setFixedSize(28, 26);
         bar->addWidget(plus);
         bar->addWidget(controls);
+        refreshChromeControls();
         layout->addWidget(strip);
         layout->addWidget(stack, 1);
         setupSearch(layout);
@@ -1359,8 +1379,8 @@ protected:
     void showEvent(QShowEvent *event) override {QMainWindow::showEvent(event);syncVisualExposure();}
     void changeEvent(QEvent *event) override {
         QMainWindow::changeEvent(event);
-        if(event->type()==QEvent::WindowStateChange)syncVisualExposure();
-        if(event->type()==QEvent::PaletteChange||event->type()==QEvent::StyleChange)queuePaletteRefresh();
+        if(event->type()==QEvent::WindowStateChange){syncVisualExposure();chromeButton(maximizeButton,isMaximized()?QStyle::SP_TitleBarNormalButton:QStyle::SP_TitleBarMaxButton);}
+        if(event->type()==QEvent::PaletteChange||event->type()==QEvent::StyleChange||event->type()==QEvent::FontChange||event->type()==QEvent::ApplicationFontChange)queuePaletteRefresh();
     }
     bool eventFilter(QObject *obj, QEvent *event) override {
         if((obj==qApp||obj==this)&&event->type()==QEvent::ApplicationPaletteChange)queuePaletteRefresh();
