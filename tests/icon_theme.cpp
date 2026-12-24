@@ -24,6 +24,8 @@ int main(int argc,char **argv){
     const QColor blue(11,22,211),green(22,211,11);
     const auto file=QDir(config).filePath("kdeglobals");
     auto set=[&](const QString &theme){return writeFile(file,"[Icons]\nTheme="+theme.toUtf8()+"\n");};
+    const bool paletteFixture=argc==2&&QByteArray(argv[1])=="--system-palette";
+    if(paletteFixture){qputenv("XDG_CURRENT_DESKTOP","mywm");qunsetenv("QT_QPA_PLATFORMTHEME");}
     QApplication app(argc,argv);
     if(!writeTheme(data,a,blue)||!writeTheme(data,b,green)||!set(a))return 3;
     const auto native=QIcon::themeName();const auto palette=app.palette();
@@ -47,6 +49,31 @@ int main(int argc,char **argv){
     QApplication::processEvents();
     if(!set(a)||!wait(a)||pixel().rgba()!=blue.rgba())return 8;
     if(!QFile::remove(file)||!wait(native)||QIcon::themeSearchPaths()!=roots)return 9;
+    if(paletteFixture){
+        auto scheme=[](bool dark){
+        const QByteArray window=dark?"29,32,35":"228,231,233",view=dark?"18,20,22":"246,248,250",button=dark?"37,41,44":"216,220,223",ink=dark?"243,241,239":"26,29,31";
+        return QByteArray("[Icons]\nTheme=breeze-dark\n[Colors:Window]\nBackgroundNormal=")+window+"\nForegroundNormal="+ink+
+            "\n[Colors:View]\nBackgroundNormal="+view+"\nForegroundNormal="+ink+
+            "\n[Colors:Button]\nBackgroundNormal="+button+"\nForegroundNormal="+ink+
+            "\n[Colors:Selection]\nBackgroundNormal=42,110,168\nForegroundNormal=251,252,253\n";
+    };
+        auto awaitPalette=[&](bool dark){
+            QDeadlineTimer deadline(2000);
+            const auto expected=dark?QColor(29,32,35):QColor(228,231,233);
+            const auto expectedBase=dark?QColor(18,20,22):QColor(246,248,250);
+            const auto expectedText=dark?QColor(243,241,239):QColor(26,29,31);
+            const QString variant=dark?"breeze-dark":"breeze";
+            const bool available=QFileInfo("/usr/share/icons/"+variant+"/index.theme").isFile();
+            while(!deadline.hasExpired()){
+                QApplication::processEvents(QEventLoop::AllEvents,10);
+                if(app.palette().color(QPalette::Window)==expected&&app.palette().color(QPalette::Base)==expectedBase&&app.palette().color(QPalette::WindowText)==expectedText&&(!available||QIcon::themeName()==variant))return true;
+                QThread::msleep(5);
+            }
+            return false;
+        };
+        if(!writeFile(file,scheme(true))||!awaitPalette(true)||!writeFile(file,scheme(false))||!awaitPalette(false)||!QFile::remove(file)||!wait(native))return 10;
+        fprintf(stderr,"SYSTEM_PALETTE PASS MyTed generic MyWM dark/light and native restoration\n");
+    }
     fprintf(stderr,"ICON_THEME PASS native fallback, atomic explicit changes, deletion/recreation, pixel, palette and search roots equality\n");
     return 0;
 }

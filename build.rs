@@ -45,6 +45,7 @@ fn main() {
         "src/sharp_style.hpp",
         "src/surface_palette.hpp",
         "src/icon_theme.hpp",
+        "src/system_palette.hpp",
         "src/history_graph.hpp",
         "src/highlight.hpp",
         "src/qt_bridge.hpp",

@@ -1488,8 +1488,8 @@ static void initIconResource() {
 extern "C" int run_ui(int argc, char **argv) {
     QApplication app(argc, argv);
     app.setStyle(new SharpMenuStyle(QStyleFactory::create(app.style()->objectName())));
-    refreshTooltipPalette(app.palette());
     IconThemeFollower iconTheme;
+    refreshTooltipPalette(app.palette());
     app.setApplicationName("MyTed");
     QFontDatabase::setApplicationEmojiFontFamilies({"Noto Color Emoji"});
     app.setDesktopFileName("myted");

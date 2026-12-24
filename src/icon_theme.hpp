@@ -1,9 +1,10 @@
 #pragma once
 #include <QtWidgets>
+#include "system_palette.hpp"
 
 // GTK-backed Qt on Wayland can return a valid but different icon theme,
 // even when the user explicitly configured the KDE/Qt Icons.Theme. Respect
-// that valid choice locally without touching the application's live palette.
+// that valid choice. Generic MyWM Qt also needs configured system colors.
 class IconThemeFollower final : public QObject {
     QFileSystemWatcher watcher;
     QString lastConfigured;
@@ -51,7 +52,13 @@ class IconThemeFollower final : public QObject {
         for(const auto &root:QStandardPaths::locateAll(QStandardPaths::GenericDataLocation,"icons",QStandardPaths::LocateDirectory))
             if(!roots.contains(root))roots.append(root);
         if(!roots.contains("/usr/share/icons"))roots.append("/usr/share/icons");
-        const auto configured=readConfig(roots);
+        auto configured=readConfig(roots);
+        const bool systemPalette=SystemPalette::apply();
+        if(systemPalette&&(configured.name=="breeze"||configured.name=="breeze-dark")){
+            const auto p=qApp->palette();
+            const auto variant=p.color(QPalette::Window).lightness()<p.color(QPalette::WindowText).lightness()?QStringLiteral("breeze-dark"):QStringLiteral("breeze");
+            for(const auto &root:roots)if(QFileInfo(QDir(root).filePath(variant+"/index.theme")).isFile()){configured.name=variant;break;}
+        }
         rearm(configured.files,configured.dirs);
         // If a previously overridden choice is removed or replaced, first
         // ask Qt for its native theme again. Never override when it matches.
