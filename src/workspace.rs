@@ -17,6 +17,11 @@ struct Tab {
     encoding: String,
     newline: String,
     baseline: String,
+    // A normal tab can grow larger than the ordinary-open threshold.
+    // Bound subsequent conflict checks by its exact successful save size,
+    // without expanding the persisted session format.
+    #[serde(skip)]
+    saved_len: Option<u64>,
     large: bool,
 }
 
@@ -207,14 +212,14 @@ impl Workspace {
             // Preserve external-change checks, but avoid encoding, replacing
             // the inode, forcing fsync, or checkpointing an unchanged buffer.
             return Ok(
-                if document::matches_baseline(Path::new(&path), &t.baseline) {
+                if document::matches_baseline(Path::new(&path), &t.baseline, t.saved_len) {
                     json!({"unchanged": true})
                 } else {
                     json!({"conflict": true})
                 },
             );
         }
-        let expected = (same && !overwrite).then_some(t.baseline.as_str());
+        let expected = (same && !overwrite).then_some((t.baseline.as_str(), t.saved_len));
         let bytes = encoding::encode_utf16(&v.history.text, &t.encoding, &t.newline);
         let result = document::save(Path::new(&path), &bytes, expected)?;
         if result["conflict"] == true {
@@ -223,6 +228,7 @@ impl Workspace {
         t.path = path;
         t.name = filename(&t.path);
         t.baseline = result["baseline"].as_str().unwrap_or_default().to_owned();
+        t.saved_len = Some(bytes.len() as u64);
         if t.newline == "Mixed" {
             t.newline = "LF".into()
         }
@@ -635,6 +641,53 @@ mod tests {
         w.save_file(0, copy.to_str().unwrap(), &view, false, false)
             .unwrap();
         assert_eq!(fs::read_to_string(copy).unwrap(), "on disk");
+    }
+
+    #[test]
+    fn grown_document_can_save_again_without_overwriting_conflicts() {
+        use std::io::{Seek, SeekFrom, Write};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("draft.txt");
+        std::fs::write(&path, b"small").unwrap();
+        let mut w = Workspace::default();
+        let opened = w.open(path.to_str().unwrap()).unwrap();
+        w.register(serde_json::from_value(opened).unwrap());
+        let mut history = History::new();
+        history.text = vec![b'a' as u16; 32 * 1024 * 1024 + 1];
+        let pager = Pager::default();
+        let mut view = Live {
+            history: &mut history,
+            pager: &pager,
+            syntax: "",
+            dirty: true,
+        };
+        let path_str = path.to_str().unwrap();
+        assert_ne!(w.save_file(0, path_str, &view, false, false).unwrap()["conflict"], true);
+        view.dirty = false;
+        assert_eq!(w.save_file(0, path_str, &view, false, false).unwrap()["unchanged"], true);
+        view.history.text.push(b'b' as u16);
+        view.dirty = true;
+        assert_ne!(w.save_file(0, path_str, &view, false, false).unwrap()["conflict"], true);
+        // Same-size external writes cannot bypass the fingerprint.
+        let mut external = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        external.seek(SeekFrom::Start(0)).unwrap();
+        external.write_all(b"X").unwrap();
+        drop(external);
+        assert_eq!(w.save_file(0, path_str, &view, false, false).unwrap()["conflict"], true);
+        let mut first = [0];
+        std::io::Read::read_exact(&mut std::fs::File::open(&path).unwrap(), &mut first).unwrap();
+        assert_eq!(first, [b'X']);
+        std::fs::OpenOptions::new().append(true).open(&path).unwrap().write_all(b"Y").unwrap();
+        assert_eq!(w.save_file(0, path_str, &view, false, false).unwrap()["conflict"], true);
+        let copy = dir.path().join("copy.txt");
+        let copy_str = copy.to_str().unwrap();
+        assert_ne!(w.save_file(0, copy_str, &view, false, false).unwrap()["conflict"], true);
+        view.dirty = false;
+        assert_eq!(w.save_file(0, copy_str, &view, false, false).unwrap()["unchanged"], true);
+        // Unknown baselines (e.g. restored old metadata) remain bounded.
+        let hash = w.tabs[0].baseline.clone();
+        assert!(!document::matches_baseline(&copy, &hash, None));
+        assert!(serde_json::to_value(&w.tabs[0]).unwrap().get("saved_len").is_none());
     }
 
     #[test]

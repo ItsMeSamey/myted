@@ -61,23 +61,25 @@ pub fn refresh(doc: &mut Value) {
         doc["history"] = Value::Null;
     }
 }
-fn fingerprint(path: &Path) -> io::Result<String> {
+fn fingerprint(path: &Path, saved_len: Option<u64>) -> io::Result<String> {
     let (file, meta) = open_regular(path)?;
-    if meta.len() > LIMIT {
-        return Err(io::Error::other("File exceeds ordinary document size"));
+    let limit = saved_len.unwrap_or(LIMIT);
+    if meta.len() > limit || saved_len.is_some_and(|n| n != meta.len()) {
+        return Err(io::Error::other("File size differs from baseline"));
     }
     let mut hash = Sha256::new();
-    if io::copy(&mut file.take(LIMIT + 1), &mut hash)? > LIMIT {
-        return Err(io::Error::other("File exceeds ordinary document size"));
+    let count = io::copy(&mut file.take(limit.saturating_add(1)), &mut hash)?;
+    if count > limit || saved_len.is_some_and(|n| n != count) {
+        return Err(io::Error::other("File size differs from baseline"));
     }
     Ok(format!("{:x}", hash.finalize()))
 }
 
-pub(crate) fn matches_baseline(path: &Path, expected: &str) -> bool {
-    fingerprint(path).ok().as_deref() == Some(expected)
+pub(crate) fn matches_baseline(path: &Path, expected: &str, saved_len: Option<u64>) -> bool {
+    fingerprint(path, saved_len).ok().as_deref() == Some(expected)
 }
 
-pub fn save(path: &Path, bytes: &[u8], expected: Option<&str>) -> io::Result<Value> {
+pub fn save(path: &Path, bytes: &[u8], expected: Option<(&str, Option<u64>)>) -> io::Result<Value> {
     let parent = path
         .parent()
         .ok_or_else(|| io::Error::other("Missing parent directory"))?;
@@ -90,8 +92,8 @@ pub fn save(path: &Path, bytes: &[u8], expected: Option<&str>) -> io::Result<Val
         temp.as_file().set_permissions(meta.permissions())?;
     }
     temp.as_file().sync_all()?;
-    if let Some(hash) = expected
-        && !matches_baseline(path, hash)
+    if let Some((hash, saved_len)) = expected
+        && !matches_baseline(path, hash, saved_len)
     {
         return Ok(json!({"conflict":true}));
     }
@@ -114,7 +116,7 @@ mod tests {
         std::thread::spawn(move || {
             let rejected = [
                 read(&fifo).is_err(),
-                fingerprint(&fifo).is_err(),
+                fingerprint(&fifo, None).is_err(),
                 crate::large::page(&fifo, 0).is_err(),
                 crate::large::search(&fifo, b"needle", 0, false, |_, _| true).is_err(),
                 crate::large::replace_page(&fifo, 0, 0, b"", b"x").is_err(),
@@ -135,7 +137,7 @@ mod tests {
         doc["path"] = json!(p);
         fs::write(&p, "external").unwrap();
         assert_eq!(
-            save(&p, b"mine", doc["baseline"].as_str()).unwrap()["conflict"],
+            save(&p, b"mine", doc["baseline"].as_str().map(|hash| (hash, None))).unwrap()["conflict"],
             true
         );
         assert_eq!(fs::read(&p).unwrap(), b"external");
