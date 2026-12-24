@@ -985,9 +985,13 @@ public:
             if(e.document()->blockCount()!=1||!colorAt(e,0).isValid()||colorAt(e,far).isValid()||e.highlight->language!="Log")return false;
             // Real native scrollbar signals (no manual viewportAt call).
             QTextCursor cursor(e.document());cursor.setPosition(far);e.setTextCursor(cursor);e.ensureCursorVisible();QApplication::processEvents();
+            // Giant-line viewport work is coalesced after native scrollbar
+            // geometry. The document's top margin remains visible in the
+            // unwrapped case: a point hit there would incorrectly return 0.
+            QApplication::processEvents();
             const int visible=e.highlightViewportStart();
             const auto *bar=wrapped?e.verticalScrollBar():e.horizontalScrollBar();
-            if(bar->value()<=0||visible<32768||e.document()->findBlock(visible).position()!=0){fprintf(stderr,"LONG_LINE wrong native viewport wrapped=%d scroll=%d visible=%d\n",wrapped,bar->value(),visible);return false;}
+            if(bar->value()<=0||visible<32768||visible>=text.size()||e.document()->findBlock(visible).position()!=0||text.at(visible).isLowSurrogate()){fprintf(stderr,"LONG_LINE wrong native viewport wrapped=%d scroll=%d visible=%d\n",wrapped,bar->value(),visible);return false;}
             e.highlight->waitForHighlight();QApplication::processEvents();
             if(!e.highlight->revisionStyled()||!colorAt(e,far).isValid()){fprintf(stderr,"LONG_LINE far syntax missing wrapped=%d far=%d visible=%d\n",wrapped,far,visible);return false;}
             e.highlight->path="synthetic.ini";e.highlight->refresh();e.highlight->waitForHighlight();

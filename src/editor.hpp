@@ -45,7 +45,7 @@ static bool historyRedoKey(const QKeyEvent *event){
 class Editor : public QPlainTextEdit {
     QWidget *gutter;
     QTimer caretHold;
-    bool retired_=false, visualExposed_=false;
+    bool retired_=false, visualExposed_=false, highlightViewportQueued_=false;
     QPointer<QAbstractItemView> completionPopup;
     QPointer<QLineEdit> renameField;
     QPointer<QMenu> renameMenu, contextMenu;
@@ -463,7 +463,7 @@ public:
         gutter->installEventFilter(this);
         connect(verticalScrollBar(), &QScrollBar::valueChanged, this, [this] {
             if(retired_)return;
-            highlight->viewportAt(highlightViewportStart());
+            updateHighlightViewport();
             if (!extra.isEmpty())
                 paintCursors(false);
         });
@@ -473,12 +473,15 @@ public:
             // horizontal scrolling only needs a new request on a giant row.
             const auto block=firstVisibleBlock();
             if(block.isValid()&&block.length()>16384&&highlight->viewportWindowed())
-                highlight->viewportAt(highlightViewportStart());
+                updateHighlightViewport();
         });
         connect(this, &QPlainTextEdit::blockCountChanged, this, [this] { updateGutter(); });
         connect(this, &QPlainTextEdit::updateRequest, this, [this](const QRect &rect, int dy) {
-            if (dy)
+            if (dy) {
                 gutter->scroll(0, dy);
+                const auto block=firstVisibleBlock();
+                if(block.isValid()&&block.length()>16384&&highlight->viewportWindowed())updateHighlightViewport();
+            }
             else
                 gutter->update(0, rect.y(), gutter->width(), rect.height());
         });
@@ -505,20 +508,59 @@ public:
                     setTextCursor(c);
                 });
     }
+    void updateHighlightViewport(){
+        const auto block=firstVisibleBlock();
+        if(!block.isValid()||block.length()<=16384||!highlight->viewportWindowed()){
+            // Ordinary scrolling remains constant work, exactly as before.
+            highlight->viewportAt(block.isValid()?block.position():0);return;
+        }
+        // Native scrolling can emit multiple changes in one event batch and
+        // may update contentOffset after a scrollbar signal. Admit one giant
+        // visual-line hit after native geometry settles, not for each signal.
+        if(highlightViewportQueued_)return;
+        highlightViewportQueued_=true;
+        QTimer::singleShot(0,this,[this]{
+            highlightViewportQueued_=false;
+            if(!retired_&&viewport()->isVisible())highlight->viewportAt(highlightViewportStart());
+        });
+    }
     int highlightViewportStart() const {
         const auto block=firstVisibleBlock();
         if(!block.isValid())return 0;
-        // One QTextBlock may span hundreds of wrapped visual lines or a
-        // very wide unwrapped viewport. Its document position stays fixed
-        // while the visible characters move. Use Qt's native UTF-16 hit
-        // test only for such blocks, not on ordinary scrolling rows.
+        // One QTextBlock may span many wrapped visual lines or a very wide
+        // unwrapped viewport. Qt's cursorForPosition is a pointer hit test:
+        // in the top document margin above the first glyph line it returns
+        // the block start even when horizontal scrolling is far inside it.
         if(block.length()<=16384||!highlight->viewportWindowed()||
            !viewport()->isVisible()||viewport()->width()<=0||viewport()->height()<=0)return block.position();
+        auto *layout=block.layout();
+        if(!layout||layout->lineCount()<=0)return block.position();
         const auto clip=clippedRows();
-        const int y=qBound(0,clip.first,viewport()->height()-1);
-        const auto hit=cursorForPosition(QPoint(1,y));
-        if(!hit.isNull()&&hit.block().isValid())return hit.position();
-        return block.position();
+        const auto origin=blockBoundingGeometry(block).translated(contentOffset()).topLeft();
+        const qreal y=qBound(0,clip.first,viewport()->height()-1)-origin.y();
+        const qreal x=1-origin.x();
+        if(!qIsFinite(x)||!qIsFinite(y))return block.position();
+        // Find the first visual line intersecting the visible top, choosing
+        // the nearest line even when that point is in a document/line gap.
+        // QTextLayout lines are ordered in y, so a wrapped giant paragraph
+        // needs O(log(lines)) geometry lookups instead of a linear scan.
+        int lo=0,hi=layout->lineCount()-1;
+        while(lo<hi){
+            const int mid=lo+(hi-lo)/2;
+            const auto line=layout->lineAt(mid);
+            if(!line.isValid()||!qIsFinite(line.naturalTextRect().bottom()))return block.position();
+            if(line.naturalTextRect().bottom()<=y)lo=mid+1;else hi=mid;
+        }
+        const auto line=layout->lineAt(lo);
+        if(!line.isValid())return block.position();
+        // xToCursor consumes layout-space x (including line.x/align), and
+        // produces Unicode/grapheme-safe UTF-16 positions. The y-only lookup
+        // above bypasses Qt's top-margin failure without width estimates.
+        int offset=line.xToCursor(x,QTextLine::CursorBetweenCharacters);
+        const int preedit=layout->preeditAreaPosition();
+        if(preedit>=0&&offset>preedit)
+            offset=qMax(preedit,offset-int(layout->preeditAreaText().size()));
+        return block.position()+qBound(0,offset,qMax(0,block.length()-1));
     }
     QPair<int,int> highlightPaintRange() const {
         const auto clip=clippedRows();const int h=clip.second;
