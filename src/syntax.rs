@@ -676,8 +676,10 @@ pub struct ParseCache {
     lexical: Option<LexCache>,
 }
 impl ParseCache {
-    pub fn release_lexical(&mut self) {
-        self.lexical = None;
+    /// A hidden editor retains its already painted formats, not parser
+    /// working memory. Called only after the UI's sole cache worker completes.
+    pub fn release_hidden(&mut self) {
+        *self = Self::default();
     }
     fn parse(
         &mut self,
@@ -1065,6 +1067,44 @@ mod tests {
             assert!(a >= end);
             end = a + s[1].as_u64().unwrap();
         }
+    }
+    #[test]
+    fn hidden_cache_releases_all_owned_parser_state_and_restarts_equivalently() {
+        let path = "a.rs";
+        let source = "let value = 42; // 😀\n".repeat(1000);
+        let edited = source.replacen("42", "/* 43 */ 44", 1);
+        let mut cache = ParseCache::default();
+        let original = highlight_cached(path, &source, true, &mut cache);
+        assert_eq!(original, highlight(path, &source, true));
+        if grammar("Rust").is_some() {
+            assert!(cache.tree.is_some());
+            assert_eq!(cache.text, source);
+            assert!(cache.parser.is_some());
+        }
+        // The grammar can be optional in a test build. Exercise the owned
+        // parser/string storage and lexical cache even in that configuration.
+        cache.name.reserve(128);
+        cache.text.reserve(65536);
+        cache.parser.get_or_insert_with(tree_sitter::Parser::new);
+        cache.lexical = Some(LexCache {
+            name: "Fixture",
+            dark: true,
+            text: source.clone(),
+            spans: Vec::with_capacity(1000),
+            checkpoints: Vec::with_capacity(LEX_CHECKPOINTS),
+            parsed_lines: 0,
+        });
+        cache.release_hidden();
+        assert!(cache.name.is_empty() && cache.name.capacity() == 0);
+        assert!(cache.text.is_empty() && cache.text.capacity() == 0);
+        assert!(cache.tree.is_none());
+        assert!(cache.parser.is_none());
+        assert!(cache.lexical.is_none());
+        assert_eq!(highlight_cached(path, &source, true, &mut cache), original);
+        assert_eq!(
+            highlight_cached(path, &edited, true, &mut cache),
+            highlight(path, &edited, true)
+        );
     }
     #[test]
     fn incremental() {

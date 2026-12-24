@@ -204,8 +204,8 @@ pub unsafe extern "C" fn syntax_cached(
     )
 }
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn syntax_cache_release_lexical(cache: *mut syntax::ParseCache) {
-    unsafe { &mut *cache }.release_lexical();
+pub unsafe extern "C" fn syntax_cache_release_hidden(cache: *mut syntax::ParseCache) {
+    unsafe { &mut *cache }.release_hidden();
 }
 // Worker-only compact syntax transport. The UTF-16 slice is valid for
 // this call, cancellation is a borrowed atomic callback and the receiver

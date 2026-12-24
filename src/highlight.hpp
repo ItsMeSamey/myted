@@ -28,8 +28,10 @@ class Highlight : public QObject {
     void forgetMirror(){mirrorValid=false;edits.clear();queuedUnits=0;}
     void cancelJob(){if(cancel)cancel->store(true,std::memory_order_relaxed);forgetMirror();}
     // Only call after the worker has finished; no live parser is borrowed.
+    // Keep accepted spans and painted QTextLayout formats for instant return,
+    // but release both source copies and all per-tab parser working memory.
     void releaseHiddenCache(){
-        mirror->text.clear();forgetMirror();syntax_cache_release_lexical(cache.get());
+        mirror->text.clear();forgetMirror();syntax_cache_release_hidden(cache.get());
     }
     QPointer<QTextDocument> doc;
     QPlainTextEdit *editor;

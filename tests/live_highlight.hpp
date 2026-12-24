@@ -141,6 +141,7 @@ static int liveHighlightSmoke() {
     incremental.highlight->waitForHighlight();
     if(incremental.document()->firstBlock().layout()->formats()!=before)return 206;
     incremental.highlight->setPresented(false);
+    if(incremental.document()->firstBlock().layout()->formats()!=before)return 211;
     edit=QTextCursor(incremental.document()->findBlockByNumber(2));
     edit.movePosition(QTextCursor::EndOfBlock);
     edit.insertText(" */ \u00a0😀");
