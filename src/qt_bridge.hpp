@@ -184,3 +184,7 @@ extern "C" char *syntax_languages();
 extern "C" void *syntax_cache_new();
 extern "C" void syntax_cache_free(void *);
 extern "C" char *syntax_cached(void *, const char *, const char *, bool);
+
+struct SyntaxSpan { uint32_t start,length,rgb; };
+extern "C" void syntax_batch_utf16(void *,const char *,const ushort *,size_t,bool,
+    const void *,bool (*)(const void *),void *,void (*)(void *,const char *,const SyntaxSpan *,size_t));

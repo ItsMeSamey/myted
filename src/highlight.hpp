@@ -1,6 +1,10 @@
 #pragma once
 #include "qt_bridge.hpp"
 #include <functional>
+#include <atomic>
+#include <array>
+#include <utility>
+#include <vector>
 class Highlight : public QObject {
     struct Span {
         int start, length;
@@ -10,7 +14,19 @@ class Highlight : public QObject {
     struct Result {
         QString language;
         QList<Span> spans;
+        bool valid = false;
     };
+    struct Delta { int pos, removed; QString inserted; };
+    // Mutable only by the one worker, never borrowed by the UI or another
+    // worker. Small-document edits transfer just their inserted text.
+    struct Source { QString text; };
+    std::shared_ptr<Source> mirror=std::make_shared<Source>();
+    std::shared_ptr<std::atomic_bool> cancel;
+    std::vector<Delta> edits;
+    int mirroredUnits=0, queuedUnits=0;
+    bool mirrorValid=false;
+    void forgetMirror(){mirrorValid=false;edits.clear();queuedUnits=0;}
+    void cancelJob(){if(cancel)cancel->store(true,std::memory_order_relaxed);forgetMirror();}
     QPointer<QTextDocument> doc;
     QPlainTextEdit *editor;
     QTextDocument *document() const { return doc; }
@@ -21,9 +37,45 @@ class Highlight : public QObject {
     std::function<QPair<int,int>()> paintRange;
     bool pending = false;
     bool presented=true, deferredRefresh=false, deferredSlice=false;
-    void queueRefresh(int delay){if(presented)timer.start(delay);else deferredRefresh=true;}
+    // One queued dispatch per event turn. While a job owns the cache,
+    // its completion schedules exactly the newest generation. Do not
+    // cancel a normal warm edit on every key or rapid typing starves.
+    void queueRefresh(){
+        if(!presented){deferredRefresh=true;return;}
+        if(!pending&&!timer.isActive())timer.start(0);
+    }
+    void invalidate(){
+        ++generation;formatting.stop();deferredSlice=false;
+        remainingCount=0;
+        queueRefresh();
+    }
     int requestedStart = 0, runningStart = 0, coveredStart = -1, coveredEnd = -1;
     int nextBlock = 0;
+    std::array<QPair<int,int>,2> remaining{};
+    int remainingCount=0, sliceEnd=-1;
+    void beginFormatting(){
+        remainingCount=0;sliceEnd=coveredEnd;nextBlock=coveredStart;
+        if(!doc||!presented||coveredEnd<=coveredStart)return;
+        // Finish the visible blocks first, then leading/trailing context.
+        // Boundaries are whole Qt blocks, not arbitrary UTF-16 cuts.
+        auto visible=paintRange?paintRange():QPair<int,int>{0,doc->characterCount()};
+        if(visible.second<=coveredStart||visible.first>=coveredEnd)return;
+        auto first=doc->findBlock(qMax(coveredStart,visible.first));
+        auto last=doc->findBlock(qMin(coveredEnd-1,visible.second-1));
+        if(!first.isValid()||!last.isValid())return;
+        const int begin=qMax(coveredStart,first.position());
+        const int end=qMin(coveredEnd,last.position()+last.length());
+        if(begin>=end)return;
+        if(coveredStart<begin)remaining[remainingCount++]={coveredStart,begin};
+        if(end<coveredEnd)remaining[remainingCount++]={end,coveredEnd};
+        nextBlock=begin;sliceEnd=end;
+    }
+    bool advanceFormatting(){
+        if(remainingCount==0){nextBlock=coveredEnd;sliceEnd=-1;return false;}
+        const auto range=remaining[0];
+        if(--remainingCount)remaining[0]=remaining[1];
+        nextBlock=range.first;sliceEnd=range.second;return true;
+    }
     bool windowed() const { return doc->characterCount() > 65536 || doc->blockCount() > 2048; }
     bool formatSlice() {
         if (!doc || pending || formatGeneration != generation)
@@ -34,8 +86,9 @@ class Highlight : public QObject {
         QPair<int,int> visible;
         QElapsedTimer budget;
         budget.start();
+        const int limit=sliceEnd<0?coveredEnd:sliceEnd;
         auto block = doc->findBlock(nextBlock);
-        while (block.isValid() && block.position() < coveredEnd) {
+        while (block.isValid() && block.position() < limit) {
             const int start = block.position(), end = start + block.length() - 1;
             const auto first = std::lower_bound(spans.begin(), spans.end(), start,
                                        [](const auto &span, int pos) { return span.start + span.length <= pos; });
@@ -64,13 +117,17 @@ class Highlight : public QObject {
                 layout->setFormats(formats);
             }
             block = block.next();
-            if (block.isValid() && block.position() < coveredEnd && budget.nsecsElapsed() > 1500000) {
+            if (block.isValid() && block.position() < limit && budget.nsecsElapsed() > 1500000) {
                 nextBlock = block.position();
                 formatting.start(1);
                 break;
             }
         }
-        if(!formatting.isActive())nextBlock=coveredEnd;
+        if(!formatting.isActive()){
+            // A visible slice never waits behind the context. Yield before
+            // processing the remaining blocks, even if there is spare budget.
+            if(advanceFormatting())formatting.start(1);
+        }
         if (repaint) editor->viewport()->update();
         return repaint;
     }
@@ -78,15 +135,21 @@ class Highlight : public QObject {
 public:
     bool visualWorkPending()const{return deferredRefresh||deferredSlice||timer.isActive()||formatting.isActive();}
     bool visualTimerActive()const{return timer.isActive()||formatting.isActive();}
+    // Native fixture observes accepted generation, not merely a timer or
+    // Qt's inherited color on a newly inserted character.
+    bool revisionStyled()const{return !pending&&formatGeneration==generation;}
     void setPresented(bool show){
         if(presented==show)return;
         presented=show;
         if(!presented){
-            deferredRefresh|=timer.isActive();deferredSlice|=formatting.isActive();
-            timer.stop();formatting.stop();return;
+            deferredRefresh|=timer.isActive()||pending;deferredSlice|=formatting.isActive();
+            timer.stop();formatting.stop();
+            if(pending)cancelJob();
+            else{mirror->text.clear();forgetMirror();}
+            return;
         }
-        if(deferredRefresh)refresh();
-        else if(deferredSlice)formatSlice();
+        if(deferredRefresh)queueRefresh();
+        else if(deferredSlice){beginFormatting();formatSlice();}
     }
     void setPaintRange(std::function<QPair<int,int>()> query) { paintRange=std::move(query); }
     QString path, overrideLanguage, language = "Plain Text";
@@ -96,32 +159,34 @@ public:
         formatting.setSingleShot(true);
         connect(&formatting, &QTimer::timeout, this, [this] { formatSlice(); });
         timer.setSingleShot(true);
-        timer.setInterval(180);
-        connect(&timer, &QTimer::timeout, this, [this] { refresh(); });
+        connect(&timer, &QTimer::timeout, this, [this] { dispatch(); });
         watchDocument(doc);
         connect(&worker, &QFutureWatcher<Result>::finished, this, [this] {
             pending = false;
-            if (running == generation && doc) {
-                auto result = worker.result();
-                language = result.language;
-                spans = result.spans;
+            auto result=worker.result();
+            cancel.reset();
+            if(!presented){mirror->text.clear();forgetMirror();}
+            if (result.valid && running == generation && doc) {
+                language = std::move(result.language);
+                spans = std::move(result.spans);
                 formatGeneration = generation;
-                nextBlock = coveredStart;
+                beginFormatting();
                 formatSlice();
-            } else if (doc && !timer.isActive())
-                queueRefresh(0);
+            } else if(doc)queueRefresh();
         });
-        queueRefresh(180);
+        queueRefresh();
     }
+    ~Highlight() override { cancelJob(); }
     void setDocument(QTextDocument *d) {
         if (doc)
             disconnect(doc, nullptr, this, nullptr);
         ++generation;
-        formatting.stop();
+        cancelJob();timer.stop();formatting.stop();
+        remainingCount=0;sliceEnd=-1;
         doc = d;
         requestedStart = 0;
         coveredStart = coveredEnd = -1;
-        deferredSlice=false;
+        deferredRefresh=deferredSlice=false;
         spans.clear();
     }
     void retire() {
@@ -130,14 +195,35 @@ public:
     }
     void watchDocument(QTextDocument *d) {
         const QPointer<QTextDocument> owner(d);
-        connect(d, &QTextDocument::contentsChange, this, [this,owner](int, int removed, int added) {
+        connect(d, &QTextDocument::contentsChange, this, [this,owner](int pos, int removed, int added) {
             if(!owner||doc!=owner)return;
             if (removed || added) {
-                ++generation;
-                formatting.stop();
-                spans.clear();
-                coveredStart = coveredEnd = -1;
-                queueRefresh(180);
+                // A small document can be updated with its exact UTF-16
+                // splice. QTextDocument sometimes includes its final sentinel
+                // in bulk changes; reject those and resnapshot safely.
+                const int units=doc->characterCount()-1;
+                if(mirrorValid&&!windowed()&&pos>=0&&removed>=0&&added>=0
+                   &&pos<=mirroredUnits&&removed<=mirroredUnits-pos
+                   &&pos<=units&&added<=units-pos
+                   &&qint64(mirroredUnits)-removed+added==units
+                   &&edits.size()<64&&added<=16384-queuedUnits){
+                    QTextCursor cursor(doc);
+                    cursor.setPosition(pos);
+                    cursor.setPosition(pos+added,QTextCursor::KeepAnchor);
+                    auto inserted=cursor.selectedText().replace(QChar::ParagraphSeparator,'\n')
+                        .replace(QChar::LineSeparator,'\n').replace(QChar(0x00a0),' ');
+                    if(inserted.size()==added){
+                        edits.push_back({pos,removed,std::move(inserted)});
+                        queuedUnits+=added;mirroredUnits=units;
+                    }else forgetMirror();
+                }else forgetMirror();
+                // Keep untouched QTextLayout formats in place. Qt adjusts
+                // invalidated blocks; only an accepted result can replace
+                // foreground ranges, and identical layouts are not repainted.
+                if(pos<requestedStart)
+                    requestedStart=int(qBound<qint64>(0,qMax<qint64>(pos,qint64(requestedStart)+added-removed),units));
+                coveredStart=coveredEnd=-1;
+                invalidate();
             }
         });
     }
@@ -147,28 +233,34 @@ public:
         if (generation == running && position >= coveredStart &&
             (position < coveredEnd - 8192 || coveredEnd == doc->characterCount() - 1))
             return;
-        if (position >= requestedStart && position < requestedStart + 16384 && (timer.isActive()||deferredRefresh))
+        if (position >= requestedStart && qint64(position) < qint64(requestedStart)+16384 && (timer.isActive()||deferredRefresh||pending))
             return;
         requestedStart = qMax(0, position - 8192);
-        ++generation;
-        formatting.stop();
-        queueRefresh(80);
+        cancelJob();
+        invalidate();
     }
     void refresh() {
-        timer.stop();
-        formatting.stop();
-        if (!document())
-            return;
-        ++generation;
-        if(!presented){deferredRefresh=true;deferredSlice=false;return;}
+        if(!document())return;
+        cancelJob();
+        invalidate();
+    }
+private:
+    void dispatch() {
+        if(!document()||pending)return;
+        if(!presented){deferredRefresh=true;return;}
         deferredRefresh=deferredSlice=false;
-        if (pending)
-            return;
+        formatting.stop();
+        remainingCount=0;sliceEnd=-1;
         auto source = (overrideLanguage.isEmpty() ? path : "syntax:" + overrideLanguage).toUtf8();
         bool theme = dark;
         QString text;
+        std::vector<Delta> changes;
         runningStart = 0;
-        if (windowed()) {
+        int length=0;
+        const bool ranged=windowed();
+        const bool delta=!ranged&&mirrorValid;
+        if(ranged){
+            forgetMirror();
             auto block = document()->findBlock(qBound(0, requestedStart, document()->characterCount() - 1));
             runningStart = block.position();
             // Use a bounded window with leading context, even for very long lines.
@@ -176,7 +268,7 @@ public:
                 runningStart = qMin(requestedStart, document()->characterCount() - 1);
             QTextCursor c(document());
             c.setPosition(runningStart);
-            c.setPosition(qMin(document()->characterCount() - 1, runningStart + 32768),
+            c.setPosition(int(qMin<qint64>(document()->characterCount() - 1, qint64(runningStart) + 32768)),
                           QTextCursor::KeepAnchor);
             text = c.selectedText().replace(QChar::ParagraphSeparator, '\n');
             if (!text.isEmpty() && text.front().isLowSurrogate()) {
@@ -185,31 +277,41 @@ public:
             }
             if (!text.isEmpty() && text.back().isHighSurrogate())
                 text.chop(1);
-        } else
-            text = document()->toPlainText();
+            length=text.size();
+        }else{
+            length=doc->characterCount()-1;
+            if(delta)changes.swap(edits);
+            else text=document()->toPlainText();
+            mirrorValid=true;mirroredUnits=length;queuedUnits=0;
+        }
         coveredStart = runningStart;
-        coveredEnd = runningStart + text.size();
+        coveredEnd = runningStart + length;
         if (runningStart > 0 && overrideLanguage.isEmpty() && language != "Plain Text")
             source = ("syntax:" + language).toUtf8();
 
         running = generation;
         pending = true;
-        worker.setFuture(QtConcurrent::run([source, text, theme, cache = cache, start = runningStart] {
-            auto bytes = text.toUtf8();
-            auto json = QJsonDocument::fromJson(
-                            take(syntax_cached(cache.get(), source.constData(), bytes.constData(), theme)))
-                            .object();
+        cancel=std::make_shared<std::atomic_bool>(false);
+        worker.setFuture(QtConcurrent::run([source, text=std::move(text), changes=std::move(changes), delta, theme, cache=cache, mirror=mirror, token=cancel, start=runningStart]() mutable {
+            // Even a cancelled job consumes its exact source changes.
+            // New snapshots are always queued after explicit invalidation.
+            if(!delta)mirror->text=std::move(text);
+            else for(const auto &change:changes)
+                mirror->text.replace(change.pos,change.removed,change.inserted);
+            auto cancelled=[](const void *p){return static_cast<const std::atomic_bool*>(p)->load(std::memory_order_relaxed);};
             Result result;
-            result.language = json["language"].toString("Plain Text");
-            for (auto v : json["spans"].toArray()) {
-                auto a = v.toArray();
-                result.spans.append({start + a[0].toInt(), a[1].toInt(), QColor(a[2].toString())});
-            }
-            std::sort(result.spans.begin(), result.spans.end(),
-                      [](auto a, auto b) { return a.start < b.start; });
+            if(cancelled(token.get()))return result;
+            auto receive=[](void *out,const char *language, const SyntaxSpan *spans,size_t count){
+                auto *r=static_cast<Result*>(out);r->valid=true;r->language=QString::fromUtf8(language);
+                r->spans.reserve(qsizetype(count));
+                for(size_t i=0;i<count;++i)r->spans.append({int(spans[i].start),int(spans[i].length),QColor::fromRgb(int((spans[i].rgb>>16)&255),int((spans[i].rgb>>8)&255),int(spans[i].rgb&255))});
+            };
+            syntax_batch_utf16(cache.get(),source.constData(),mirror->text.utf16(),size_t(mirror->text.size()),theme,token.get(),cancelled,&result,receive);
+            if(result.valid)for(auto &span:result.spans)span.start+=start;
             return result;
         }));
     }
+public:
     bool verifyForegroundRepaintGating() {
         timer.stop(); formatting.stop();
         if (pending) { worker.waitForFinished(); QApplication::processEvents(); }
@@ -219,7 +321,7 @@ public:
         if(!first.isValid()||!far.isValid())return false;
         auto apply=[&](QTextBlock block,QColor color){
             ++generation;running=formatGeneration=generation;nextBlock=coveredStart=block.position();
-            coveredEnd=block.position()+block.length();spans.clear();
+            coveredEnd=block.position()+block.length();remainingCount=0;sliceEnd=-1;spans.clear();
             if(color.isValid())spans.append({block.position(),1,color});
             return formatSlice();
         };
@@ -241,21 +343,22 @@ public:
     }
     void waitForHighlight() {
         QScopedValueRollback<bool> present(presented,true);
-        if(deferredRefresh)refresh();else if(deferredSlice)formatSlice();
-        for (int i = 0; i < 4; ++i) {
+        if(deferredRefresh){timer.stop();dispatch();}
+        else if(deferredSlice)formatSlice();
+        for (int i = 0; i < 12; ++i) {
             if (pending) {
                 worker.waitForFinished();
                 QApplication::processEvents();
             }
-            if (!pending && running == generation) {
+            if (!pending && formatGeneration == generation) {
                 while (formatting.isActive()) {
                     formatting.stop();
                     formatSlice();
                 }
-                return;
+                if(!deferredRefresh&&!timer.isActive())return;
             }
             timer.stop();
-            refresh();
+            dispatch();
         }
     }
 };

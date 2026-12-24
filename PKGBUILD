@@ -40,6 +40,7 @@ check() {
     local state
     state=$(mktemp -d "$srcdir/test.XXXXXX")
     QT_QPA_PLATFORM=offscreen XDG_STATE_HOME="$state" MYTED_SMOKE=1 "$srcdir/target/release/myted"
+    QT_QPA_PLATFORM=offscreen XDG_STATE_HOME="$state" MYTED_LIVE_HIGHLIGHT_SMOKE=1 "$srcdir/target/release/myted"
     local metadata_state
     metadata_state=$(mktemp -d "$srcdir/metadata.XXXXXX")
     QT_QPA_PLATFORM=offscreen XDG_STATE_HOME="$metadata_state" MYTED_METADATA_SMOKE=1 "$srcdir/target/release/myted"

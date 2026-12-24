@@ -1460,6 +1460,7 @@ protected:
     }
 };
 #include "../tests/qt_checks.hpp"
+#include "../tests/live_highlight.hpp"
 static void initIconResource() {
     Q_INIT_RESOURCE(myted);
 }
@@ -1476,6 +1477,8 @@ extern "C" int run_ui(int argc, char **argv) {
         return smoke();
     if (qEnvironmentVariableIsSet("MYTED_BENCH"))
         return benchmark();
+    if (qEnvironmentVariableIsSet("MYTED_LIVE_HIGHLIGHT_SMOKE"))
+        return liveHighlightSmoke();
     auto lockPath = QString::fromUtf8(take(instance_lock_path()));
     if (lockPath.isEmpty()) {
         QMessageBox::warning(nullptr, "MyTed", "Cannot access the recovery directory.");

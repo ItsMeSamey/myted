@@ -203,6 +203,60 @@ pub unsafe extern "C" fn syntax_cached(
         .to_string(),
     )
 }
+// Worker-only compact syntax transport. The UTF-16 slice is valid for
+// this call, cancellation is a borrowed atomic callback and the receiver
+// copies sorted ranges before the Rust vector is dropped.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn syntax_batch_utf16(
+    cache: *mut syntax::ParseCache,
+    path: *const c_char,
+    units: *const u16,
+    length: usize,
+    dark: bool,
+    cancel_context: *const std::ffi::c_void,
+    is_cancelled: unsafe extern "C" fn(*const std::ffi::c_void) -> bool,
+    receiver_context: *mut std::ffi::c_void,
+    receiver: unsafe extern "C" fn(
+        *mut std::ffi::c_void,
+        *const c_char,
+        *const syntax::SyntaxSpan,
+        usize,
+    ),
+) {
+    let cancelled = || unsafe { is_cancelled(cancel_context) };
+    if cancelled() {
+        return;
+    }
+    let text = if length == 0 {
+        String::new()
+    } else {
+        String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(units, length) })
+    };
+    if let Some(mut batch) = syntax::highlight_batch(
+        unsafe { input(path) },
+        &text,
+        dark,
+        unsafe { &mut *cache },
+        &cancelled,
+    ) {
+        if cancelled() {
+            return;
+        }
+        batch.spans.sort_unstable_by_key(|s| s.start);
+        let language = std::ffi::CString::new(batch.language)
+            .unwrap_or_else(|_| std::ffi::CString::new("Plain Text").unwrap());
+        if !cancelled() {
+            unsafe {
+                receiver(
+                    receiver_context,
+                    language.as_ptr(),
+                    batch.spans.as_ptr(),
+                    batch.spans.len(),
+                );
+            }
+        }
+    }
+}
 mod encoding;
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn decode_file(bytes: *const u8, len: usize) -> *mut c_char {

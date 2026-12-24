@@ -48,6 +48,7 @@ fn main() {
         "src/highlight.hpp",
         "src/qt_bridge.hpp",
         "tests/qt_checks.hpp",
+        "tests/live_highlight.hpp",
     ] {
         println!("cargo:rerun-if-changed={source}");
     }

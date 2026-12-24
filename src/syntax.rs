@@ -327,21 +327,73 @@ fn capture_color(name: &str, dark: bool) -> Option<&'static str> {
     };
     Some(if dark { pair.0 } else { pair.1 })
 }
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SyntaxSpan {
+    pub start: u32,
+    pub length: u32,
+    pub rgb: u32,
+}
+impl SyntaxSpan {
+    fn new(start: usize, length: usize, color: &str) -> Self {
+        let rgb = u32::from_str_radix(&color[1..], 16).expect("fixed syntax color");
+        Self::rgb(start, length, rgb)
+    }
+    fn rgb(start: usize, length: usize, rgb: u32) -> Self {
+        Self {
+            start: start as u32,
+            length: length as u32,
+            rgb,
+        }
+    }
+}
+pub struct SyntaxBatch {
+    pub language: &'static str,
+    pub engine: &'static str,
+    pub spans: Vec<SyntaxSpan>,
+}
+impl SyntaxBatch {
+    fn json(self) -> serde_json::Value {
+        let spans: Vec<_> = self
+            .spans
+            .into_iter()
+            .map(|s| serde_json::json!([s.start, s.length, format!("#{:06x}", s.rgb)]))
+            .collect();
+        serde_json::json!({"language":self.language,"spans":spans,"engine":self.engine})
+    }
+}
 fn query_spans(
     name: &str,
     tree: &tree_sitter::Tree,
     text: &str,
     offsets: &[usize],
     dark: bool,
-) -> Vec<serde_json::Value> {
+    cancelled: &dyn Fn() -> bool,
+) -> Option<Vec<SyntaxSpan>> {
+    use std::ops::ControlFlow;
     use tree_sitter::StreamingIterator;
     let Some(query) = grammar(name).and_then(|g| g.query.as_ref()) else {
-        return vec![];
+        return Some(vec![]);
     };
     let mut cursor = tree_sitter::QueryCursor::new();
-    let mut matches = cursor.matches(query, tree.root_node(), text.as_bytes());
+    let mut progress = |_: &tree_sitter::QueryCursorState| {
+        if cancelled() {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    };
+    let mut matches = cursor.matches_with_options(
+        query,
+        tree.root_node(),
+        text.as_bytes(),
+        tree_sitter::QueryCursorOptions::new().progress_callback(&mut progress),
+    );
     let mut ranges = Vec::new();
     while let Some(m) = matches.next() {
+        if cancelled() {
+            return None;
+        }
         for c in m.captures() {
             if let Some(color) = capture_color(query.capture_names()[c.index as usize], dark) {
                 let a = offsets[c.node.start_byte()];
@@ -351,6 +403,9 @@ fn query_spans(
                 }
             }
         }
+    }
+    if cancelled() {
+        return None;
     }
     // Flatten overlapping captures into disjoint spans; the narrowest capture wins.
     let mut events = Vec::with_capacity(ranges.len() * 2);
@@ -362,11 +417,14 @@ fn query_spans(
     let mut active = std::collections::BTreeSet::new();
     let mut out = Vec::new();
     let mut last = 0;
-    for (pos, begin, i) in events {
+    for (ordinal, (pos, begin, i)) in events.into_iter().enumerate() {
+        if ordinal % 256 == 0 && cancelled() {
+            return None;
+        }
         if pos > last {
             if let Some(&(_, j)) = active.first() {
                 let (_, _, color) = ranges[j];
-                out.push(serde_json::json!([last, pos - last, color]));
+                out.push(SyntaxSpan::new(last, pos - last, color));
             }
         }
         let (a, b, _) = ranges[i];
@@ -377,7 +435,7 @@ fn query_spans(
         }
         last = pos;
     }
-    out
+    (!cancelled()).then_some(out)
 }
 pub fn language_names() -> Vec<&'static str> {
     let mut names: Vec<_> = SYNTAX.syntaxes().iter().map(|s| s.name.as_str()).collect();
@@ -420,6 +478,7 @@ pub struct ParseCache {
     name: String,
     text: String,
     tree: Option<tree_sitter::Tree>,
+    parser: Option<tree_sitter::Parser>,
 }
 impl ParseCache {
     fn parse(
@@ -427,18 +486,24 @@ impl ParseCache {
         name: &str,
         text: &str,
         language: &tree_sitter::Language,
+        cancelled: &dyn Fn() -> bool,
     ) -> Option<tree_sitter::Tree> {
-        let mut parser = tree_sitter::Parser::new();
-        parser.set_language(language).ok()?;
+        if cancelled() {
+            return None;
+        }
         if self.name == name && self.text == text {
             if let Some(tree) = &self.tree {
                 return Some(tree.clone());
             }
         }
-        if self.name != name {
-            self.tree = None;
-        }
-        if let Some(tree) = self.tree.as_mut() {
+        // A cancelled parse must not leave an edited tree paired with
+        // the old input. Edit a cheap tree clone and commit only success.
+        let mut old_tree = if self.name == name {
+            self.tree.clone()
+        } else {
+            None
+        };
+        if let Some(tree) = old_tree.as_mut() {
             let old = self.text.as_bytes();
             let new = text.as_bytes();
             let mut start = old.iter().zip(new).take_while(|(a, b)| a == b).count();
@@ -474,9 +539,36 @@ impl ParseCache {
                 new_end_position: point(new, new_end),
             });
         }
-        let tree = parser.parse(text, self.tree.as_ref())?;
-        self.name = name.to_owned();
-        self.text = text.to_owned();
+        use std::ops::ControlFlow;
+        let mut parser = self.parser.take().unwrap_or_else(tree_sitter::Parser::new);
+        // Setting the language on a reused parser after an interrupted
+        // request is safe after reset; keep the last coherent tree above.
+        if parser.set_language(language).is_err() {
+            return None;
+        }
+        let bytes = text.as_bytes();
+        let mut progress = |_: &tree_sitter::ParseState| {
+            if cancelled() {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        };
+        let tree = parser.parse_with_options(
+            &mut |i, _| bytes.get(i..).unwrap_or_default(),
+            old_tree.as_ref(),
+            Some(tree_sitter::ParseOptions::new().progress_callback(&mut progress)),
+        );
+        parser.reset();
+        self.parser = Some(parser);
+        let tree = tree?;
+        if cancelled() {
+            return None;
+        }
+        self.name.clear();
+        self.name.push_str(name);
+        self.text.clear();
+        self.text.push_str(text);
         self.tree = Some(tree.clone());
         Some(tree)
     }
@@ -489,9 +581,30 @@ pub fn highlight_cached(
     path: &str,
     text: &str,
     dark: bool,
-    _cache: &mut ParseCache,
+    cache: &mut ParseCache,
 ) -> serde_json::Value {
+    highlight_batch(path, text, dark, cache, &|| false)
+        .expect("not cancelled")
+        .json()
+}
+pub fn highlight_batch(
+    path: &str,
+    text: &str,
+    dark: bool,
+    cache: &mut ParseCache,
+    cancelled: &dyn Fn() -> bool,
+) -> Option<SyntaxBatch> {
+    if cancelled() {
+        return None;
+    }
     let name = detect(path, text);
+    let result = |engine, spans| {
+        Some(SyntaxBatch {
+            language: name,
+            engine,
+            spans,
+        })
+    };
     if matches!(name, "CSV" | "Log" | "Subtitles" | "INI" | "Dockerfile") {
         let mut spans = Vec::new();
         let mut pos = 0;
@@ -508,6 +621,9 @@ pub fn highlight_cached(
             delimiter(&text[..text.floor_char_boundary(32 * 1024)]).unwrap_or(',')
         };
         for line in text.split_inclusive('\n') {
+            if cancelled() {
+                return None;
+            }
             let len = line.encode_utf16().count();
             if name == "CSV" {
                 if !quoted {
@@ -516,27 +632,22 @@ pub fn highlight_cached(
                 let mut start = 0;
 
                 let mut off = 0;
-                for c in line.chars() {
+                for (index, c) in line.chars().enumerate() {
+                    if index % 1024 == 0 && cancelled() {
+                        return None;
+                    }
                     if c == '"' {
                         quoted = !quoted;
                     }
                     if c == sep && !quoted {
-                        spans.push(serde_json::json!([
-                            pos + start,
-                            off - start,
-                            colors[col % 4]
-                        ]));
+                        spans.push(SyntaxSpan::new(pos + start, off - start, colors[col % 4]));
                         col += 1;
                         start = off + 1;
                     }
                     off += c.len_utf16();
                 }
                 if off > start {
-                    spans.push(serde_json::json!([
-                        pos + start,
-                        off - start,
-                        colors[col % 4]
-                    ]));
+                    spans.push(SyntaxSpan::new(pos + start, off - start, colors[col % 4]));
                 }
             } else {
                 let trimmed = line.trim_start();
@@ -575,20 +686,24 @@ pub fn highlight_cached(
                     } else {
                         len
                     };
-                    spans.push(serde_json::json!([pos, n, color]));
+                    spans.push(SyntaxSpan::new(pos, n, color));
                 }
             }
             pos += len;
         }
-        return serde_json::json!({"language":name,"spans":spans,"engine":"structured"});
+        return if cancelled() {
+            None
+        } else {
+            result("structured", spans)
+        };
     }
     if name == "Plain Text" {
-        return serde_json::json!({"language":name,"spans":[],"engine":"plain"});
+        return result("plain", vec![]);
     }
     let mut spans = Vec::new();
     if let Some(language) = grammar(name) {
         {
-            if let Some(tree) = _cache.parse(name, text, &language.language) {
+            if let Some(tree) = cache.parse(name, text, &language.language, cancelled) {
                 let mut stack = vec![tree.root_node()];
                 // Convert byte offsets once, including supplementary Unicode characters.
                 let mut offsets = vec![0; text.len() + 1];
@@ -600,11 +715,14 @@ pub fn highlight_cached(
                     pos += c.len_utf16();
                 }
                 offsets[text.len()] = pos;
-                let queried = query_spans(name, &tree, text, &offsets, dark);
+                let queried = query_spans(name, &tree, text, &offsets, dark, cancelled)?;
                 if !queried.is_empty() {
-                    return serde_json::json!({"language":name,"spans":queried,"engine":"tree-sitter"});
+                    return result("tree-sitter", queried);
                 }
                 while let Some(n) = stack.pop() {
+                    if cancelled() {
+                        return None;
+                    }
                     let k = n.kind();
                     let color = if k.contains("comment") {
                         if dark { "#858b98" } else { "#777777" }
@@ -647,15 +765,18 @@ pub fn highlight_cached(
                     if !color.is_empty() {
                         let a = offsets[n.start_byte()];
                         let b = offsets[n.end_byte()];
-                        spans.push(serde_json::json!([a, b - a, color]));
+                        spans.push(SyntaxSpan::new(a, b - a, color));
                     } else {
                         let mut cursor = n.walk();
                         stack.extend(n.children(&mut cursor));
                     }
                 }
-                return serde_json::json!({"language":name,"spans":spans,"engine":"tree-sitter"});
+                return result("tree-sitter", spans);
             }
         }
+    }
+    if cancelled() {
+        return None;
     }
     let Some(syntax) = SYNTAX.find_syntax_by_name(name).or_else(|| {
         SYNTAX.find_syntax_by_token(match name {
@@ -678,6 +799,9 @@ pub fn highlight_cached(
         });
         let (mut byte, mut offset) = (0, 0);
         for token in TOKENS.find_iter(text) {
+            if cancelled() {
+                return None;
+            }
             offset += text[byte..token.start()].encode_utf16().count();
             let len = token.as_str().encode_utf16().count();
             let color = match (token.as_str().starts_with('"'), dark) {
@@ -686,11 +810,11 @@ pub fn highlight_cached(
                 (false, true) => "#91b9df",
                 (false, false) => "#2459a6",
             };
-            spans.push(serde_json::json!([offset, len, color]));
+            spans.push(SyntaxSpan::new(offset, len, color));
             offset += len;
             byte = token.end();
         }
-        return serde_json::json!({"language":name,"spans":spans,"engine":"basic"});
+        return result("basic", spans);
     };
     let theme = &THEMES.themes[if dark {
         "base16-ocean.dark"
@@ -700,22 +824,29 @@ pub fn highlight_cached(
     let mut h = HighlightLines::new(syntax, theme);
     let mut pos = 0;
     for line in LinesWithEndings::from(text) {
+        if cancelled() {
+            return None;
+        }
         if let Ok(parts) = h.highlight_line(line, &SYNTAX) {
             for (style, part) in parts {
                 let len = part.encode_utf16().count();
                 let c = style.foreground;
-                spans.push(serde_json::json!([
+                spans.push(SyntaxSpan::rgb(
                     pos,
                     len,
-                    format!("#{:02x}{:02x}{:02x}", c.r, c.g, c.b)
-                ]));
+                    (u32::from(c.r) << 16) | (u32::from(c.g) << 8) | u32::from(c.b),
+                ));
                 pos += len;
             }
         } else {
             pos += line.encode_utf16().count();
         }
     }
-    serde_json::json!({"language":name,"spans":spans,"engine":"syntect"})
+    if cancelled() {
+        None
+    } else {
+        result("syntect", spans)
+    }
 }
 #[cfg(test)]
 mod tests {
@@ -757,6 +888,62 @@ mod tests {
                 highlight(path, text, true)
             );
         }
+    }
+    #[test]
+    fn cancelled_batch_keeps_coherent_incremental_state() {
+        use std::cell::Cell;
+        let mut cache = ParseCache::default();
+        let source = "let value = 1; // 😀\n".repeat(1400);
+        let changed = source.replacen("let value", "/* let value", 1);
+        let closed = format!("{}*/\nlet final_value = 42;\n", changed);
+        let first = highlight_batch("a.rs", &source, true, &mut cache, &|| false).unwrap();
+        assert!(!first.spans.is_empty());
+        // Cancel somewhere within the work rather than only before launch.
+        // On systems without the optional grammar this exercises fallback
+        // scanning; grammar-enabled tests also exercise Tree::edit/cancel.
+        let calls = Cell::new(0);
+        assert!(
+            highlight_batch("a.rs", &changed, true, &mut cache, &|| {
+                calls.set(calls.get() + 1);
+                calls.get() > 6
+            })
+            .is_none()
+        );
+        for (path, text, dark) in [
+            ("a.rs", closed.as_str(), true),
+            ("a.rs", changed.as_str(), false),
+            ("a.rs", source.as_str(), true),
+            ("a.json", "{\n\"x\":\"😃\",\n\"y\":123\n}", true),
+            ("a.json", "{\n\"x\":\"😀\",\n\"y\":124\n}", true),
+        ] {
+            assert_eq!(
+                highlight_cached(path, text, dark, &mut cache),
+                highlight(path, text, dark)
+            );
+        }
+    }
+    #[test]
+    fn packed_span_coordinates_and_color() {
+        let input = "id,name,end\n1,\"😀,a\nb,c\",z\n";
+        let mut cache = ParseCache::default();
+        let result = highlight_batch("file.csv", input, true, &mut cache, &|| false).unwrap();
+        assert_eq!(result.engine, "structured");
+        let last = result.spans.last().unwrap();
+        assert_eq!(
+            last.start as usize,
+            input.split_once('z').unwrap().0.encode_utf16().count()
+        );
+        assert_eq!(last.rgb, 0xe5b987);
+        assert_eq!(result.json(), highlight("file.csv", input, true));
+        // Native length-delimited input can contain NUL; do not truncate
+        // following UTF-16 coordinates as the old C string bridge did.
+        let input = "a=1\0\nb=2";
+        let r = highlight_batch("a.ini", input, true, &mut cache, &|| false).unwrap();
+        assert!(
+            r.spans
+                .iter()
+                .any(|span| span.start == 5 && span.length == 1)
+        );
     }
     #[test]
     fn delimited_scratch() {
