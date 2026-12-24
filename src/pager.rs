@@ -2,14 +2,14 @@ use crate::{encoding, history::History, input, large, output};
 use base64::prelude::*;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, ffi::c_char, io, path::Path, time::SystemTime};
+use std::{collections::BTreeMap, ffi::c_char, io, path::Path};
 
 #[derive(Clone, Default)]
 pub struct Pager {
     offset: u64,
     size: u64,
     original: Vec<u8>,
-    modified: Option<SystemTime>,
+    stamp: Option<large::FileStamp>,
     previous: Vec<u64>,
     pages: BTreeMap<u64, Value>,
     newline: Option<&'static str>,
@@ -34,8 +34,7 @@ impl Pager {
             -2 => self.end(),
             n => n.max(0) as u64,
         };
-        let modified = path.metadata()?.modified()?;
-        let (offset, size, bytes) = large::page(path, at)?;
+        let (offset, size, bytes, stamp) = large::page(path, at)?;
         if !self.original.is_empty() && history.len() > 1 {
             self.pages.insert(
                 self.offset,
@@ -51,7 +50,7 @@ impl Pager {
         }
         self.offset = offset;
         self.size = size;
-        self.modified = Some(modified);
+        self.stamp = Some(stamp);
         self.newline = encoding::decode(&bytes)
             .filter(|d| d.encoding == "UTF-8" && d.newline != "Mixed")
             .map(|d| d.newline);
@@ -69,11 +68,11 @@ impl Pager {
         let newline = self
             .newline
             .ok_or_else(|| io::Error::other("Page is read-only"))?;
-        if Some(path.metadata()?.modified()?) != self.modified {
-            return Err(io::Error::other("File changed on disk"));
-        }
+        let expected = self
+            .stamp
+            .ok_or_else(|| io::Error::other("File changed on disk"))?;
         let bytes = encoding::encode_utf16(&h.text, "UTF-8", newline);
-        large::replace_page(path, self.size, self.offset, &self.original, &bytes)?;
+        let stamp = large::replace_page(path, expected, self.offset, &self.original, &bytes)?;
         let end = self.end();
         let next = self.offset + bytes.len() as u64;
         if next != end {
@@ -93,7 +92,7 @@ impl Pager {
         }
         self.size = self.size - end + next;
         self.original = bytes;
-        self.modified = path.metadata().and_then(|m| m.modified()).ok();
+        self.stamp = Some(stamp);
         Ok(self.metadata())
     }
 }
@@ -126,16 +125,29 @@ unsafe extern "C" fn pager_run(
 }
 impl Pager {
     pub fn snapshot(&self) -> Value {
-        json!({"original":BASE64_STANDARD.encode(&self.original),"pages":self.pages,"offset":self.offset.to_string(),"large":true})
+        json!({"original":BASE64_STANDARD.encode(&self.original),"pages":self.pages,"offset":self.offset.to_string(),"large":true,"pageStamp":self.stamp})
+    }
+
+    fn restore(&mut self, mut v: Value) -> bool {
+        self.pages = serde_json::from_value(v["pages"].take()).unwrap_or_default();
+        // Older checkpoints have no load-time file identity. Retain their
+        // original page-byte check; new dirty checkpoints must also match
+        // the file they were actually editing. The UI recovers a mismatch
+        // as a scratch buffer rather than applying it to another revision.
+        let stamp_matches = v["dirty"] != true
+            || v.get("pageStamp").is_none()
+            || (self.stamp.is_some()
+                && serde_json::from_value::<large::FileStamp>(v["pageStamp"].take()).ok()
+                    == self.stamp);
+        stamp_matches && v["original"] == BASE64_STANDARD.encode(&self.original)
     }
 }
 #[unsafe(no_mangle)]
 unsafe extern "C" fn pager_restore(p: &mut Pager, data: *const c_char) -> bool {
-    let Ok(mut v) = serde_json::from_str::<Value>(unsafe { input(data) }) else {
+    let Ok(v) = serde_json::from_str::<Value>(unsafe { input(data) }) else {
         return false;
     };
-    p.pages = serde_json::from_value(v["pages"].take()).unwrap_or_default();
-    v["original"] == BASE64_STANDARD.encode(&p.original)
+    p.restore(v)
 }
 #[unsafe(no_mangle)]
 extern "C" fn pager_origin(p: &Pager, h: &History, pos: usize) -> u64 {
@@ -204,6 +216,63 @@ mod tests {
         pager.save(&path, &history).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), "😀\r\n新\r\n".as_bytes());
         assert_eq!(pager_origin(&pager, &history, history.text.len()), 11);
+        history.text = "😀\n二\n".encode_utf16().collect();
+        pager.save(&path, &history).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), "😀\r\n二\r\n".as_bytes());
+    }
+
+    #[test]
+    fn paged_save_rejects_same_mtime_replacement_and_in_place_edit() {
+        use std::{
+            fs,
+            os::unix::fs::FileExt,
+            time::{Duration, SystemTime},
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("document");
+        let replacement = dir.path().join("new");
+        let mtime = SystemTime::UNIX_EPOCH + Duration::from_secs(1700000000);
+        let write_at_mtime = |path: &Path, bytes: &[u8]| {
+            fs::write(path, bytes).unwrap();
+            fs::File::open(path)
+                .unwrap()
+                .set_times(fs::FileTimes::new().set_modified(mtime))
+                .unwrap();
+        };
+        let mut bytes = vec![b'a'; large::PAGE + 1];
+        write_at_mtime(&path, &bytes);
+        let mut pager = Pager::default();
+        let mut history = History::new();
+        pager.load(&path, 0, &history).unwrap();
+        history.text = "my edit".encode_utf16().collect();
+        let mut snapshot = pager.snapshot();
+        snapshot["dirty"] = json!(true);
+
+        // Same first page, size and mtime, but an externally replaced inode.
+        bytes[large::PAGE] = b'b';
+        write_at_mtime(&replacement, &bytes);
+        fs::rename(&replacement, &path).unwrap();
+        assert_eq!(path.metadata().unwrap().modified().unwrap(), mtime);
+        assert!(pager.save(&path, &history).is_err());
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+
+        let mut fresh = Pager::default();
+        fresh.load(&path, 0, &history).unwrap();
+        assert!(!fresh.restore(snapshot.clone()));
+        snapshot.as_object_mut().unwrap().remove("pageStamp");
+        assert!(fresh.restore(snapshot)); // older recovery format
+
+        // Same inode and restored mtime must also conflict when activity
+        // outside the editable page changes the actual file revision.
+        std::thread::sleep(Duration::from_millis(20));
+        let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.write_at(b"c", large::PAGE as u64).unwrap();
+        file.set_times(fs::FileTimes::new().set_modified(mtime))
+            .unwrap();
+        bytes[large::PAGE] = b'c';
+        assert_eq!(path.metadata().unwrap().modified().unwrap(), mtime);
+        assert!(fresh.save(&path, &history).is_err());
+        assert_eq!(fs::read(&path).unwrap(), bytes);
     }
 
     #[test]

@@ -1,9 +1,30 @@
 use std::{
-    fs::File,
+    fs::{File, Metadata},
     io::{self, Read, Seek, SeekFrom},
+    os::unix::fs::MetadataExt,
     path::Path,
 };
 pub const PAGE: usize = 256 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct FileStamp {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mtime: (i64, i64),
+    ctime: (i64, i64),
+}
+impl From<&Metadata> for FileStamp {
+    fn from(meta: &Metadata) -> Self {
+        Self {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            len: meta.len(),
+            mtime: (meta.mtime(), meta.mtime_nsec()),
+            ctime: (meta.ctime(), meta.ctime_nsec()),
+        }
+    }
+}
 
 // Files can be truncated by another application. Never construct a Rust slice
 // over a mutable file mapping: ordinary loads could also deliver SIGBUS.
@@ -48,17 +69,21 @@ fn read_window(f: &File, offset: u64, out: &mut [u8]) -> io::Result<()> {
     f.read_exact_at(out, offset)
 }
 
-pub fn page(path: &Path, offset: u64) -> io::Result<(u64, u64, Vec<u8>)> {
+pub(crate) fn page(path: &Path, offset: u64) -> io::Result<(u64, u64, Vec<u8>, FileStamp)> {
     let (f, meta) = crate::document::open_regular(path)?;
+    let stamp = FileStamp::from(&meta);
     let size = meta.len();
     if size == 0 {
-        return Ok((0, 0, vec![]));
+        if FileStamp::from(&f.metadata()?) != stamp || FileStamp::from(&path.metadata()?) != stamp {
+            return Err(io::Error::other("File changed while reading page"));
+        }
+        return Ok((0, 0, vec![], stamp));
     }
     let offset = offset.min(size - 1);
     let start = offset.saturating_sub(3);
     let mut bytes = vec![0; (size - start).min(PAGE as u64 + 6) as usize];
     read_window(&f, start, &mut bytes)?;
-    if f.metadata()?.len() != size {
+    if FileStamp::from(&f.metadata()?) != stamp || FileStamp::from(&path.metadata()?) != stamp {
         return Err(io::Error::other("File changed while reading page"));
     }
     let mut a = (offset - start) as usize;
@@ -76,7 +101,7 @@ pub fn page(path: &Path, offset: u64) -> io::Result<(u64, u64, Vec<u8>)> {
     if b < bytes.len() && bytes[b] == 10 && bytes[b - 1] == 13 {
         b += 1
     }
-    Ok((start + a as u64, size, bytes[a..b].to_vec()))
+    Ok((start + a as u64, size, bytes[a..b].to_vec(), stamp))
 }
 // Bounded buffered reads avoid SIGBUS when another process truncates a mapped file.
 pub fn search(
@@ -142,9 +167,9 @@ mod tests {
         use std::io::Write;
         file.write_all(&vec![b'a'; PAGE - 1]).unwrap();
         file.write_all("\r\n😀b".as_bytes()).unwrap();
-        let (_, _, bytes) = page(file.path(), 0).unwrap();
+        let (_, _, bytes, _) = page(file.path(), 0).unwrap();
         assert_eq!(&bytes[PAGE - 1..], b"\r\n");
-        let (at, _, rest) = page(file.path(), PAGE as u64 + 2).unwrap();
+        let (at, _, rest, _) = page(file.path(), PAGE as u64 + 2).unwrap();
         assert_eq!(at, PAGE as u64 + 1);
         assert_eq!(rest, "😀b".as_bytes());
     }
@@ -196,23 +221,24 @@ fn copy_range(source: &mut File, target: &mut File, mut count: u64) -> io::Resul
     }
     Ok(())
 }
-pub fn replace_page(
+pub(crate) fn replace_page(
     path: &Path,
-    size: u64,
+    expected: FileStamp,
     offset: u64,
     original: &[u8],
     replacement: &[u8],
-) -> io::Result<()> {
-    use std::{io::Write, os::unix::fs::MetadataExt};
+) -> io::Result<FileStamp> {
+    use std::io::Write;
     let changed = || io::Error::other("File changed on disk");
     let (mut source, baseline) = crate::document::open_regular(path)?;
+    if FileStamp::from(&baseline) != expected {
+        return Err(changed());
+    }
+    let size = expected.len;
     let end = offset
         .checked_add(original.len() as u64)
         .filter(|&e| e <= size)
         .ok_or_else(changed)?;
-    if baseline.len() != size {
-        return Err(changed());
-    }
     source.seek(SeekFrom::Start(offset))?;
     let mut check = vec![0; original.len()];
     source.read_exact(&mut check)?;
@@ -234,19 +260,14 @@ pub fn replace_page(
     tmp.as_file().set_permissions(baseline.permissions())?;
     tmp.as_file().sync_all()?;
     let current = std::fs::metadata(path)?;
-    if current.dev() != baseline.dev()
-        || current.ino() != baseline.ino()
-        || current.len() != baseline.len()
-        || current.mtime() != baseline.mtime()
-        || current.mtime_nsec() != baseline.mtime_nsec()
-        || current.ctime() != baseline.ctime()
-        || current.ctime_nsec() != baseline.ctime_nsec()
-    {
+    if FileStamp::from(&current) != expected {
         return Err(changed());
     }
-    tmp.persist(path).map_err(|e| e.error)?;
+    let saved = tmp.persist(path).map_err(|e| e.error)?;
     File::open(parent)?.sync_all()?;
-    Ok(())
+    // Read the inode we actually installed rather than a fresh pathname
+    // lookup, which could already point at another writer's replacement.
+    Ok(FileStamp::from(&saved.metadata()?))
 }
 #[cfg(test)]
 mod replace_tests {
@@ -256,9 +277,10 @@ mod replace_tests {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("file");
         std::fs::write(&p, b"abc123xyz").unwrap();
-        assert!(replace_page(&p, 9, 3, b"wrong", b"new").is_err());
+        let stamp = FileStamp::from(&p.metadata().unwrap());
+        assert!(replace_page(&p, stamp, 3, b"wrong", b"new").is_err());
         assert_eq!(std::fs::read(&p).unwrap(), b"abc123xyz");
-        replace_page(&p, 9, 3, b"123", b"longer").unwrap();
+        replace_page(&p, stamp, 3, b"123", b"longer").unwrap();
         assert_eq!(std::fs::read(&p).unwrap(), b"abclongerxyz");
     }
 }
