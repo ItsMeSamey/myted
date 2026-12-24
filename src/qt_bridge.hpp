@@ -183,6 +183,7 @@ static QByteArray encodeText(const QString &text, const QString &encoding, const
 extern "C" char *syntax_languages();
 extern "C" void *syntax_cache_new();
 extern "C" void syntax_cache_free(void *);
+extern "C" void syntax_cache_release_lexical(void *);
 extern "C" char *syntax_cached(void *, const char *, const char *, bool);
 
 struct SyntaxSpan { uint32_t start,length,rgb; };

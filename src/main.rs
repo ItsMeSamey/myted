@@ -203,6 +203,10 @@ pub unsafe extern "C" fn syntax_cached(
         .to_string(),
     )
 }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn syntax_cache_release_lexical(cache: *mut syntax::ParseCache) {
+    unsafe { &mut *cache }.release_lexical();
+}
 // Worker-only compact syntax transport. The UTF-16 slice is valid for
 // this call, cancellation is a borrowed atomic callback and the receiver
 // copies sorted ranges before the Rust vector is dropped.

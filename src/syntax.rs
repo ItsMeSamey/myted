@@ -1,6 +1,9 @@
 use std::sync::LazyLock;
 use syntect::{
-    easy::HighlightLines, highlighting::ThemeSet, parsing::SyntaxSet, util::LinesWithEndings,
+    easy::HighlightLines,
+    highlighting::{HighlightState, Theme, ThemeSet},
+    parsing::{ParseState, SyntaxReference, SyntaxSet},
+    util::LinesWithEndings,
 };
 static SYNTAX: LazyLock<SyntaxSet> = LazyLock::new(|| {
     data_dir()
@@ -473,14 +476,209 @@ pub fn language_names() -> Vec<&'static str> {
     names.dedup();
     names
 }
+// Syntect's exact parser and style stack are both needed at a restart
+// point. A sparse, bounded checkpoint list avoids per-line heap state and
+// lets unchanged prefixes/suffixes reuse compact ranges. A suffix may be
+// reused only at an old line boundary with byte-identical remaining text
+// AND identical full state (including scopes, prototypes and captures).
+const LEX_CHECKPOINTS: usize = 32;
+const LEX_TEXT_LIMIT: usize = 256 * 1024;
+const LEX_SPAN_LIMIT: usize = 65536;
+#[derive(Clone)]
+struct LexCheckpoint {
+    byte: usize,
+    units: usize,
+    line: usize,
+    spans: usize,
+    highlight: HighlightState,
+    parse: ParseState,
+}
+struct LexCache {
+    name: &'static str,
+    dark: bool,
+    text: String,
+    spans: Vec<SyntaxSpan>,
+    checkpoints: Vec<LexCheckpoint>,
+    #[cfg(test)]
+    parsed_lines: usize,
+}
+fn lexical_spans(
+    slot: &mut Option<LexCache>,
+    name: &'static str,
+    dark: bool,
+    text: &str,
+    syntax: &SyntaxReference,
+    syntax_set: &SyntaxSet,
+    theme: &Theme,
+    cancelled: &dyn Fn() -> bool,
+) -> Option<Vec<SyntaxSpan>> {
+    if cancelled() {
+        return None;
+    }
+    let old = slot
+        .as_ref()
+        .filter(|old| old.name == name && old.dark == dark);
+    if let Some(old) = old.filter(|old| old.text == text) {
+        return Some(old.spans.clone());
+    }
+    let (prefix, suffix) = old.map_or((0, 0), |old| {
+        let a = old.text.as_bytes();
+        let b = text.as_bytes();
+        let prefix = a.iter().zip(b).take_while(|(x, y)| x == y).count();
+        let suffix = a[prefix..]
+            .iter()
+            .rev()
+            .zip(b[prefix..].iter().rev())
+            .take_while(|(x, y)| x == y)
+            .count();
+        (prefix, suffix)
+    });
+    let mut spans = Vec::new();
+    let mut checkpoints = Vec::new();
+    let mut byte = 0;
+    let mut units = 0;
+    let mut line_number = 0;
+    let mut highlighter = HighlightLines::new(syntax, theme);
+    let cacheable = text.len() <= LEX_TEXT_LIMIT;
+    let stride = if cacheable {
+        text.lines().count().div_ceil(LEX_CHECKPOINTS).max(32)
+    } else {
+        usize::MAX
+    };
+    if let Some(old) = old {
+        // All checkpoint offsets are starts of complete lines. A common
+        // byte prefix ending inside a UTF-8 scalar or line is never parsed
+        // from that cut: choose the preceding checkpoint instead.
+        if let Some((i, cp)) = old
+            .checkpoints
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, cp)| cp.byte <= prefix)
+        {
+            checkpoints.extend_from_slice(&old.checkpoints[..i]);
+            spans.extend_from_slice(&old.spans[..cp.spans]);
+            byte = cp.byte;
+            units = cp.units;
+            line_number = cp.line;
+            highlighter = HighlightLines::from_state(theme, cp.highlight.clone(), cp.parse.clone());
+        }
+    }
+    #[cfg(test)]
+    let mut parsed_lines = 0;
+    while byte < text.len() {
+        if cancelled() {
+            return None;
+        }
+        let same_tail = old.and_then(|old| {
+            if suffix == 0 || byte < text.len() - suffix {
+                return None;
+            }
+            let old_byte = old.text.len() - (text.len() - byte);
+            let i = old
+                .checkpoints
+                .binary_search_by_key(&old_byte, |cp| cp.byte)
+                .ok()?;
+            Some((old, i))
+        });
+        // Only clone state at sparse cache positions; for prospective
+        // convergence we can inspect the owned state without cloning it.
+        let save = cacheable && line_number % stride == 0 && checkpoints.len() < LEX_CHECKPOINTS;
+        if save || same_tail.is_some() {
+            let (highlight, parse) = highlighter.state();
+            if let Some((old, i)) = same_tail {
+                let cp = &old.checkpoints[i];
+                if parse == cp.parse && highlight == cp.highlight {
+                    let unit_shift = units as i64 - cp.units as i64;
+                    let span_shift = spans.len() as i64 - cp.spans as i64;
+                    let byte_shift = byte as i64 - cp.byte as i64;
+                    let line_shift = line_number as i64 - cp.line as i64;
+                    spans.extend(old.spans[cp.spans..].iter().map(|s| SyntaxSpan {
+                        start: (i64::from(s.start) + unit_shift) as u32,
+                        ..*s
+                    }));
+                    for previous in old.checkpoints[i..]
+                        .iter()
+                        .take(LEX_CHECKPOINTS - checkpoints.len())
+                    {
+                        let mut next = previous.clone();
+                        next.byte = (next.byte as i64 + byte_shift) as usize;
+                        next.units = (next.units as i64 + unit_shift) as usize;
+                        next.line = (next.line as i64 + line_shift) as usize;
+                        next.spans = (next.spans as i64 + span_shift) as usize;
+                        checkpoints.push(next);
+                    }
+                    break;
+                }
+            }
+            if save {
+                checkpoints.push(LexCheckpoint {
+                    byte,
+                    units,
+                    line: line_number,
+                    spans: spans.len(),
+                    highlight: highlight.clone(),
+                    parse: parse.clone(),
+                });
+            }
+            highlighter = HighlightLines::from_state(theme, highlight, parse);
+        }
+        let line = LinesWithEndings::from(&text[byte..])
+            .next()
+            .expect("nonempty tail");
+        if let Ok(parts) = highlighter.highlight_line(line, syntax_set) {
+            for (style, part) in parts {
+                let len = part.encode_utf16().count();
+                let c = style.foreground;
+                spans.push(SyntaxSpan::rgb(
+                    units,
+                    len,
+                    (u32::from(c.r) << 16) | (u32::from(c.g) << 8) | u32::from(c.b),
+                ));
+                units += len;
+            }
+        } else {
+            units += line.encode_utf16().count();
+        }
+        byte += line.len();
+        line_number += 1;
+        #[cfg(test)]
+        {
+            parsed_lines += 1;
+        }
+    }
+    if cancelled() {
+        return None;
+    }
+    // The old coherent state remains available through a cancelled job.
+    // Do not retain exceptionally large diagnostic-only inputs.
+    if cacheable && spans.len() <= LEX_SPAN_LIMIT {
+        *slot = Some(LexCache {
+            name,
+            dark,
+            text: text.to_owned(),
+            spans: spans.clone(),
+            checkpoints,
+            #[cfg(test)]
+            parsed_lines,
+        });
+    } else {
+        *slot = None;
+    }
+    Some(spans)
+}
 #[derive(Default)]
 pub struct ParseCache {
     name: String,
     text: String,
     tree: Option<tree_sitter::Tree>,
     parser: Option<tree_sitter::Parser>,
+    lexical: Option<LexCache>,
 }
 impl ParseCache {
+    pub fn release_lexical(&mut self) {
+        self.lexical = None;
+    }
     fn parse(
         &mut self,
         name: &str,
@@ -606,6 +804,9 @@ pub fn highlight_batch(
         })
     };
     if matches!(name, "CSV" | "Log" | "Subtitles" | "INI" | "Dockerfile") {
+        cache.lexical = None;
+        cache.tree = None;
+        cache.text.clear();
         let mut spans = Vec::new();
         let mut pos = 0;
         let colors = if dark {
@@ -698,10 +899,14 @@ pub fn highlight_batch(
         };
     }
     if name == "Plain Text" {
+        cache.lexical = None;
+        cache.tree = None;
+        cache.text.clear();
         return result("plain", vec![]);
     }
     let mut spans = Vec::new();
     if let Some(language) = grammar(name) {
+        cache.lexical = None;
         {
             if let Some(tree) = cache.parse(name, text, &language.language, cancelled) {
                 let mut stack = vec![tree.root_node()];
@@ -778,6 +983,8 @@ pub fn highlight_batch(
     if cancelled() {
         return None;
     }
+    cache.tree = None;
+    cache.text.clear();
     let Some(syntax) = SYNTAX.find_syntax_by_name(name).or_else(|| {
         SYNTAX.find_syntax_by_token(match name {
             "Zig" => "rs",
@@ -794,6 +1001,7 @@ pub fn highlight_batch(
             _ => name,
         })
     }) else {
+        cache.lexical = None;
         static TOKENS: LazyLock<regex::Regex> = LazyLock::new(|| {
             regex::Regex::new(r#""(?:\\.|[^"\\\n])*"|\b(?:true|false|null|let|fn|return|class|def|const|[0-9]+)\b"#).unwrap()
         });
@@ -821,32 +1029,17 @@ pub fn highlight_batch(
     } else {
         "InspiredGitHub"
     }];
-    let mut h = HighlightLines::new(syntax, theme);
-    let mut pos = 0;
-    for line in LinesWithEndings::from(text) {
-        if cancelled() {
-            return None;
-        }
-        if let Ok(parts) = h.highlight_line(line, &SYNTAX) {
-            for (style, part) in parts {
-                let len = part.encode_utf16().count();
-                let c = style.foreground;
-                spans.push(SyntaxSpan::rgb(
-                    pos,
-                    len,
-                    (u32::from(c.r) << 16) | (u32::from(c.g) << 8) | u32::from(c.b),
-                ));
-                pos += len;
-            }
-        } else {
-            pos += line.encode_utf16().count();
-        }
-    }
-    if cancelled() {
-        None
-    } else {
-        result("syntect", spans)
-    }
+    let spans = lexical_spans(
+        &mut cache.lexical,
+        name,
+        dark,
+        text,
+        syntax,
+        &SYNTAX,
+        theme,
+        cancelled,
+    )?;
+    result("syntect", spans)
 }
 #[cfg(test)]
 mod tests {
@@ -888,6 +1081,87 @@ mod tests {
                 highlight(path, text, true)
             );
         }
+    }
+    // A local in-memory syntect grammar exercises real multiline state
+    // without depending on optional downloaded syntax definitions.
+    #[test]
+    fn syntect_sparse_state_converges_only_with_matching_scopes() {
+        use syntect::parsing::{SyntaxDefinition, SyntaxSetBuilder};
+        let pat = |regex: &str, scope: Vec<&str>, operation: serde_json::Value| {
+            serde_json::json!({"Match":{"has_captures":false,"regex":regex,
+                "scope":scope,"captures":null,"operation":operation,"with_prototype":null}})
+        };
+        let ctx = |meta: Vec<&str>, patterns: Vec<serde_json::Value>| {
+            serde_json::json!({"meta_scope":meta,"meta_content_scope":[],
+                "meta_include_prototype":false,"clear_scopes":null,"prototype":null,
+                "uses_backrefs":false,"patterns":patterns})
+        };
+        let definition:SyntaxDefinition=serde_json::from_value(serde_json::json!({
+            "name":"Fixture","file_extensions":[],"scope":"source.fixture",
+            "first_line_match":null,"hidden":false,"variables":{},
+            "contexts":{
+                "__start":ctx(vec![],vec![pat("",vec![],serde_json::json!({"Push":[{"Named":"__main"}]}))]),
+                "__main":ctx(vec![],vec![serde_json::json!({"Include":{"Named":"main"}})]),
+                "main":ctx(vec![],vec![
+                    pat(r"/\*",vec!["comment.block"],serde_json::json!({"Push":[{"Named":"comment"}]})),
+                    pat(r"[0-9]+",vec!["constant.numeric"],serde_json::json!("None"))
+                ]),
+                "comment":ctx(vec!["comment.block"],vec![pat(r"\*/",vec![],serde_json::json!("Pop"))])
+            }
+        })).unwrap();
+        let mut builder = SyntaxSetBuilder::new();
+        builder.add(definition);
+        let set = builder.build();
+        let syntax = set.find_syntax_by_name("Fixture").unwrap();
+        let theme = &THEMES.themes["base16-ocean.dark"];
+        let source = "line 123 😀\n".repeat(1200);
+        let mut slot = None;
+        let mut fresh = None;
+        let run = |slot: &mut Option<LexCache>, text: &str| {
+            lexical_spans(slot, "Fixture", true, text, syntax, &set, theme, &|| false).unwrap()
+        };
+        let initial = run(&mut slot, &source);
+        assert!(!initial.is_empty());
+        assert!(slot.as_ref().unwrap().parsed_lines >= 1200);
+        let edited = source.replacen("123", "4567", 1);
+        let next = run(&mut slot, &edited);
+        assert_eq!(next, run(&mut fresh, &edited));
+        assert!(slot.as_ref().unwrap().parsed_lines < 80);
+        // Open a comment far before an old checkpoint, and only close it
+        // much later. State equality, not merely unchanged text, controls
+        // suffix reuse. Insert a new line to shift all suffix coordinates.
+        let mut multiline = edited.clone();
+        let close = multiline.match_indices("line").nth(700).unwrap().0;
+        multiline.insert_str(close, "*/ ");
+        let open = multiline.match_indices("line").nth(200).unwrap().0;
+        multiline.insert_str(open, "/* 😀\n");
+        let actual = run(&mut slot, &multiline);
+        fresh = None;
+        assert_eq!(actual, run(&mut fresh, &multiline));
+        assert!(slot.as_ref().unwrap().parsed_lines > 300);
+        let restored = run(&mut slot, &edited);
+        fresh = None;
+        assert_eq!(restored, run(&mut fresh, &edited));
+        let calls = std::cell::Cell::new(0);
+        assert!(
+            lexical_spans(
+                &mut slot,
+                "Fixture",
+                true,
+                &multiline,
+                syntax,
+                &set,
+                theme,
+                &|| {
+                    calls.set(calls.get() + 1);
+                    calls.get() > 6
+                }
+            )
+            .is_none()
+        );
+        assert_eq!(slot.as_ref().unwrap().text, edited);
+        assert_eq!(run(&mut slot, &multiline), actual);
+        assert!(slot.as_ref().unwrap().checkpoints.len() <= LEX_CHECKPOINTS);
     }
     #[test]
     fn cancelled_batch_keeps_coherent_incremental_state() {

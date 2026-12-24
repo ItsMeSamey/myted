@@ -27,6 +27,10 @@ class Highlight : public QObject {
     bool mirrorValid=false;
     void forgetMirror(){mirrorValid=false;edits.clear();queuedUnits=0;}
     void cancelJob(){if(cancel)cancel->store(true,std::memory_order_relaxed);forgetMirror();}
+    // Only call after the worker has finished; no live parser is borrowed.
+    void releaseHiddenCache(){
+        mirror->text.clear();forgetMirror();syntax_cache_release_lexical(cache.get());
+    }
     QPointer<QTextDocument> doc;
     QPlainTextEdit *editor;
     QTextDocument *document() const { return doc; }
@@ -145,7 +149,7 @@ public:
             deferredRefresh|=timer.isActive()||pending;deferredSlice|=formatting.isActive();
             timer.stop();formatting.stop();
             if(pending)cancelJob();
-            else{mirror->text.clear();forgetMirror();}
+            else releaseHiddenCache();
             return;
         }
         if(deferredRefresh)queueRefresh();
@@ -165,7 +169,7 @@ public:
             pending = false;
             auto result=worker.result();
             cancel.reset();
-            if(!presented){mirror->text.clear();forgetMirror();}
+            if(!presented)releaseHiddenCache();
             if (result.valid && running == generation && doc) {
                 language = std::move(result.language);
                 spans = std::move(result.spans);
