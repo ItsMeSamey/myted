@@ -114,12 +114,21 @@ impl GraphModel {
         if !changed {
             return self.view(0);
         }
-        if reset {
-            self.reset(false);
-        }
         if count > i32::MAX as usize {
             self.reset(true);
             return self.view(RESET | CHANGED);
+        }
+        if reset {
+            // A tab reset can replace a huge graph with a tiny one. Keep
+            // one spare doubling beyond the next graph's existing
+            // power-of-two sizing for similar histories, but retire a
+            // substantially larger high-water allocation rather than
+            // retaining it until the dock is closed.
+            let target = count.checked_next_power_of_two().unwrap_or(usize::MAX);
+            let release = count == 0
+                || self.rows.capacity() > target.saturating_mul(2)
+                || self.minimum_parent.capacity() > target.saturating_mul(4);
+            self.reset(release);
         }
         let first = self.rows.len();
         let tree_base = if count > self.tree_base {
@@ -375,6 +384,50 @@ mod tests {
             (full.rows.capacity(), full.minimum_parent.capacity()),
             (0, 0)
         );
+    }
+
+    #[test]
+    fn graph_reset_releases_large_high_water_only_when_target_is_much_smaller() {
+        let mut graph = GraphModel::new();
+        let large = 65_536usize;
+        let chain = |n: usize| (0..n).map(|i| (i as i32 - 1, *b"12:34:56"));
+        graph.sync_rows(large, large as i32 - 1, 0, false, chain(large));
+        let high_water = (graph.rows.capacity(), graph.minimum_parent.capacity());
+        assert!(high_water.0 >= large && high_water.1 >= large * 2);
+
+        // A similarly sized tab reset reuses both backing allocations.
+        let similar = large - 1;
+        let view = graph.sync_rows(similar, similar as i32 - 1, 0, true, chain(similar));
+        assert_eq!(view.flags & RESET, RESET);
+        assert_eq!((graph.rows.capacity(), graph.minimum_parent.capacity()), high_water);
+
+        // A tiny tab must not keep the old large presentation arrays.
+        let tiny = [-1, 0, 0];
+        let before = graph.imported;
+        let view = graph.sync_rows(tiny.len(), 2, 1, true, rows(&tiny));
+        assert_eq!((view.count, view.current, view.saved), (3, 2, 1));
+        assert_eq!(view.flags & RESET, RESET);
+        assert_eq!(graph.imported, before + tiny.len() as u64);
+        assert!(graph.rows.capacity() <= 8);
+        assert!(graph.minimum_parent.capacity() <= 16);
+        let mut fresh = GraphModel::new();
+        fresh.sync_rows(tiny.len(), 2, 1, false, rows(&tiny));
+        assert_eq!(graph.rows, fresh.rows);
+        assert_eq!(graph.minimum_parent, fresh.minimum_parent);
+
+        // Incremental append after the release still preserves topology.
+        let appended = [-1, 0, 0, 1];
+        let before = graph.imported;
+        let view = graph.sync_rows(appended.len(), 3, 1, false, rows(&appended));
+        assert_eq!(view.flags & RESET, 0);
+        assert_eq!(view.flags & APPENDED, APPENDED);
+        assert_eq!(graph.imported, before + 1);
+        fresh.sync_rows(appended.len(), 3, 1, false, rows(&appended));
+        assert_eq!(graph.rows, fresh.rows);
+        assert_eq!(graph.minimum_parent, fresh.minimum_parent);
+
+        graph.sync_rows(0, -1, -1, true, std::iter::empty());
+        assert_eq!((graph.rows.capacity(), graph.minimum_parent.capacity()), (0, 0));
     }
 
     #[test]
