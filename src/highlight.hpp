@@ -38,6 +38,8 @@ class Highlight : public QObject {
     QTimer timer, formatting;
     QFutureWatcher<Result> worker;
     quint64 generation = 0, running = 0, formatGeneration = 0;
+    QByteArray runningSource, languageSource;
+    bool languageSourceValid=false;
     std::function<QPair<int,int>()> paintRange;
     bool pending = false;
     bool presented=true, deferredRefresh=false, deferredSlice=false;
@@ -142,6 +144,7 @@ public:
     // Native fixture observes accepted generation, not merely a timer or
     // Qt's inherited color on a newly inserted character.
     bool revisionStyled()const{return !pending&&formatGeneration==generation;}
+    bool viewportWindowed()const{return doc&&windowed();}
     void setPresented(bool show){
         if(presented==show)return;
         presented=show;
@@ -172,6 +175,7 @@ public:
             if(!presented)releaseHiddenCache();
             if (result.valid && running == generation && doc) {
                 language = std::move(result.language);
+                languageSource = runningSource;languageSourceValid=true;
                 spans = std::move(result.spans);
                 formatGeneration = generation;
                 beginFormatting();
@@ -190,6 +194,7 @@ public:
         doc = d;
         requestedStart = 0;
         coveredStart = coveredEnd = -1;
+        languageSource.clear();languageSourceValid=false;
         deferredRefresh=deferredSlice=false;
         spans.clear();
     }
@@ -256,6 +261,7 @@ private:
         formatting.stop();
         remainingCount=0;sliceEnd=-1;
         auto source = (overrideLanguage.isEmpty() ? path : "syntax:" + overrideLanguage).toUtf8();
+        runningSource=source;
         bool theme = dark;
         QString text;
         std::vector<Delta> changes;
@@ -290,7 +296,9 @@ private:
         }
         coveredStart = runningStart;
         coveredEnd = runningStart + length;
-        if (runningStart > 0 && overrideLanguage.isEmpty() && language != "Plain Text")
+        // A distant slice may reuse syntax detected for this same source,
+        // not for a previous Save As path or cleared manual language.
+        if (runningStart > 0 && overrideLanguage.isEmpty() && language != "Plain Text" && languageSourceValid && source==languageSource)
             source = ("syntax:" + language).toUtf8();
 
         running = generation;

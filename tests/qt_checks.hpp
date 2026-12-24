@@ -966,6 +966,37 @@ public:
         e->highlight->waitForHighlight();
         return block.layout()->formats().isEmpty() && e->highlight->language == "Plain Text";
     }
+    bool longLineHighlightSmoke(){
+        const QString pattern=QStringLiteral("INFO 😀 sample ");
+        const QString text=pattern.repeated(9000);
+        const int far=int(pattern.size()*6500);
+        auto colorAt=[](Editor &e,int pos){
+            const auto block=e.document()->findBlock(pos);
+            if(!block.isValid()||!block.layout())return QColor();
+            for(const auto &f:block.layout()->formats())if(f.start<=pos-block.position()&&pos-block.position()<f.start+f.length&&f.format.hasProperty(QTextFormat::ForegroundBrush))return f.format.foreground().color();
+            return QColor();
+        };
+        for(bool wrapped:{false,true}){
+            Editor e;e.resize(650,280);
+            e.setLineWrapMode(wrapped?QPlainTextEdit::WidgetWidth:QPlainTextEdit::NoWrap);
+            e.highlight->path="synthetic.log";e.setPlainText(text);e.show();QApplication::processEvents();
+            e.moveCursor(QTextCursor::Start);e.ensureCursorVisible();QApplication::processEvents();
+            e.highlight->setPresented(true);e.highlight->refresh();e.highlight->waitForHighlight();
+            if(e.document()->blockCount()!=1||!colorAt(e,0).isValid()||colorAt(e,far).isValid()||e.highlight->language!="Log")return false;
+            // Real native scrollbar signals (no manual viewportAt call).
+            QTextCursor cursor(e.document());cursor.setPosition(far);e.setTextCursor(cursor);e.ensureCursorVisible();QApplication::processEvents();
+            const int visible=e.highlightViewportStart();
+            const auto *bar=wrapped?e.verticalScrollBar():e.horizontalScrollBar();
+            if(bar->value()<=0||visible<32768||e.document()->findBlock(visible).position()!=0){fprintf(stderr,"LONG_LINE wrong native viewport wrapped=%d scroll=%d visible=%d\n",wrapped,bar->value(),visible);return false;}
+            e.highlight->waitForHighlight();QApplication::processEvents();
+            if(!e.highlight->revisionStyled()||!colorAt(e,far).isValid()){fprintf(stderr,"LONG_LINE far syntax missing wrapped=%d far=%d visible=%d\n",wrapped,far,visible);return false;}
+            e.highlight->path="synthetic.ini";e.highlight->refresh();e.highlight->waitForHighlight();
+            if(e.highlight->language!="INI"){fprintf(stderr,"LONG_LINE stale path language wrapped=%d\n",wrapped);return false;}
+            e.highlight->setPresented(false);
+            if(e.highlight->visualTimerActive())return false;
+        }
+        fprintf(stderr,"LONG_LINE_HIGHLIGHT PASS wrapped and horizontal native scrolling, UTF16, bounded ranges, source language\n");return true;
+    }
     bool syntaxSmoke() {
         show();
         add({}, "{\n  \"name\": \"value\",\n  \"count\": 42\n}", "Scratch");
@@ -2309,6 +2340,7 @@ static std::optional<int> runWindowChecks(QApplication &app) {
         return QtChecks().pageHistorySmoke() ? 0 : 126;
     if (qEnvironmentVariableIsSet("MYTED_MANY_LINES_SMOKE"))
         return QtChecks().manyLinesSmoke() ? 0 : 122;
+    if(qEnvironmentVariableIsSet("MYTED_LONG_LINE_HIGHLIGHT_SMOKE"))return QtChecks().longLineHighlightSmoke()?0:158;
     if (qEnvironmentVariableIsSet("MYTED_VIEWPORT_SYNTAX_SMOKE"))
         return QtChecks().viewportSyntaxSmoke() ? 0 : 121;
     if (qEnvironmentVariableIsSet("MYTED_SYNTAX_SMOKE"))

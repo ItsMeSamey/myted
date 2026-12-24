@@ -394,7 +394,7 @@ public:
             for(auto *bar:{displayVerticalBar(),displayHorizontalBar()})
                 if(auto *frame=bar->findChild<QTimer*>("mytedScrollFrame"))frame->stop();
         }else{
-            highlight->viewportAt(firstVisibleBlock().position());
+            highlight->viewportAt(highlightViewportStart());
             if(changed&&!extra.isEmpty())paintCursors(false);
         }
     }
@@ -463,9 +463,17 @@ public:
         gutter->installEventFilter(this);
         connect(verticalScrollBar(), &QScrollBar::valueChanged, this, [this] {
             if(retired_)return;
-            highlight->viewportAt(firstVisibleBlock().position());
+            highlight->viewportAt(highlightViewportStart());
             if (!extra.isEmpty())
                 paintCursors(false);
+        });
+        connect(horizontalScrollBar(),&QScrollBar::valueChanged,this,[this]{
+            if(retired_)return;
+            // Ordinary rows stay within the same bounded syntax window;
+            // horizontal scrolling only needs a new request on a giant row.
+            const auto block=firstVisibleBlock();
+            if(block.isValid()&&block.length()>16384&&highlight->viewportWindowed())
+                highlight->viewportAt(highlightViewportStart());
         });
         connect(this, &QPlainTextEdit::blockCountChanged, this, [this] { updateGutter(); });
         connect(this, &QPlainTextEdit::updateRequest, this, [this](const QRect &rect, int dy) {
@@ -496,6 +504,21 @@ public:
                     c.insertText(word);
                     setTextCursor(c);
                 });
+    }
+    int highlightViewportStart() const {
+        const auto block=firstVisibleBlock();
+        if(!block.isValid())return 0;
+        // One QTextBlock may span hundreds of wrapped visual lines or a
+        // very wide unwrapped viewport. Its document position stays fixed
+        // while the visible characters move. Use Qt's native UTF-16 hit
+        // test only for such blocks, not on ordinary scrolling rows.
+        if(block.length()<=16384||!highlight->viewportWindowed()||
+           !viewport()->isVisible()||viewport()->width()<=0||viewport()->height()<=0)return block.position();
+        const auto clip=clippedRows();
+        const int y=qBound(0,clip.first,viewport()->height()-1);
+        const auto hit=cursorForPosition(QPoint(1,y));
+        if(!hit.isNull()&&hit.block().isValid())return hit.position();
+        return block.position();
     }
     QPair<int,int> highlightPaintRange() const {
         const auto clip=clippedRows();const int h=clip.second;
