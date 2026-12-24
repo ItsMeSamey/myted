@@ -225,7 +225,7 @@ public:
                 // invalidated blocks; only an accepted result can replace
                 // foreground ranges, and identical layouts are not repainted.
                 if(pos<requestedStart)
-                    requestedStart=int(qBound<qint64>(0,qMax<qint64>(pos,qint64(requestedStart)+added-removed),units));
+                    requestedStart=int(qBound(qint64(0),qMax(qint64(pos),qint64(requestedStart)+added-removed),qint64(units)));
                 coveredStart=coveredEnd=-1;
                 invalidate();
             }
