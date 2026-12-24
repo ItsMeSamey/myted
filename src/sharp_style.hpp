@@ -1,5 +1,6 @@
 #pragma once
 #include <QtWidgets>
+#include "surface_palette.hpp"
 #include <cmath>
 
 // Match MyFM sharp menus while retaining the active platform style for
@@ -7,6 +8,15 @@
 // QMenu and QScrollBar still own navigation, actions and input dispatch.
 class SharpMenuStyle final:public QProxyStyle{
  static constexpr int pad=7,iconSize=16,iconGap=4,arrowWidth=12,checkWidth=15;
+ static QColor menuSurface(const QPalette &p){
+  // Popup menus can inherit a local chrome Window role; always start from
+  // native application colors to avoid accumulating tints through submenus.
+  return TedSurface::color(qApp->palette(),p.currentColorGroup(),TedSurface::Region::Chrome);
+ }
+ static void menuFrame(const QStyleOption &o,QPainter *p){
+  const auto edge=TedSurface::mix(menuSurface(o.palette),o.palette.color(QPalette::WindowText),.13);
+  p->save();p->setPen(edge);p->setBrush(Qt::NoBrush);p->drawRect(o.rect.adjusted(0,0,-1,-1));p->restore();
+ }
  static bool menu(const QStyleOption*o,const QWidget*w){return qobject_cast<const QMenu*>(w)||qstyleoption_cast<const QStyleOptionMenuItem*>(o);}
  static int checkSpace(const QStyleOptionMenuItem&m){return m.menuHasCheckableItems?checkWidth:0;}
  static int iconSpace(const QStyleOptionMenuItem&m){return m.maxIconWidth>0||!m.icon.isNull()?iconSize+iconGap:0;}
@@ -94,7 +104,7 @@ public:
  }
  int pixelMetric(PixelMetric metric,const QStyleOption*o=nullptr,const QWidget*w=nullptr)const override{
   if(slimBar(w)){if(metric==PM_ScrollBarExtent)return barExtent;if(metric==PM_ScrollBarSliderMin)return thumbMinimum;}
-  if(menu(o,w)){if(metric==PM_MenuPanelWidth||metric==PM_MenuHMargin||metric==PM_MenuVMargin)return 0;if(metric==PM_SmallIconSize)return iconSize;}
+  if(menu(o,w)){if(metric==PM_MenuPanelWidth)return 1;if(metric==PM_MenuHMargin||metric==PM_MenuVMargin)return 0;if(metric==PM_SmallIconSize)return iconSize;}
   return QProxyStyle::pixelMetric(metric,o,w);
  }
  int styleHint(StyleHint hint,const QStyleOption*o=nullptr,const QWidget*w=nullptr,QStyleHintReturn*ret=nullptr)const override{
@@ -115,15 +125,17 @@ public:
   return QProxyStyle::sizeFromContents(type,o,s,w);
  }
  void drawPrimitive(PrimitiveElement element,const QStyleOption*o,QPainter*p,const QWidget*w=nullptr)const override{
-  if(o&&menu(o,w)){if(element==PE_PanelMenu){p->fillRect(o->rect,o->palette.window());return;}if(element==PE_FrameMenu)return;}
+  if(o&&element==PE_PanelMenuBar){p->fillRect(o->rect,o->palette.window());return;}
+  if(o&&menu(o,w)){if(element==PE_PanelMenu){p->fillRect(o->rect,menuSurface(o->palette));menuFrame(*o,p);return;}if(element==PE_FrameMenu){menuFrame(*o,p);return;}}
   QProxyStyle::drawPrimitive(element,o,p,w);
  }
  void drawControl(ControlElement element,const QStyleOption*o,QPainter*p,const QWidget*w=nullptr)const override{
-  if(o&&element==CE_MenuEmptyArea&&menu(o,w)){p->fillRect(o->rect,o->palette.window());return;}
+  if(o&&element==CE_MenuBarEmptyArea){p->fillRect(o->rect,o->palette.window());return;}
+  if(o&&element==CE_MenuEmptyArea&&menu(o,w)){p->fillRect(o->rect,menuSurface(o->palette));return;}
   if(element!=CE_MenuItem){QProxyStyle::drawControl(element,o,p,w);return;}
   auto*m=qstyleoption_cast<const QStyleOptionMenuItem*>(o);if(!m){QProxyStyle::drawControl(element,o,p,w);return;}
   const auto r=m->rect;const bool enabled=m->state&State_Enabled,selected=enabled&&(m->state&State_Selected);
-  p->save();p->fillRect(r,selected?m->palette.highlight():m->palette.window());
+  p->save();p->fillRect(r,selected?m->palette.color(QPalette::Highlight):menuSurface(m->palette));
   if(m->menuItemType==QStyleOptionMenuItem::Separator){auto line=m->palette.color(QPalette::Mid);line.setAlpha(120);p->setPen(line);p->drawLine(r.left()+pad,r.center().y(),r.right()-pad,r.center().y());p->restore();return;}
   if(m->menuItemType!=QStyleOptionMenuItem::Normal&&m->menuItemType!=QStyleOptionMenuItem::DefaultItem&&m->menuItemType!=QStyleOptionMenuItem::SubMenu){p->restore();QProxyStyle::drawControl(element,o,p,w);return;}
   const auto group=enabled?QPalette::Active:QPalette::Disabled;

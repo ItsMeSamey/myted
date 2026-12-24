@@ -577,8 +577,8 @@ public:
             const auto row=menu->actionGeometry(selected);const auto pix=menu->grab();const auto image=pix.toImage();const qreal dpr=pix.devicePixelRatio();
             const auto color=menu->palette().color(QPalette::Highlight);
             auto edge=[&](QPoint p){return image.pixelColor(qBound(0,qFloor((p.x()+.5)*dpr),image.width()-1),qBound(0,qFloor((p.y()+.5)*dpr),image.height()-1));};
-            menuOk=!image.isNull()&&row.left()==0&&row.width()==menu->width()&&row.height()>=24&&
-              menu->style()->pixelMetric(QStyle::PM_MenuPanelWidth,nullptr,menu)==0&&
+            menuOk=!image.isNull()&&row.left()==1&&row.width()==menu->width()-2&&row.height()>=24&&
+              menu->style()->pixelMetric(QStyle::PM_MenuPanelWidth,nullptr,menu)==1&&
               menu->style()->pixelMetric(QStyle::PM_SmallIconSize,nullptr,menu)==16&&
               edge(row.topLeft()+QPoint(1,1)).rgba()==color.rgba()&&edge(row.topRight()+QPoint(-1,1)).rgba()==color.rgba()&&
               edge(row.bottomLeft()+QPoint(1,-1)).rgba()==color.rgba()&&edge(row.bottomRight()+QPoint(-1,-1)).rgba()==color.rgba();
@@ -591,9 +591,54 @@ public:
         fprintf(stderr,"SLIM_STYLE PASS dpr=%.2f width=%d native drag and square selected row pixels\n",devicePixelRatioF(),bar->width());
         return true;
     }
+    bool themeRegionsSmoke() {
+        // Native light/dark and flat palettes, with a live palette change on
+        // one actual window rather than constructing a new themed window.
+        const auto original=qApp->palette();
+        resize(1000,700);show();add({},"one\ntwo\n","regions.txt");
+        auto *e=current().editor;
+        findReplace();menuBar()->show();historyPanel->show();
+        auto fail=[](const char *what){fprintf(stderr,"THEME_REGIONS FAIL %s\n",what);return false;};
+        for(int kind=0;kind<3;++kind){
+            QPalette native=original;
+            const QColor base=kind==1?QColor(253,251,249):QColor(35,38,41);
+            const QColor text=kind==1?QColor(20,25,30):QColor(239,240,241);
+            native.setColor(QPalette::Base,base);
+            native.setColor(QPalette::Window,kind==2?base:kind==1?QColor(239,236,233):QColor(49,54,59));
+            native.setColor(QPalette::Text,text);native.setColor(QPalette::WindowText,text);
+            qApp->setPalette(native);
+            for(int i=0;i<3;++i)QApplication::processEvents();
+            const auto chrome=TedSurface::color(native,TedSurface::Region::Chrome);
+            const auto side=TedSurface::color(native,TedSurface::Region::Side);
+            const auto popup=chrome;
+            if(chrome.rgba()==base.rgba()||side.rgba()==base.rgba()||side.rgba()==chrome.rgba())return fail("indistinguishable surfaces");
+            if(e->palette().color(QPalette::Base).rgba()!=base.rgba()||qApp->palette().color(QPalette::Base).rgba()!=base.rgba()||
+                e->palette().color(QPalette::Text).rgba()!=text.rgba())return fail("editor or global roles overridden");
+            for(auto *region:{tabStrip,searchPanel,static_cast<QWidget*>(menuBar())})
+                if(region->palette().color(QPalette::Window).rgba()!=chrome.rgba())return fail("navigation/search palette not refreshed");
+            if(findField->palette().color(QPalette::Base).rgba()!=base.rgba())return fail("line edit base overridden");
+            e->showHistory(historyPanel,historyGraph);QApplication::processEvents();
+            if(historyGraph->palette().color(QPalette::Base).rgba()!=side.rgba())return fail("history theme not refreshed");
+            const auto image=historyGraph->viewport()->grab().toImage();
+            if(image.isNull()||image.pixelColor(image.width()-2,image.height()-2).rgba()!=side.rgba())return fail("history painted wrong background");
+            const auto search=searchPanel->grab().toImage();
+            if(search.isNull()||search.pixelColor(1,1).rgba()!=chrome.rgba())return fail("search painted wrong background");
+            QMenu menu(this);QStyleOptionMenuItem item;item.initFrom(&menu);item.rect=QRect(0,0,100,25);
+            item.menuItemType=QStyleOptionMenuItem::Normal;item.state=QStyle::State_Enabled;
+            QImage pixels(item.rect.size(),QImage::Format_ARGB32);pixels.fill(Qt::transparent);
+            {QPainter p(&pixels);menu.style()->drawPrimitive(QStyle::PE_PanelMenu,&item,&p,&menu);}
+            if(pixels.pixelColor(1,1).rgba()!=popup.rgba()||pixels.pixelColor(0,0).rgba()==popup.rgba())return fail("menu panel tint/frame");
+            {QPainter p(&pixels);menu.style()->drawControl(QStyle::CE_MenuItem,&item,&p,&menu);}
+            if(pixels.pixelColor(0,0).rgba()!=popup.rgba())return fail("menu row tint");
+            item.state|=QStyle::State_Selected;
+            {QPainter p(&pixels);menu.style()->drawControl(QStyle::CE_MenuItem,&item,&p,&menu);}
+            if(pixels.pixelColor(0,0).rgba()!=native.color(QPalette::Highlight).rgba())return fail("native square selection");
+        }
+        qApp->setPalette(original);fprintf(stderr,"THEME_REGIONS PASS live dark/light/flat palette and background pixels\n");return true;
+    }
     bool themeVisibilitySmoke() {
         // Private app palette simulates the platform delivering its actual
-        // live theme; production must not override a single color role.
+        // live theme; production must not override global or document roles.
         QPalette dark=qApp->palette();
         dark.setColor(QPalette::Window,QColor(49,54,59));
         dark.setColor(QPalette::Base,QColor(35,38,41));
@@ -2159,6 +2204,7 @@ static std::optional<int> runWindowChecks(QApplication &app) {
     if(qEnvironmentVariableIsSet("MYTED_LITERAL_PERF"))return QtChecks().literalSearchPerfSmoke()?0:144;
     if(qEnvironmentVariableIsSet("MYTED_METADATA_SMOKE"))return QtChecks().metadataCheckpointSmoke()?0:143;
     if(qEnvironmentVariableIsSet("MYTED_SEARCH_COUNT_COALESCING"))return QtChecks().searchCountCoalescingSmoke()?0:153;
+    if(qEnvironmentVariableIsSet("MYTED_THEME_REGIONS_SMOKE"))return QtChecks().themeRegionsSmoke()?0:152;
     if(qEnvironmentVariableIsSet("MYTED_THEME_VISIBILITY_SMOKE"))return QtChecks().themeVisibilitySmoke()?0:152;
     if(qEnvironmentVariableIsSet("MYTED_PIXEL_SCROLL_SMOKE"))return QtChecks().pixelScrollSmoke()?0:151;
     if(qEnvironmentVariableIsSet("MYTED_GRAPH_TOPOLOGY_PERF"))return QtChecks().graphTopologyPerf()?0:150;

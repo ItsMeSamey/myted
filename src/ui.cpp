@@ -1,5 +1,6 @@
 #include "editor.hpp"
 #include "sharp_style.hpp"
+#include "surface_palette.hpp"
 #include "icon_theme.hpp"
 #include <optional>
 
@@ -699,7 +700,7 @@ class Window : public QMainWindow {
         }
     }
 
-    QWidget *searchPanel = nullptr, *replaceRow = nullptr;
+    QWidget *searchPanel = nullptr, *replaceRow = nullptr, *tabStrip = nullptr;
     QLineEdit *findField = nullptr, *replaceField = nullptr;
     QLabel *searchMessage = nullptr;
     QCheckBox *regexBox = nullptr, *caseBox = nullptr, *wholeBox = nullptr;
@@ -785,6 +786,7 @@ class Window : public QMainWindow {
     void setupSearch(QVBoxLayout *layout) {
         searchPanel = new QWidget;
         searchPanel->setObjectName("searchPanel");
+        searchPanel->setBackgroundRole(QPalette::Window);searchPanel->setAutoFillBackground(true);
         auto *outer = new QVBoxLayout(searchPanel);
         outer->setContentsMargins(6, 4, 6, 4);
         outer->setSpacing(3);
@@ -955,6 +957,12 @@ class Window : public QMainWindow {
     bool paletteQueued=false;
     void refreshPalette() {
         paletteQueued=false;
+        const auto native=qApp->palette();
+        const auto chrome=TedSurface::palette(native,TedSurface::Region::Chrome);
+        const auto side=TedSurface::palette(native,TedSurface::Region::Side);
+        for(auto *region:{tabStrip,searchPanel,static_cast<QWidget*>(menuBar())})
+            if(region&&region->palette()!=chrome)region->setPalette(chrome);
+        if(historyPanel&&historyPanel->palette()!=side)historyPanel->setPalette(side);
         for(auto &d:docs){
             const bool usedDark=d.editor->highlight->dark;
             themeEditor(d.editor);
@@ -1013,7 +1021,7 @@ public:
         auto *layout = new QVBoxLayout(body);
         layout->setContentsMargins(0, 0, 0, 0);
         layout->setSpacing(0);
-        auto *strip = new QWidget;
+        auto *strip = tabStrip = new QWidget;
         strip->setObjectName("tabStrip");
         strip->setBackgroundRole(QPalette::Window);strip->setAutoFillBackground(true);
         auto *bar = new QHBoxLayout(strip);

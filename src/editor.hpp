@@ -1,6 +1,7 @@
 #pragma once
 #include "highlight.hpp"
 #include "history_graph.hpp"
+#include "surface_palette.hpp"
 #include <QVarLengthArray>
 inline void coalesceScrollBar(QScrollBar *bar,QObject *owner,std::function<bool()> alive) {
             auto *frame = new QTimer(bar);
@@ -320,7 +321,7 @@ public:
         applyRanges(QJsonObject{{"ranges", active["cursors"]}});
     }
     void showHistory(QWidget *panel, HistoryGraph *view) {
-        view->sync(this,graphEpoch,history,font(),palette(),highlight->dark);panel->show();
+        view->sync(this,graphEpoch,history,font(),TedSurface::palette(palette(),TedSurface::Region::Side,true),highlight->dark);panel->show();
     }
     std::function<void()> historyChanged;
     void jumpHistory(int i) {
