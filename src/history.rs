@@ -882,6 +882,9 @@ mod branch_tests {
     }
     #[test]
     fn validated_final_snapshot_rejects_bad_metadata_and_payload() {
+        use base64::prelude::*;
+        use flate2::{Compression, read::ZlibEncoder};
+        use std::io::Read;
         let mut h = History::new();
         assert!(h.record_fixture(&[], -1, 0, 0));
         let empty = serde_json::to_string(&h).unwrap();
