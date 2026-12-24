@@ -202,12 +202,6 @@ impl Workspace {
             return Err(io::Error::other("Save As is unavailable for paged files"));
         }
         let same = path == t.path;
-        if t.newline == "Mixed" && !normalize {
-            if same && !v.dirty {
-                return Ok(json!({"unchanged":true}));
-            }
-            return Ok(json!({"normalize":true}));
-        }
         if same && !v.dirty && !normalize && !overwrite {
             // Preserve external-change checks, but avoid encoding, replacing
             // the inode, forcing fsync, or checkpointing an unchanged buffer.
@@ -218,6 +212,9 @@ impl Workspace {
                     json!({"conflict": true})
                 },
             );
+        }
+        if t.newline == "Mixed" && !normalize {
+            return Ok(json!({"normalize":true}));
         }
         let expected = (same && !overwrite).then_some((t.baseline.as_str(), t.saved_len));
         let bytes = encoding::encode_utf16(&v.history.text, &t.encoding, &t.newline);
@@ -641,6 +638,43 @@ mod tests {
         w.save_file(0, copy.to_str().unwrap(), &view, false, false)
             .unwrap();
         assert_eq!(fs::read_to_string(copy).unwrap(), "on disk");
+    }
+
+    #[test]
+    fn clean_mixed_line_endings_preserve_bytes_and_detect_external_changes() {
+        use std::{fs, os::unix::fs::MetadataExt};
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("mixed.txt");
+        let path = file.to_str().unwrap();
+        let original = b"a\r\nb\nc\r";
+        fs::write(path, original).unwrap();
+        let mut w = Workspace::default();
+        let opened = w.open(path).unwrap();
+        assert_eq!(opened["newline"], "Mixed");
+        w.register(serde_json::from_value(opened).unwrap());
+        w.structural_change = false;
+        let before = fs::metadata(path).unwrap();
+        let mut history = History::new();
+        history.text = "a\nb\nc\n".encode_utf16().collect();
+        let pager = Pager::default();
+        let mut view = Live { history: &mut history, pager: &pager, syntax: "", dirty: false };
+        assert_eq!(w.save_file(0, path, &view, false, false).unwrap()["unchanged"], true);
+        let after = fs::metadata(path).unwrap();
+        assert_eq!((after.ino(), after.modified().unwrap()), (before.ino(), before.modified().unwrap()));
+        assert_eq!(fs::read(path).unwrap(), original);
+        assert!(!w.structural_change);
+
+        view.dirty = true;
+        assert_eq!(w.save_file(0, path, &view, false, false).unwrap()["normalize"], true);
+        assert_eq!(fs::read(path).unwrap(), original);
+        view.dirty = false;
+
+        fs::write(path, b"x\r\nb\nc\r").unwrap();
+        assert_eq!(w.save_file(0, path, &view, false, false).unwrap()["conflict"], true);
+        assert_eq!(fs::read(path).unwrap(), b"x\r\nb\nc\r");
+        fs::remove_file(path).unwrap();
+        assert_eq!(w.save_file(0, path, &view, false, false).unwrap()["conflict"], true);
+        assert!(!file.exists());
     }
 
     #[test]
