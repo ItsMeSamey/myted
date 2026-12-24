@@ -1032,6 +1032,31 @@ public:
                colorAt(e,secondFar+1)!=secondColor)return false;
             fprintf(stderr,"MULTI_GIANT_HIGHLIGHT PASS short first row, two distant visible giant rows and shifted positions\n");
         }
+        {
+            // Extensionless data: the first 32K consist only of a plain
+            // header and padding. Distant visible slices identify Log from
+            // actual text; an earlier Plain Text result must not lock them.
+            Editor e;e.resize(650,280);e.setLineWrapMode(QPlainTextEdit::NoWrap);
+            const QString header="ordinary header\n",padding(40000,QChar('x'));
+            const QString giant=padding+text;
+            e.highlight->path="synthetic";e.setPlainText(header+giant+"\n"+giant);
+            e.show();QApplication::processEvents();e.highlight->setPresented(true);
+            e.highlight->refresh();e.highlight->waitForHighlight();
+            if(e.highlight->language!="Plain Text")return false;
+            const int firstFar=header.size()+padding.size()+far,secondFar=header.size()+giant.size()+1+padding.size()+far;
+            QTextCursor cursor(e.document());cursor.setPosition(firstFar);e.setTextCursor(cursor);e.ensureCursorVisible();
+            QApplication::processEvents();QApplication::processEvents();
+            e.highlight->waitForHighlight();QApplication::processEvents();
+            if(e.highlight->language!="Log"||!e.highlight->revisionStyled()||
+               !colorAt(e,firstFar).isValid()||!colorAt(e,secondFar).isValid()){
+                fprintf(stderr,"MULTI_GIANT extensionless distant auto detection failed\n");return false;
+            }
+            // Explicit Plain Text remains authoritative for every slice.
+            e.highlight->overrideLanguage="Plain Text";e.highlight->refresh();e.highlight->waitForHighlight();
+            if(e.highlight->language!="Plain Text"||colorAt(e,firstFar).isValid()||
+               colorAt(e,secondFar).isValid())return false;
+            fprintf(stderr,"MULTI_GIANT_AUTO_LANGUAGE PASS plain initial slice, later detected Log, explicit Plain Text\n");
+        }
         fprintf(stderr,"LONG_LINE_HIGHLIGHT PASS wrapped and horizontal native scrolling, UTF16, bounded ranges, source language\n");return true;
     }
     bool syntaxSmoke() {

@@ -394,13 +394,17 @@ private:
                 Receiver receiver{&result,slice.start};
                 auto receive=[](void *out,const char *language,const SyntaxSpan *spans,size_t count){
                     auto &r=*static_cast<Receiver*>(out);r.received=true;
-                    if(r.result->language.isEmpty())r.result->language=QString::fromUtf8(language);
+                    const auto detected=QString::fromUtf8(language);
+                    // Plain Text from a small unclassifiable auto slice
+                    // is not positive evidence about the other visible rows.
+                    if(r.result->language.isEmpty()||(r.result->language=="Plain Text"&&detected!="Plain Text"))
+                        r.result->language=detected;
                     for(size_t i=0;i<count;++i)r.result->spans.append({r.start+int(spans[i].start),int(spans[i].length),QColor::fromRgb(int((spans[i].rgb>>16)&255),int((spans[i].rgb>>8)&255),int(spans[i].rgb&255))});
                 };
                 // Sequential slices share the same per-tab parser; never
                 // allocate per-window parsers or submit independent workers.
                 QByteArray sliceSource=source;
-                if(!result.language.isEmpty()&&!source.startsWith("syntax:")&&!source.toLower().endsWith(".tsv"))
+                if(!result.language.isEmpty()&&result.language!="Plain Text"&&!source.startsWith("syntax:")&&!source.toLower().endsWith(".tsv"))
                     sliceSource=("syntax:"+result.language).toUtf8();
                 syntax_batch_utf16(cache.get(),sliceSource.constData(),slice.text.utf16(),size_t(slice.text.size()),theme,token.get(),cancelled,&receiver,receive);
                 if(!receiver.received)return Result{};
