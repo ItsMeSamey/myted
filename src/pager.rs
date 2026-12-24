@@ -139,8 +139,48 @@ unsafe extern "C" fn pager_restore(p: &mut Pager, data: *const c_char) -> bool {
 }
 #[unsafe(no_mangle)]
 extern "C" fn pager_origin(p: &Pager, h: &History, pos: usize) -> u64 {
-    let prefix = &h.text[..pos.min(h.text.len())];
-    p.offset + encoding::utf8_len_utf16(prefix, p.newline.unwrap_or("LF")) as u64
+    let mut pos = pos.min(h.text.len());
+    if pos > 0
+        && pos < h.text.len()
+        && (0xd800..=0xdbff).contains(&h.text[pos - 1])
+        && (0xdc00..=0xdfff).contains(&h.text[pos])
+    {
+        pos -= 1;
+    }
+    let bytes = match p.newline {
+        Some(newline) => encoding::utf8_len_utf16(&h.text[..pos], newline),
+        // Read-only pages can contain mixed line endings or malformed UTF-8.
+        // Qt displays normalized CRLF and a replacement character per lossy
+        // UTF-8 chunk; re-encoding that display does not yield file offsets.
+        None => display_byte_offset(&p.original, pos),
+    };
+    p.offset + bytes as u64
+}
+
+fn display_byte_offset(bytes: &[u8], mut units: usize) -> usize {
+    let mut offset = 0;
+    for chunk in bytes.utf8_chunks() {
+        let mut chars = chunk.valid().chars().peekable();
+        while let Some(c) = chars.next() {
+            if units < c.len_utf16() {
+                return offset;
+            }
+            units -= c.len_utf16();
+            offset += c.len_utf8();
+            if c == '\r' && chars.peek() == Some(&'\n') {
+                chars.next();
+                offset += 1;
+            }
+        }
+        if !chunk.invalid().is_empty() {
+            if units == 0 {
+                return offset;
+            }
+            units -= 1;
+            offset += chunk.invalid().len();
+        }
+    }
+    offset
 }
 
 #[cfg(test)]
@@ -156,6 +196,7 @@ mod tests {
         let mut history = History::new();
         pager.load(&path, 0, &history).unwrap();
         history.text = "😀\n日本語\n".encode_utf16().collect();
+        assert_eq!(pager_origin(&pager, &history, 1), 0);
         assert_eq!(pager_origin(&pager, &history, 2), 4);
         assert_eq!(pager_origin(&pager, &history, 3), 6);
         assert_eq!(pager_origin(&pager, &history, history.text.len()), 17);
@@ -163,5 +204,58 @@ mod tests {
         pager.save(&path, &history).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), "😀\r\n新\r\n".as_bytes());
         assert_eq!(pager_origin(&pager, &history, history.text.len()), 11);
+    }
+
+    #[test]
+    fn read_only_page_search_uses_original_byte_offsets() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mixed");
+        let mut history = History::new();
+        let mut pager = Pager::default();
+        for bytes in [
+            b"x\r\nneedle\nneedle".as_slice(),
+            b"x\xe2\x82needle\nneedle",
+        ] {
+            std::fs::write(&path, bytes).unwrap();
+            pager.load(&path, 0, &history).unwrap();
+            assert_eq!(pager.newline, None);
+            history.text = String::from_utf8_lossy(bytes)
+                .replace("\r\n", "\n")
+                .encode_utf16()
+                .collect();
+            // Both files display two UTF-16 units before the first needle,
+            // but they occupy three bytes, not the display's two or four.
+            assert_eq!(pager_origin(&pager, &history, 2), 3);
+            assert_eq!(pager_origin(&pager, &history, 8), 9);
+            assert_eq!(
+                large::search(
+                    &path,
+                    b"needle",
+                    pager_origin(&pager, &history, 8),
+                    false,
+                    |_, _| true
+                )
+                .unwrap(),
+                Some(10)
+            );
+            assert_eq!(
+                large::search(
+                    &path,
+                    b"needle",
+                    pager_origin(&pager, &history, 2),
+                    true,
+                    |_, _| true
+                )
+                .unwrap(),
+                Some(10)
+            );
+            assert_eq!(
+                pager_origin(&pager, &history, history.text.len()),
+                bytes.len() as u64
+            );
+        }
+        assert_eq!(display_byte_offset("😀\r\nx".as_bytes(), 1), 0);
+        assert_eq!(display_byte_offset("😀\r\nx".as_bytes(), 2), 4);
+        assert_eq!(display_byte_offset("😀\r\nx".as_bytes(), 3), 6);
     }
 }

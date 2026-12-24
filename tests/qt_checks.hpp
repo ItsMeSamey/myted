@@ -1402,6 +1402,8 @@ public:
         QTemporaryFile f;
         if (!f.open() || !f.resize(qint64(3) * 1024 * 1024 * 1024))
             return false;
+        f.seek(0);
+        f.write(QByteArray::fromHex("78e282") + "needle\nneedle");
         f.seek(8 * 1024 * 1024 - 3);
         f.write("boundary fixture");
         f.seek(qint64(2) * 1024 * 1024 * 1024);
@@ -1410,6 +1412,16 @@ public:
         openPath(f.fileName());
         auto &d = current();
         if (!d.largeSize || !d.editor->isReadOnly())
+            return false;
+        // The malformed two-byte sequence displays as one UTF-16 unit.
+        // Searching from the following cursor must not skip the first hit.
+        auto cursor = d.editor->textCursor();
+        cursor.setPosition(2);
+        d.editor->setTextCursor(cursor);
+        if (d.editor->origin(2) != 3 || !findLarge("needle", true) || d.offset != 3 ||
+            d.editor->textCursor().selectedText() != "needle")
+            return false;
+        if (!findLarge("needle", true) || d.offset != 10 || !loadPage(d, 0))
             return false;
         if (!findLarge("boundary fixture", true) || d.offset != 8 * 1024 * 1024 - 3)
             return false;
