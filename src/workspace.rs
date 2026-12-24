@@ -215,8 +215,7 @@ impl Workspace {
             );
         }
         let expected = (same && !overwrite).then_some(t.baseline.as_str());
-        let text = String::from_utf16_lossy(&v.history.text);
-        let bytes = encoding::encode(&text, &t.encoding, &t.newline);
+        let bytes = encoding::encode_utf16(&v.history.text, &t.encoding, &t.newline);
         let result = document::save(Path::new(&path), &bytes, expected)?;
         if result["conflict"] == true {
             return Ok(result);
@@ -636,6 +635,39 @@ mod tests {
         w.save_file(0, copy.to_str().unwrap(), &view, false, false)
             .unwrap();
         assert_eq!(fs::read_to_string(copy).unwrap(), "on disk");
+    }
+
+    #[test]
+    fn dirty_save_and_save_as_preserve_encoding_and_newline_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("draft.txt");
+        let copy = dir.path().join("copy.txt");
+        for enc in ["UTF-8", "UTF-8 BOM", "UTF-16LE", "UTF-16BE", "UTF-32LE", "UTF-32BE"] {
+            for nl in ["LF", "CRLF", "CR"] {
+                std::fs::write(&path, encoding::encode("old\nline\n", enc, nl)).unwrap();
+                let mut w = Workspace::default();
+                let opened = w.open(path.to_str().unwrap()).unwrap();
+                assert_eq!(opened["encoding"], enc);
+                assert_eq!(opened["newline"], nl);
+                w.register(serde_json::from_value(opened).unwrap());
+                let mut history = History::new();
+                history.text = "日本語 😀\nnew\n".encode_utf16().collect();
+                let pager = Pager::default();
+                let view = Live {
+                    history: &mut history,
+                    pager: &pager,
+                    syntax: "",
+                    dirty: true,
+                };
+                let expected = encoding::encode("日本語 😀\nnew\n", enc, nl);
+                let saved = w.save_file(0, path.to_str().unwrap(), &view, false, false).unwrap();
+                assert_ne!(saved["conflict"], true);
+                assert_eq!(std::fs::read(&path).unwrap(), expected);
+                let saved_as = w.save_file(0, copy.to_str().unwrap(), &view, false, true).unwrap();
+                assert_ne!(saved_as["conflict"], true);
+                assert_eq!(std::fs::read(&copy).unwrap(), expected);
+            }
+        }
     }
 
     #[test]

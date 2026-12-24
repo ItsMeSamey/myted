@@ -72,7 +72,7 @@ impl Pager {
         if Some(path.metadata()?.modified()?) != self.modified {
             return Err(io::Error::other("File changed on disk"));
         }
-        let bytes = encoding::encode(&String::from_utf16_lossy(&h.text), "UTF-8", newline);
+        let bytes = encoding::encode_utf16(&h.text, "UTF-8", newline);
         large::replace_page(path, self.size, self.offset, &self.original, &bytes)?;
         let end = self.end();
         let next = self.offset + bytes.len() as u64;
@@ -139,6 +139,29 @@ unsafe extern "C" fn pager_restore(p: &mut Pager, data: *const c_char) -> bool {
 }
 #[unsafe(no_mangle)]
 extern "C" fn pager_origin(p: &Pager, h: &History, pos: usize) -> u64 {
-    let prefix = String::from_utf16_lossy(&h.text[..pos.min(h.text.len())]);
-    p.offset + encoding::encode(&prefix, "UTF-8", p.newline.unwrap_or("LF")).len() as u64
+    let prefix = &h.text[..pos.min(h.text.len())];
+    p.offset + encoding::utf8_len_utf16(prefix, p.newline.unwrap_or("LF")) as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paged_save_and_search_origin_preserve_utf8_offsets() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("document");
+        std::fs::write(&path, "😀\r\n日本語\r\n".as_bytes()).unwrap();
+        let mut pager = Pager::default();
+        let mut history = History::new();
+        pager.load(&path, 0, &history).unwrap();
+        history.text = "😀\n日本語\n".encode_utf16().collect();
+        assert_eq!(pager_origin(&pager, &history, 2), 4);
+        assert_eq!(pager_origin(&pager, &history, 3), 6);
+        assert_eq!(pager_origin(&pager, &history, history.text.len()), 17);
+        history.text = "😀\n新\n".encode_utf16().collect();
+        pager.save(&path, &history).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), "😀\r\n新\r\n".as_bytes());
+        assert_eq!(pager_origin(&pager, &history, history.text.len()), 11);
+    }
 }
