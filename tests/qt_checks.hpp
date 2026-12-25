@@ -992,6 +992,25 @@ public:
             const int visible=e.highlightViewportStart();
             const auto *bar=wrapped?e.verticalScrollBar():e.horizontalScrollBar();
             if(bar->value()<=0||visible<32768||visible>=text.size()||e.document()->findBlock(visible).position()!=0||text.at(visible).isLowSurrogate()){fprintf(stderr,"LONG_LINE wrong native viewport wrapped=%d scroll=%d visible=%d\n",wrapped,bar->value(),visible);return false;}
+            if(!wrapped){
+                // Explicitly invalidate the actual visible Qt layout, just
+                // as an accepted syntax result does, then hit it before
+                // the event loop has had a chance to repaint/rebuild lines.
+                auto *layout=e.document()->firstBlock().layout();
+                const auto original=layout->formats();
+                auto changed=original;
+                QTextCharFormat probe;probe.setForeground(QColor(31,112,217));
+                changed.append({far,1,probe});layout->setFormats(changed);
+                const int invalidated=layout->lineCount();
+                const int hit=e.highlightViewportStart();
+                if(hit<32768||hit>=text.size()||text.at(hit).isLowSurrogate()||layout->lineCount()<=0){
+                    fprintf(stderr,"LONG_LINE lazy relayout failed before=%d hit=%d after=%d\n",invalidated,hit,layout->lineCount());return false;
+                }
+                layout->setFormats(original);
+                const int restored=e.highlightViewportStart();
+                if(restored<32768||restored>=text.size()||text.at(restored).isLowSurrogate())return false;
+                fprintf(stderr,"LONG_LINE_LAZY_LAYOUT PASS before=%d hit=%d restored=%d after=%d\n",invalidated,hit,restored,layout->lineCount());
+            }
             e.highlight->waitForHighlight();QApplication::processEvents();
             if(!e.highlight->revisionStyled()||!colorAt(e,far).isValid()){fprintf(stderr,"LONG_LINE far syntax missing wrapped=%d far=%d visible=%d\n",wrapped,far,visible);return false;}
             e.highlight->path="synthetic.ini";e.highlight->refresh();e.highlight->waitForHighlight();

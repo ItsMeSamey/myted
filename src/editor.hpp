@@ -579,10 +579,15 @@ public:
         // the block start even when horizontal scrolling is far inside it.
         if(block.length()<=16384||!highlight->viewportWindowed()||
            !viewport()->isVisible()||viewport()->width()<=0||viewport()->height()<=0)return block.position();
+        // QTextLayout::setFormats invalidates its visual lines. Query the
+        // actual visible block's geometry first: QPlainTextEdit lazily
+        // restores that block's layout, including a far horizontal offset.
+        // Checking lineCount before this would return 0 after a syntax pass.
+        const auto geometry=blockBoundingGeometry(block);
+        const auto origin=geometry.translated(contentOffset()).topLeft();
         auto *layout=block.layout();
         if(!layout||layout->lineCount()<=0)return block.position();
         const auto clip=clippedRows();
-        const auto origin=blockBoundingGeometry(block).translated(contentOffset()).topLeft();
         const qreal y=qBound(0,clip.first,viewport()->height()-1)-origin.y();
         const qreal x=1-origin.x();
         if(!qIsFinite(x)||!qIsFinite(y))return block.position();
