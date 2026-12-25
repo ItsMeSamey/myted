@@ -46,6 +46,7 @@ class Editor : public QPlainTextEdit {
     QWidget *gutter;
     QTimer caretHold;
     bool retired_=false, visualExposed_=false, highlightViewportQueued_=false;
+    bool extraOrdered_=true, extraContainsSelection_=false;
     QPointer<QAbstractItemView> completionPopup;
     QPointer<QLineEdit> renameField;
     QPointer<QMenu> renameMenu, contextMenu;
@@ -272,11 +273,14 @@ protected:
         QPainter p(viewport());
         p.setPen(palette().color(QPalette::Highlight));
         auto [lo, hi] = visibleRange();
-        for (auto c : std::as_const(extra))
+        const auto [first,last]=visibleExtraSpan(lo,hi);
+        for(qsizetype i=first;i<last;++i){
+            const auto c=extra.at(i);
             if (!c.hasSelection() && c.pos >= lo && c.pos <= hi) {
                 auto r = cursorRect(cursor(c));
                 p.drawLine(r.topLeft(), r.bottomLeft());
             }
+        }
     }
 
 public:
@@ -439,6 +443,26 @@ public:
     }
 
     QList<Selection> extra;
+    // Selection order includes the active/drag order, so never sort or copy it.
+    // Search matches and many edit plans already have monotonic endpoints.
+    // Validate only when that list changes; edits map endpoints monotonically.
+    void refreshExtraOrder(){
+        extraOrdered_=true;extraContainsSelection_=false;
+        int low=std::numeric_limits<int>::min(),high=low;
+        for(const auto &c:std::as_const(extra)){
+            const int a=qMin(c.anchor,c.pos),b=qMax(c.anchor,c.pos);
+            extraOrdered_&=a>=low&&b>=high;
+            extraContainsSelection_|=a!=b;
+            low=a;high=b;
+        }
+    }
+    QPair<qsizetype,qsizetype> visibleExtraSpan(int lo,int hi)const{
+        if(!extraOrdered_)return {0,extra.size()};
+        const auto begin=extra.cbegin(),end=extra.cend();
+        const auto first=std::lower_bound(begin,end,lo,[](const Selection &c,int p){return qMax(c.anchor,c.pos)<p;});
+        const auto last=std::upper_bound(first,end,hi,[](int p,const Selection &c){return p<qMin(c.anchor,c.pos);});
+        return {first-begin,last-begin};
+    }
     QTextCursor cursor(Selection s) const {
         QTextCursor c(document());
         c.setPosition(s.anchor);
@@ -639,21 +663,29 @@ public:
     }
     std::function<void()> cursorCountChanged;
     qsizetype lastCount = 0;
-    void paintCursors(bool repaint=true) {
+    void paintCursors(bool repaint=true,bool orderChanged=true) {
+        if(repaint&&orderChanged)refreshExtraOrder();
         if(lastCount!=extra.size()){lastCount=extra.size();if(cursorCountChanged)cursorCountChanged();}
         // Caret-only multicursors do not need selection allocation on a scroll.
         // Rebuild Qt selections only if the visible selected anchors changed;
         // Qt already scrolls existing pixels and paints exposed strips.
-        const auto previous=extraSelections();const bool any=std::any_of(extra.begin(),extra.end(),[](auto c){return c.hasSelection();});
-        if(any){auto [lo,hi]=visibleRange();qsizetype n=0;bool changed=false;
+        const auto previous=extraSelections();
+        // Monotonic edits can collapse a selection to a caret, never turn a
+        // caret into a selection. A cached true is thus only conservative.
+        if(extraContainsSelection_&&!extra.isEmpty()){
+            const auto [lo,hi]=visibleRange();
+            const auto [first,last]=visibleExtraSpan(lo,hi);
+            qsizetype n=0;bool changed=false;
             auto visible=[&](auto c){return c.hasSelection()&&qMax(c.anchor,c.pos)>=lo&&qMin(c.anchor,c.pos)<=hi;};
-            for(auto c:std::as_const(extra))if(visible(c)){
+            for(qsizetype i=first;i<last;++i){const auto c=extra.at(i);if(!visible(c))continue;
                 if(n>=previous.size()||previous[n].cursor.anchor()!=c.anchor||previous[n].cursor.position()!=c.pos||previous[n].format.background()!=palette().highlight())changed=true;
                 ++n;
             }
             if(changed||n!=previous.size()){
                 QList<QTextEdit::ExtraSelection> selections;selections.reserve(n);QTextCharFormat format;format.setBackground(palette().highlight());
-                for(auto c:std::as_const(extra))if(visible(c)){QTextEdit::ExtraSelection s;s.cursor=cursor(c);s.format=format;selections.append(s);}
+                for(qsizetype i=first;i<last;++i){const auto c=extra.at(i);if(!visible(c))continue;
+                    QTextEdit::ExtraSelection s;s.cursor=cursor(c);s.format=format;selections.append(s);
+                }
                 setExtraSelections(selections);
             }
         }else if(!previous.isEmpty())setExtraSelections({});
@@ -682,8 +714,10 @@ public:
             return;
         auto first = all.takeFirst();
         extra = std::move(all);
+        // setTextCursor may synchronously scroll before paintCursors().
+        refreshExtraOrder();
         setTextCursor(cursor(first));
-        paintCursors();
+        paintCursors(true,false);
     }
     void undo() { jumpHistory(-2); }
     void redo() { jumpHistory(-3); }
@@ -802,6 +836,9 @@ public:
             }
             c.endEditBlock();
         }
+        // An in-progress edit plan may scroll while its primary cursor is
+        // being applied. Use the order-independent path until complete.
+        extraOrdered_=false;
         extra.reserve(plan.count - 1);
         for (size_t i = 0; i < plan.count; ++i) {
             const auto &edit = plan.edits[i];

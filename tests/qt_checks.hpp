@@ -816,6 +816,47 @@ public:
         fprintf(stderr,"Native theme/context history and hidden/exposure-gated visual work PASS\n");
         return true;
     }
+    bool multicursorProjectionSmoke() {
+        Editor e;e.resize(640,180);e.highlight->overrideLanguage="Plain Text";
+        constexpr int count=50000;
+        e.setPlainText(QStringLiteral("word x\n").repeated(count));e.show();QApplication::processEvents();
+        QList<Selection> ranges;ranges.reserve(count);
+        for(int i=0;i<count;++i){const int pos=i*7;ranges.append({pos,pos+(i%2?3:0)});}
+        // Exercise production selection mutation, including a primary caret
+        // and its synchronous viewport signals.
+        e.selectMatches(std::move(ranges));QApplication::processEvents();
+        auto parity=[&]{
+            const auto [lo,hi]=e.visibleRange();const auto actual=e.extraSelections();
+            qsizetype seen=0;
+            for(const auto &c:std::as_const(e.extra))
+                if(c.hasSelection()&&qMax(c.anchor,c.pos)>=lo&&qMin(c.anchor,c.pos)<=hi){
+                    if(seen>=actual.size()||actual[seen].cursor.anchor()!=c.anchor||actual[seen].cursor.position()!=c.pos)return false;
+                    ++seen;
+                }
+            return actual.size()==seen;
+        };
+        for(int target:{0,count/2,count-20}){
+            e.verticalScrollBar()->setValue(target);QApplication::processEvents();
+            const auto [lo,hi]=e.visibleRange();const auto [first,last]=e.visibleExtraSpan(lo,hi);
+            if(last-first>64||first<0||last>e.extra.size()||!parity())return false;
+        }
+        // Inserting before all ranges maps their endpoints monotonically;
+        // scrolling should still use the bounded span without revalidation.
+        QTextCursor edit(e.document());edit.setPosition(0);edit.insertText("z");
+        e.verticalScrollBar()->setValue(count/2);QApplication::processEvents();
+        auto [lo,hi]=e.visibleRange();
+        auto [first,last]=e.visibleExtraSpan(lo,hi);
+        if(last-first>64||!parity())return false;
+        // Reversed, overlapping, unsorted ranges must retain their original
+        // presentation order; do not reorder primary/drag semantics.
+        const int pos=lo+1;
+        const auto primary=e.textCursor();
+        e.extra={{pos+3,pos},{pos+1,pos+4},{0,2},{pos+6,pos+6}};
+        e.paintCursors();
+        if(e.visibleExtraSpan(lo,hi)!=QPair<qsizetype,qsizetype>{0,e.extra.size()}||!parity()||e.textCursor()!=primary)return false;
+        fprintf(stderr,"MULTICURSOR_PROJECTION PASS 50000 ranges, bounded visible span, edit mapping and arbitrary ordering parity\n");
+        return true;
+    }
     bool pixelScrollSmoke() {
         show();add({},QString("a sample line with emoji 👨‍👩‍👧‍👦 and wrapped words ").repeated(10)+"\n"+QString("second physical paragraph\n").repeated(300),"pixel scroll");
         auto *e=current().editor;e->highlight->overrideLanguage="Plain Text";resize(620,460);QApplication::processEvents();
@@ -2457,6 +2498,7 @@ static std::optional<int> runWindowChecks(QApplication &app) {
     if(qEnvironmentVariableIsSet("MYTED_THEME_REGIONS_SMOKE"))return QtChecks().themeRegionsSmoke()?0:152;
     if(qEnvironmentVariableIsSet("MYTED_THEME_VISIBILITY_SMOKE"))return QtChecks().themeVisibilitySmoke()?0:152;
     if(qEnvironmentVariableIsSet("MYTED_PIXEL_SCROLL_SMOKE"))return QtChecks().pixelScrollSmoke()?0:151;
+    if(qEnvironmentVariableIsSet("MYTED_MULTICURSOR_PROJECTION_SMOKE"))return QtChecks().multicursorProjectionSmoke()?0:162;
     if(qEnvironmentVariableIsSet("MYTED_GRAPH_TOPOLOGY_PERF"))return QtChecks().graphTopologyPerf()?0:150;
     if(qEnvironmentVariableIsSet("MYTED_ROOT_SEED_SMOKE"))return QtChecks().rootSeedSmoke()?0:156;
     if(qEnvironmentVariableIsSet("MYTED_HISTORY_PERF_SMOKE"))return QtChecks().historyPerfSmoke()?0:142;
