@@ -2465,6 +2465,18 @@ static bool checkpointExtraPerf() {
     return true;
 }
 static std::optional<int> runWindowChecks(QApplication &app) {
+    if(qEnvironmentVariableIsSet("MYTED_LAUNCHER_ASSET_SMOKE")){
+        QFile embedded(":/myted.svg"),installed(qEnvironmentVariable("MYTED_LAUNCHER_ASSET_SMOKE"));
+        if(!embedded.open(QIODevice::ReadOnly)||!installed.open(QIODevice::ReadOnly))return 163;
+        const auto svg=embedded.readAll();
+        if(svg.isEmpty()||svg!=installed.readAll())return 163;
+        for(int size:{16,32,64}){
+            const auto pixmap=app.windowIcon().pixmap(size,size);
+            if(pixmap.isNull()||pixmap.toImage().pixelColor(pixmap.width()/2,pixmap.height()/2).alpha()==0)return 163;
+        }
+        fprintf(stderr,"LAUNCHER_ASSET PASS packaged SVG equals embedded resource, window icon rendered at 16/32/64 pix\n");
+        return 0;
+    }
     if(qEnvironmentVariableIsSet("MYTED_MENU_NAVIGATION_SMOKE"))return QtChecks().menuNavigationSmoke()?0:156;
     if(qEnvironmentVariableIsSet("MYTED_LAYOUT_EDGE_SMOKE"))return QtChecks().layoutEdgeSmoke()?0:154;
     if(qEnvironmentVariableIsSet("MYTED_SLIM_STYLE_SMOKE"))return QtChecks().slimStyleSmoke()?0:155;

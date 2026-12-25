@@ -3,7 +3,7 @@ pkgname=itsmesamey.myted
 # The old unnamespaced package owns the same executable paths.
 conflicts=('myted')
 pkgver=0.1.0
-pkgrel=32
+pkgrel=33
 pkgdesc='Compact native text editor with branching history and large-file support'
 arch=('x86_64')
 url='https://github.com/ItsMeSamey/myted'
@@ -56,6 +56,8 @@ check() {
     QT_QPA_PLATFORM=offscreen XDG_STATE_HOME="$state" MYTED_HISTORY_PERF_SMOKE=1 "$srcdir/target/release/myted"
     QT_QPA_PLATFORM=offscreen XDG_STATE_HOME="$state" MYTED_GRAPH_TOPOLOGY_PERF=1 "$srcdir/target/release/myted"
     QT_QPA_PLATFORM=offscreen XDG_STATE_HOME="$state" MYTED_PIXEL_SCROLL_SMOKE=1 "$srcdir/target/release/myted"
+    QT_QPA_PLATFORM=offscreen XDG_STATE_HOME="$state" MYTED_MULTICURSOR_PROJECTION_SMOKE=1 "$srcdir/target/release/myted"
+    QT_QPA_PLATFORM=offscreen XDG_STATE_HOME="$state" MYTED_LAUNCHER_ASSET_SMOKE="$startdir/packaging/myted.svg" "$srcdir/target/release/myted"
     QT_QPA_PLATFORM=offscreen QT_STYLE_OVERRIDE=breeze XDG_STATE_HOME="$state" MYTED_THEME_VISIBILITY_SMOKE=1 "$srcdir/target/release/myted"
     QT_QPA_PLATFORM=offscreen QT_STYLE_OVERRIDE=breeze XDG_STATE_HOME="$state" MYTED_MENU_NAVIGATION_SMOKE=1 "$srcdir/target/release/myted"
     QT_QPA_PLATFORM=offscreen XDG_STATE_HOME="$state" MYTED_SECONDARY_DIALOG_SMOKE=1 "$srcdir/target/release/myted"
