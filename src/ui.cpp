@@ -1565,6 +1565,9 @@ protected:
             e->ignore();
     }
 };
+static QIcon launcherIcon() {
+    return QIcon::fromTheme("myted", QIcon(":/myted.svg"));
+}
 #include "../tests/qt_checks.hpp"
 #include "../tests/live_highlight.hpp"
 static void initIconResource() {
@@ -1579,7 +1582,7 @@ extern "C" int run_ui(int argc, char **argv) {
     QFontDatabase::setApplicationEmojiFontFamilies({"Noto Color Emoji"});
     app.setDesktopFileName("myted");
     initIconResource();
-    app.setWindowIcon(QIcon(":/myted.svg"));
+    app.setWindowIcon(launcherIcon());
     if (qEnvironmentVariableIsSet("MYTED_SMOKE"))
         return smoke();
     if (qEnvironmentVariableIsSet("MYTED_BENCH"))

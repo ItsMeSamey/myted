@@ -2470,11 +2470,45 @@ static std::optional<int> runWindowChecks(QApplication &app) {
         if(!embedded.open(QIODevice::ReadOnly)||!installed.open(QIODevice::ReadOnly))return 163;
         const auto svg=embedded.readAll();
         if(svg.isEmpty()||svg!=installed.readAll())return 163;
-        for(int size:{16,32,64}){
-            const auto pixmap=app.windowIcon().pixmap(size,size);
-            if(pixmap.isNull()||pixmap.toImage().pixelColor(pixmap.width()/2,pixmap.height()/2).alpha()==0)return 163;
-        }
-        fprintf(stderr,"LAUNCHER_ASSET PASS packaged SVG equals embedded resource, window icon rendered at 16/32/64 pix\n");
+        if(app.windowIcon().isNull())return 163;
+        const QIcon packaged(installed.fileName()),fallback(":/myted.svg");
+        auto rendersLike=[&](const QIcon &icon,const QIcon &expected){
+            if(icon.isNull()||expected.isNull())return false;
+            for(int size:{16,32,64}){
+                const auto actual=icon.pixmap(size,size).toImage();
+                const auto wanted=expected.pixmap(size,size).toImage();
+                if(actual.isNull()||wanted.isNull()||actual!=wanted||
+                   actual.pixelColor(actual.width()/2,actual.height()/2).alpha()==0)return false;
+            }
+            return true;
+        };
+        if(!rendersLike(fallback,packaged))return 163;
+
+        // Exercise the same startup resolver in an isolated icon search root,
+        // never depend on an older globally installed icon or user's override.
+        QTemporaryDir theme;
+        if(!theme.isValid())return 163;
+        QIcon::setThemeSearchPaths({theme.path()});
+        QIcon::setFallbackSearchPaths({});
+        QIcon::setFallbackThemeName(QString());
+        QIcon::setThemeName("myted-test-empty");
+        if(QIcon::hasThemeIcon("myted"))return 163;
+        app.setWindowIcon(launcherIcon());
+        if(!rendersLike(app.windowIcon(),fallback))return 163;
+        QDir root(theme.path());
+        if(!root.mkpath("hicolor/scalable/apps"))return 163;
+        QFile index(root.filePath("hicolor/index.theme"));
+        const QByteArray metadata("[Icon Theme]\nName=Hicolor\nDirectories=scalable/apps\n"
+                                  "[scalable/apps]\nSize=64\nType=Scalable\nMinSize=16\nMaxSize=64\n"
+                                  "Context=Applications\n");
+        if(!index.open(QIODevice::WriteOnly)||index.write(metadata)!=metadata.size())return 163;
+        index.close();
+        if(!QFile::copy(installed.fileName(),root.filePath("hicolor/scalable/apps/myted.svg")))return 163;
+        QIcon::setThemeName("hicolor");
+        if(!QIcon::hasThemeIcon("myted"))return 163;
+        app.setWindowIcon(launcherIcon());
+        if(app.windowIcon().name()!="myted"||!rendersLike(app.windowIcon(),packaged))return 163;
+        fprintf(stderr,"LAUNCHER_ASSET PASS packaged SVG equals embedded fallback, both theme and fallback rendered at 16/32/64 pix\n");
         return 0;
     }
     if(qEnvironmentVariableIsSet("MYTED_MENU_NAVIGATION_SMOKE"))return QtChecks().menuNavigationSmoke()?0:156;
