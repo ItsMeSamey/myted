@@ -106,6 +106,31 @@ static int liveHighlightSmoke() {
         // benchmark reports the actual count and latency distribution.
         if(!compareOnly&&(styled<count*3/4||painted<count*3/4))return 204;
         if(large){
+            // Test logical range tracking after (not before) the cadence
+            // gate, so the timed burst retains its original warm-up and
+            // per-keystroke acceptance threshold.
+            const auto original=e.highlight->ordinarySnapshotBounds();
+            auto tailText=[&](QPair<int,int> bounds){
+                QTextCursor tail(e.document());
+                tail.setPosition(qMax(bounds.first,bounds.second-64));
+                tail.setPosition(bounds.second,QTextCursor::KeepAnchor);
+                return tail.selectedText();
+            };
+            if(original.first<0||original.second-original.first>32768||original.second<=digit)return 215;
+            const auto originalTail=tailText(original);
+            QKeyEvent logicalInsert(QEvent::KeyPress,Qt::Key_Slash,Qt::NoModifier,"/");
+            QApplication::sendEvent(&e,&logicalInsert);
+            e.highlight->waitForHighlight();
+            const auto shifted=e.highlight->ordinarySnapshotBounds();
+            if(shifted.first!=original.first||shifted.second!=original.second+1||
+               shifted.second-shifted.first>32768||tailText(shifted)!=originalTail)return 216;
+            QKeyEvent logicalDelete(QEvent::KeyPress,Qt::Key_Backspace,Qt::NoModifier);
+            QApplication::sendEvent(&e,&logicalDelete);
+            e.highlight->waitForHighlight();
+            const auto restored=e.highlight->ordinarySnapshotBounds();
+            if(restored!=original||tailText(restored)!=originalTail||
+               !e.highlight->revisionStyled()||colorAt(e,digit)!=expected)return 217;
+            fprintf(stderr,"LIVE_SYNTAX_LOGICAL_END PASS stable trailing bytes on insert/delete, bounded UTF16\n");
             // Jump outside the previous context while an edit is queued.
             // The new viewport must receive its own current capture ranges.
             const auto far=e.document()->findBlockByNumber(54000);

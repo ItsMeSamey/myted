@@ -108,6 +108,35 @@ class Highlight : public QObject {
         queueRefresh();
     }
     int requestedStart = 0, runningStart = 0, coveredStart = -1, coveredEnd = -1;
+    // Ordinary ranged highlighting keeps the same logical suffix across
+    // local edits. A fixed absolute 32K end discards one trailing character
+    // per insertion, defeating the Rust parser's exact suffix convergence.
+    // Start at 28K with edit headroom; never admit more than 32K UTF-16 units.
+    struct OrdinaryWindow{
+        int start=-1,end=-1;
+        static constexpr int initial=28*1024,limit=32*1024;
+        void clear(){start=end=-1;}
+        bool valid(int expectedStart,int units)const{
+            return start>=0&&start==expectedStart&&end>start&&end<=units&&
+                end-start<=limit&&end-start>=qMin(16*1024,units-start);
+        }
+        void edit(int pos,int removed,int added,int units){
+            if(start<0)return;
+            const qint64 oldUnits=qint64(units)+removed-added;
+            const qint64 last=qint64(pos)+removed,delta=qint64(added)-removed;
+            if(pos<0||removed<0||added<0||removed>16384||added>16384||
+               pos>units||added>units-pos||oldUnits<0||end>oldUnits||last>oldUnits){clear();return;}
+            qint64 nextStart=start,nextEnd=end;
+            if(last<=start&&pos<start){nextStart+=delta;nextEnd+=delta;}
+            else if(pos>=end)return;
+            else if(pos>start&&last<=end)nextEnd+=delta;
+            else {clear();return;} // edit intersects a window boundary
+            if(nextStart<0||nextEnd<=nextStart||nextEnd>units||nextEnd-nextStart>limit){
+                clear();return;
+            }
+            start=int(nextStart);end=int(nextEnd);
+        }
+    } ordinaryWindow;
     int nextBlock = 0;
     std::array<QPair<int,int>,2> remaining{};
     int remainingCount=0, sliceEnd=-1;
@@ -226,6 +255,7 @@ public:
     int multiViewportUnits()const{
         int units=0;for(const auto &w:coveredMulti)units+=w.second-w.first;return units;
     }
+    QPair<int,int> ordinarySnapshotBounds()const{return {ordinaryWindow.start,ordinaryWindow.end};}
     void setPresented(bool show){
         if(presented==show)return;
         presented=show;
@@ -274,6 +304,7 @@ public:
         cancelJob();timer.stop();formatting.stop();
         remainingCount=0;sliceEnd=-1;
         requestedMulti.clear();coveredMulti.clear();formatMulti.clear();formatMultiIndex=0;
+        ordinaryWindow.clear();
         doc = d;
         requestedStart = 0;
         coveredStart = coveredEnd = -1;
@@ -294,6 +325,7 @@ public:
                 // splice. QTextDocument sometimes includes its final sentinel
                 // in bulk changes; reject those and resnapshot safely.
                 const int units=doc->characterCount()-1;
+                ordinaryWindow.edit(pos,removed,added,units);
                 if(mirrorValid&&!windowed()&&pos>=0&&removed>=0&&added>=0
                    &&pos<=mirroredUnits&&removed<=mirroredUnits-pos
                    &&pos<=units&&added<=units-pos
@@ -323,7 +355,7 @@ public:
         if (!document() || !windowed())
             return;
         if(!requestedMulti.empty()){
-            requestedMulti.clear();
+            requestedMulti.clear();ordinaryWindow.clear();
             requestedStart=qMax(0,position-8192);
             cancelJob();invalidate();return;
         }
@@ -333,6 +365,7 @@ public:
         if (position >= requestedStart && qint64(position) < qint64(requestedStart)+16384 && (timer.isActive()||deferredRefresh||pending))
             return;
         requestedStart = qMax(0, position - 8192);
+        ordinaryWindow.clear();
         cancelJob();
         invalidate();
     }
@@ -343,6 +376,7 @@ public:
         if(windows.empty()){viewportAt(positions[0]);return;}
         if(windows==requestedMulti)return;
         requestedMulti=std::move(windows);
+        ordinaryWindow.clear();
         requestedStart=qMax(0,positions[0]-8192);
         cancelJob();invalidate();
     }
@@ -433,15 +467,31 @@ private:
         const bool delta=!ranged&&mirrorValid;
         if(ranged){
             forgetMirror();
-            auto block = document()->findBlock(qBound(0, requestedStart, document()->characterCount() - 1));
+            const int units=document()->characterCount()-1;
+            auto block = document()->findBlock(qBound(0, requestedStart, units));
             runningStart = block.position();
             // Use a bounded window with leading context, even for very long lines.
             if (requestedStart - runningStart > 8192)
-                runningStart = qMin(requestedStart, document()->characterCount() - 1);
+                runningStart = qMin(requestedStart, units);
+            int end=int(qMin<qint64>(units,qint64(runningStart)+32768));
+            const bool ordinary=block.isValid()&&block.length()<=16384;
+            if(ordinary){
+                if(!ordinaryWindow.valid(runningStart,units)){
+                    int logicalEnd=int(qMin<qint64>(units,qint64(runningStart)+OrdinaryWindow::initial));
+                    // Complete trailing lines preserve a useful parse state.
+                    // Don't shorten the context drastically for a long row.
+                    if(logicalEnd<units){
+                        const auto tail=document()->findBlock(logicalEnd);
+                        if(tail.isValid()&&tail.position()>=runningStart+16*1024)
+                            logicalEnd=tail.position();
+                    }
+                    ordinaryWindow={runningStart,logicalEnd};
+                }
+                end=ordinaryWindow.end;
+            }else ordinaryWindow.clear();
             QTextCursor c(document());
             c.setPosition(runningStart);
-            c.setPosition(int(qMin<qint64>(document()->characterCount() - 1, qint64(runningStart) + 32768)),
-                          QTextCursor::KeepAnchor);
+            c.setPosition(end,QTextCursor::KeepAnchor);
             text = c.selectedText().replace(QChar::ParagraphSeparator, '\n');
             if (!text.isEmpty() && text.front().isLowSurrogate()) {
                 text.remove(0, 1);
@@ -450,7 +500,9 @@ private:
             if (!text.isEmpty() && text.back().isHighSurrogate())
                 text.chop(1);
             length=text.size();
+            if(ordinary)ordinaryWindow={runningStart,runningStart+length};
         }else{
+            ordinaryWindow.clear();
             length=doc->characterCount()-1;
             if(delta)changes.swap(edits);
             else text=document()->toPlainText();

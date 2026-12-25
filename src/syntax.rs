@@ -1202,6 +1202,33 @@ mod tests {
         assert_eq!(slot.as_ref().unwrap().text, edited);
         assert_eq!(run(&mut slot, &multiline), actual);
         assert!(slot.as_ref().unwrap().checkpoints.len() <= LEX_CHECKPOINTS);
+
+        // A bounded viewport must follow its logical end on local edits.
+        // An absolute fixed end drops the last character after insertion,
+        // destroying common-suffix detection even though the rest is exact.
+        let end = source.match_indices("line").nth(900).unwrap().0;
+        let at = source.match_indices("123").nth(250).unwrap().0;
+        let initial_window = &source[..end];
+        let mut inserted = source.clone();
+        inserted.insert(at, '4');
+        let fixed_window = &inserted[..inserted.floor_char_boundary(end)];
+        let tracked_window = &inserted[..end + 1];
+        let common_suffix = |a: &str, b: &str| {
+            a.as_bytes().iter().rev().zip(b.as_bytes().iter().rev())
+                .take_while(|(a,b)| a==b).count()
+        };
+        assert_eq!(common_suffix(initial_window, fixed_window), 0);
+        assert_eq!(common_suffix(initial_window, tracked_window), end-at);
+        let mut tracked_cache = None;
+        let original = run(&mut tracked_cache, initial_window);
+        for _ in 0..4 {
+            fresh = None;
+            let changed = run(&mut tracked_cache, tracked_window);
+            assert_eq!(changed, run(&mut fresh, tracked_window));
+            assert!(tracked_cache.as_ref().unwrap().parsed_lines < 80);
+            assert_eq!(run(&mut tracked_cache, initial_window), original);
+            assert!(tracked_cache.as_ref().unwrap().parsed_lines < 80);
+        }
     }
     #[test]
     fn cancelled_batch_keeps_coherent_incremental_state() {
