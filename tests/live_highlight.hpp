@@ -130,7 +130,41 @@ static int liveHighlightSmoke() {
             const auto restored=e.highlight->ordinarySnapshotBounds();
             if(restored!=original||tailText(restored)!=originalTail||
                !e.highlight->revisionStyled()||colorAt(e,digit)!=expected)return 217;
-            fprintf(stderr,"LIVE_SYNTAX_LOGICAL_END PASS stable trailing bytes on insert/delete, bounded UTF16\n");
+            if(!Highlight::verifyOrdinaryWindowBoundary())return 218;
+            {
+                // Actual native scrollbar anchor at 16K after an 8K
+                // block-start snap. The next long row starts at the anchor,
+                // so blindly aligning the tail there would omit the viewport.
+                Editor boundary;boundary.resize(420,90);
+                boundary.setLineWrapMode(QPlainTextEdit::NoWrap);
+                boundary.highlight->path="geometry.log";
+                boundary.setPlainText(QString(8192,'a')+'\n'+QString(8190,'b')+'\n'+
+                    QString(16000,'c')+'\n'+QString(16000,'d')+'\n'+QString(16000,'e')+
+                    QStringLiteral("\nshort row").repeated(1000));
+                boundary.show();QApplication::processEvents();
+                boundary.highlight->setPresented(true);
+                QTextCursor active(boundary.document());active.setPosition(16384);
+                boundary.setTextCursor(active);boundary.ensureCursorVisible();
+                boundary.verticalScrollBar()->setValue(2);
+                QApplication::processEvents();QApplication::processEvents();
+                const int anchor=boundary.highlightViewportStart();
+                if(anchor!=16384)return 219;
+                boundary.highlight->waitForHighlight();
+                auto bounds=boundary.highlight->ordinarySnapshotBounds();
+                if(bounds.first!=0||bounds.second<=anchor+8192||
+                   bounds.second-bounds.first>32768)return 220;
+                boundary.highlight->viewportAt(anchor);
+                if(!boundary.highlight->revisionStyled()||boundary.highlight->visualTimerActive())return 221;
+                QTextCursor remove(boundary.document());remove.setPosition(20000);
+                remove.setPosition(25000,QTextCursor::KeepAnchor);remove.removeSelectedText();
+                boundary.highlight->waitForHighlight();
+                bounds=boundary.highlight->ordinarySnapshotBounds();
+                if(boundary.highlightViewportStart()!=anchor||bounds.first!=0||
+                   bounds.second<=anchor+8192||bounds.second-bounds.first>32768)return 222;
+                boundary.highlight->viewportAt(anchor);
+                if(!boundary.highlight->revisionStyled()||boundary.highlight->visualTimerActive())return 223;
+            }
+            fprintf(stderr,"LIVE_SYNTAX_LOGICAL_END PASS stable trailing bytes on insert/delete, bounded UTF16 and native interior margin\n");
             // Jump outside the previous context while an edit is queued.
             // The new viewport must receive its own current capture ranges.
             const auto far=e.document()->findBlockByNumber(54000);

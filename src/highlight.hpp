@@ -116,9 +116,27 @@ class Highlight : public QObject {
         int start=-1,end=-1;
         static constexpr int initial=28*1024,limit=32*1024;
         void clear(){start=end=-1;}
-        bool valid(int expectedStart,int units)const{
+        // requestedStart is the viewport anchor minus 8192. The normal
+        // viewport reuse guard needs another 8192 beyond that anchor.
+        // Account for a block-start snap before requestedStart, not merely
+        // a minimum length measured from the earlier running start.
+        static int requiredEnd(int requested,int units){
+            return int(qMin<qint64>(units,qint64(requested)+16384+1));
+        }
+        bool valid(int expectedStart,int requested,int units)const{
             return start>=0&&start==expectedStart&&end>start&&end<=units&&
-                end-start<=limit&&end-start>=qMin(16*1024,units-start);
+                end-start<=limit&&end>=requiredEnd(requested,units);
+        }
+        static int initialEnd(QTextDocument *doc,int start,int requested,int units){
+            int end=int(qMin<qint64>(units,qint64(start)+initial));
+            if(end<units){
+                const auto tail=doc->findBlock(end);
+                // Complete a trailing line only if the aligned endpoint
+                // still contains the requested viewport and reuse margin.
+                if(tail.isValid()&&tail.position()>=requiredEnd(requested,units))
+                    end=tail.position();
+            }
+            return end;
         }
         void edit(int pos,int removed,int added,int units){
             if(start<0)return;
@@ -256,6 +274,33 @@ public:
         int units=0;for(const auto &w:coveredMulti)units+=w.second-w.first;return units;
     }
     QPair<int,int> ordinarySnapshotBounds()const{return {ordinaryWindow.start,ordinaryWindow.end};}
+    static bool verifyOrdinaryWindowBoundary(){
+        QTextDocument doc;
+        // The anchor is 16K after the snapped block start; the next block
+        // also starts there and extends across the initial 28K endpoint.
+        const int requested=8192,anchor=requested+8192;
+        doc.setPlainText(QString(8192,'a')+'\n'+QString(8190,'b')+'\n'+
+                         QString(16000,'c')+'\n'+QString(16000,'d')+'\n'+QString(16000,'e'));
+        const int start=doc.findBlock(requested).position(),units=doc.characterCount()-1;
+        if(start!=0||doc.findBlock(OrdinaryWindow::initial).position()!=anchor)return false;
+        OrdinaryWindow range{start,OrdinaryWindow::initialEnd(&doc,start,requested,units)};
+        if(!range.valid(start,requested,units)||range.end<=anchor+8192||
+           range.end-start>OrdinaryWindow::limit)return false;
+        // A deletion inside a tracked window can exhaust the reuse margin.
+        // Recenter instead of repeatedly accepting the same undersized range.
+        QTextCursor edit(&doc);edit.setPosition(20000);
+        edit.setPosition(25000,QTextCursor::KeepAnchor);edit.removeSelectedText();
+        const int smaller=doc.characterCount()-1;
+        range.edit(20000,5000,0,smaller);
+        if(range.valid(start,requested,smaller))return false;
+        range={start,OrdinaryWindow::initialEnd(&doc,start,requested,smaller)};
+        if(!range.valid(start,requested,smaller)||range.end<=anchor+8192||
+           range.end-start>OrdinaryWindow::limit)return false;
+        // At EOF no trailing margin is needed; the normal guard already
+        // admits the exact end of document.
+        OrdinaryWindow eof{0,20000};
+        return eof.valid(0,requested,20000);
+    }
     void setPresented(bool show){
         if(presented==show)return;
         presented=show;
@@ -346,6 +391,8 @@ public:
                 // foreground ranges, and identical layouts are not repainted.
                 if(pos<requestedStart)
                     requestedStart=int(qBound(qint64(0),qMax(qint64(pos),qint64(requestedStart)+added-removed),qint64(units)));
+                if(ordinaryWindow.start>=0&&!ordinaryWindow.valid(ordinaryWindow.start,requestedStart,units))
+                    ordinaryWindow.clear();
                 coveredStart=coveredEnd=-1;
                 invalidate();
             }
@@ -476,17 +523,8 @@ private:
             int end=int(qMin<qint64>(units,qint64(runningStart)+32768));
             const bool ordinary=block.isValid()&&block.length()<=16384;
             if(ordinary){
-                if(!ordinaryWindow.valid(runningStart,units)){
-                    int logicalEnd=int(qMin<qint64>(units,qint64(runningStart)+OrdinaryWindow::initial));
-                    // Complete trailing lines preserve a useful parse state.
-                    // Don't shorten the context drastically for a long row.
-                    if(logicalEnd<units){
-                        const auto tail=document()->findBlock(logicalEnd);
-                        if(tail.isValid()&&tail.position()>=runningStart+16*1024)
-                            logicalEnd=tail.position();
-                    }
-                    ordinaryWindow={runningStart,logicalEnd};
-                }
+                if(!ordinaryWindow.valid(runningStart,requestedStart,units))
+                    ordinaryWindow={runningStart,OrdinaryWindow::initialEnd(document(),runningStart,requestedStart,units)};
                 end=ordinaryWindow.end;
             }else ordinaryWindow.clear();
             QTextCursor c(document());
