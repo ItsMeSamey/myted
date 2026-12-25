@@ -965,11 +965,13 @@ protected:
         // platform-delivered momentum. Never animate it a second time.
         const bool byPixel=!pixel.isNull();
         const qreal dy=byPixel?pixel.y():qreal(angle.y())*fontMetrics().lineSpacing()*QApplication::wheelScrollLines()/120.;
-        if(pageScroll&&dy!=0&&((dy<0&&bar->value()==bar->maximum())||(dy>0&&bar->value()==bar->minimum()&&clippedRows().first==0))){
-            pageScroll(dy<0);e->accept();return;
-        }
+        // Shift+wheel owns horizontal overflow even at a mapped page's
+        // vertical boundary; do not turn that gesture into a page change.
         if(pixelScroll&&(e->modifiers()&Qt::ShiftModifier)&&horizontalScrollBar()->maximum()>0){
             auto *h=horizontalScrollBar();h->setValue(h->value()-qRound(byPixel?(pixel.x()!=0?pixel.x():pixel.y()):qreal(angle.x()!=0?angle.x():angle.y())*h->singleStep()/120.));e->accept();return;
+        }
+        if(pageScroll&&dy!=0&&((dy<0&&bar->value()==bar->maximum())||(dy>0&&bar->value()==bar->minimum()&&clippedRows().first==0))){
+            pageScroll(dy<0);e->accept();return;
         }
         if(pixelScroll&&dy!=0){
             pixelScroll(-dy);e->accept();

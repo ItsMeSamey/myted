@@ -895,6 +895,66 @@ public:
         fprintf(stderr,"Pixel scroll actual wrapped subline, platform momentum, selection/hit and scrollbar PASS; line step=%d proxy max=%d native max=%d\n",step,bar->maximum(),native->maximum());
         return true;
     }
+    bool pagedShiftWheelSmoke() {
+        // No actual mapped file: use the exact native editor/scroll host
+        // and observe the same page callback the workspace installs.
+        auto *e=new Editor;
+        EditorScrollHost host(e);
+        host.resize(540,360);
+        e->setLineWrapMode(QPlainTextEdit::NoWrap);
+        e->highlight->overrideLanguage="Plain Text";
+        e->setPlainText((QString(180,'x')+'\n').repeated(100));
+        host.show();QApplication::processEvents();
+        auto *v=e->verticalScrollBar(),*h=e->horizontalScrollBar();
+        QList<bool> pages;
+        e->pageScroll=[&](bool next){pages.append(next);};
+        auto wheel=[&](int dy,bool pixel,Qt::KeyboardModifiers mods,Qt::ScrollPhase phase){
+            QPointF pos(20,40);
+            QWheelEvent event(pos,e->viewport()->mapToGlobal(pos.toPoint()),
+                pixel?QPoint(0,dy):QPoint(),pixel?QPoint():QPoint(0,dy),
+                Qt::NoButton,mods,phase,false);
+            QApplication::sendEvent(e->viewport(),&event);QApplication::processEvents();
+        };
+        auto boundary=[&](bool bottom){
+            auto *proxy=e->displayVerticalBar();
+            proxy->setValue(bottom?proxy->maximum():proxy->minimum());
+            QApplication::processEvents();
+            return v->maximum()>v->minimum()
+                &&v->value()==(bottom?v->maximum():v->minimum())
+                &&e->clippedRows().first==0;
+        };
+        if(h->maximum()-h->minimum()<32)return false;
+        for(bool bottom:{false,true}){
+            for(bool pixel:{false,true}){
+                pages.clear();if(!boundary(bottom))return false;
+                h->setValue((h->minimum()+h->maximum())/2);
+                const int before=h->value();
+                wheel(bottom?(pixel?-8:-120):(pixel?8:120),pixel,Qt::ShiftModifier,
+                      pixel?Qt::ScrollUpdate:Qt::NoScrollPhase);
+                if(!pages.isEmpty()||!(bottom?h->value()>before:h->value()<before)
+                   ||v->value()!=(bottom?v->maximum():v->minimum()))return false;
+                const int after=h->value();
+                wheel(0,true,Qt::ShiftModifier,Qt::ScrollEnd);
+                if(!pages.isEmpty()||h->value()!=after)return false;
+                if(!boundary(bottom))return false;
+                wheel(bottom?(pixel?-8:-120):(pixel?8:120),pixel,Qt::NoModifier,
+                      pixel?Qt::ScrollMomentum:Qt::NoScrollPhase);
+                if(pages!=QList<bool>{bottom}||h->value()!=after)return false;
+            }
+        }
+        // Shift still follows the ordinary vertical fallback when no
+        // horizontal range exists; Ctrl never enters the page callback.
+        e->setPlainText(QStringLiteral("short line\n").repeated(100));
+        QApplication::processEvents();
+        if(h->maximum()!=0||!boundary(false))return false;
+        pages.clear();
+        wheel(120,false,Qt::ControlModifier,Qt::NoScrollPhase);
+        if(!pages.isEmpty()||!boundary(false))return false;
+        wheel(120,false,Qt::ShiftModifier,Qt::NoScrollPhase);
+        if(pages!=QList<bool>{false})return false;
+        fprintf(stderr,"PAGED_SHIFT_WHEEL PASS native top/bottom angle/pixel horizontal precedence, vertical and no-overflow fallback\n");
+        return true;
+    }
     bool scrollEndSmoke() {
         Editor e;
         e.resize(640, 480);
@@ -2525,6 +2585,7 @@ static std::optional<int> runWindowChecks(QApplication &app) {
         return undoSpliceVisual() ? 0 : 146;
     if (qEnvironmentVariableIsSet("MYTED_UNDO_SPLICE_PERF"))
         return undoSplicePerf() ? 0 : 145;
+    if(qEnvironmentVariableIsSet("MYTED_PAGED_SHIFT_WHEEL_SMOKE"))return QtChecks().pagedShiftWheelSmoke()?0:164;
     if (qEnvironmentVariableIsSet("MYTED_SCROLL_END_SMOKE"))
         return QtChecks().scrollEndSmoke() ? 0 : 136;
     if (qEnvironmentVariableIsSet("MYTED_SCROLL_SMOKE"))
