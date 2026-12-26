@@ -1213,7 +1213,7 @@ protected:
     }
     void dragEnterEvent(QDragEnterEvent *e) override {
         if(retired_){e->ignore();return;}
-        if(e->mimeData()->hasUrls()){
+        if(ted_file_drop::hasUriList(e->mimeData())){
             ted_file_drop::finish(*e,fileDrop&&!ted_file_drop::paths(*e,true).isEmpty());
             return;
         }
@@ -1221,7 +1221,7 @@ protected:
     }
     void dragMoveEvent(QDragMoveEvent *e) override {
         if(retired_){e->ignore();return;}
-        if(e->mimeData()->hasUrls()){
+        if(ted_file_drop::hasUriList(e->mimeData())){
             // No file stat on every pointer motion. Revalidate on drop.
             ted_file_drop::finish(*e,fileDrop&&!ted_file_drop::paths(*e,false).isEmpty());
             return;
@@ -1230,7 +1230,7 @@ protected:
     }
     void dropEvent(QDropEvent *e) override {
         if(retired_){e->ignore();return;}
-        if(e->mimeData()->hasUrls()){
+        if(ted_file_drop::hasUriList(e->mimeData())){
             const auto paths=ted_file_drop::paths(*e,true);
             // The callback may open a modal error and retire this editor.
             // Hold its own copy and do not touch the originating editor

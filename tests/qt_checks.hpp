@@ -12,7 +12,7 @@ public:
     bool fileDropCopySmoke(){
         QTemporaryDir directory;
         if(!directory.isValid())return false;
-        const auto first=directory.filePath("a file.txt"),second=directory.filePath("b.txt");
+        const auto first=directory.filePath("a file.txt"),second=directory.filePath("b\nline.txt");
         for(const auto &path:{first,second}){
             QFile file(path);if(!file.open(QIODevice::WriteOnly)||file.write("fixture\n")!=8)return false;
         }
@@ -40,6 +40,22 @@ public:
         };
         if(offer(valid,Qt::MoveAction)||drop(valid,Qt::MoveAction)||received)return false;
         if(offer(invalid,both)||offer(remote,both)||received)return false;
+        for(const auto bad:QList<QByteArray>{"file://remote/tmp/x","file://@localhost/tmp/x",
+               "file://user:pass@localhost:9/tmp/x","file://localhost:123/tmp/x",
+               "file://localhost:/tmp/x","file:///tmp/%FF","file:///tmp/%GG","file:///tmp/%00",
+               "file:///tmp/x?ignored=1","file:///tmp/x#ignored","file:relative"}){
+            QMimeData malformed;
+            malformed.setData("text/uri-list",QUrl::fromLocalFile(first).toEncoded()+"\r\n"+bad+"\r\n");
+            malformed.setText("ordinary text must not be inserted");
+            if(offer(malformed,both)||drop(malformed,both)||received||!editor.toPlainText().isEmpty())return false;
+        }
+        QMimeData localhost;
+        auto localhostUri=QUrl::fromLocalFile(first).toEncoded();
+        localhostUri.replace("file:///","file://LOCALHOST/");
+        localhost.setData("text/uri-list",localhostUri+"\r\n");
+        if(!offer(localhost,both))return false;
+        QDropEvent localhostDrop(point,both,&localhost,Qt::LeftButton,Qt::ShiftModifier);
+        if(ted_file_drop::paths(localhostDrop,true)!=QStringList{first})return false;
         if(!offer(valid,both))return false;
         QDragMoveEvent move(point,both,&valid,Qt::LeftButton,Qt::ShiftModifier);
         QApplication::sendEvent(editor.viewport(),&move);
