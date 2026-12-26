@@ -1626,6 +1626,12 @@ extern "C" int run_ui(int argc, char **argv) {
         return benchmark();
     if (qEnvironmentVariableIsSet("MYTED_LIVE_HIGHLIGHT_SMOKE"))
         return liveHighlightSmoke();
+    // Refuse the native fixture before even opening a workspace lock in
+    // an unapproved desktop. The normal application path is unchanged.
+    if(qEnvironmentVariableIsSet("MYTED_NATIVE_FILE_DROP_SMOKE")&&
+       (qEnvironmentVariable("MYTED_PRIVATE_NATIVE_DROP")!="1"||
+        !QGuiApplication::platformName().startsWith("wayland")||
+        !qEnvironmentVariableIsSet("WAYLAND_DISPLAY")||QFileInfo::exists("/home/a")))return 166;
     auto lockPath = QString::fromUtf8(take(instance_lock_path()));
     if (lockPath.isEmpty()) {
         QMessageBox::warning(nullptr, "MyTed", "Cannot access the recovery directory.");
