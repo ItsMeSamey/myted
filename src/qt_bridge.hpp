@@ -134,6 +134,7 @@ struct Selection {
 };
 extern "C" {
 void *edit_prepare(const void *, const int *, size_t, const ushort *, size_t, bool, PlanView *);
+void *edit_prepare_newline(const void *, const int *, size_t, PlanView *);
 void edit_free(void *);
 size_t cursor_unique(Selection *, size_t);
 size_t cursor_toggle(Selection *, size_t, int);

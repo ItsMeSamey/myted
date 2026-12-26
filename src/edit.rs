@@ -1,4 +1,6 @@
 //! Edit plans use Qt UTF-16 code units. The first input is the primary cursor.
+#[path = "smart_newline.rs"]
+mod smart_newline;
 #[repr(C)]
 #[derive(Clone, Copy, Default, Debug)]
 pub struct Edit {
@@ -111,6 +113,44 @@ fn prepare(source: &[u16], cursors: &[[i32; 2]], value: &[u16], paste: bool) -> 
     })
 }
 
+/// Use the same normalized, sorted, overlap-merged cursor spans as normal
+/// insertion. Each surviving span gets its own bounded insertion and caret.
+fn prepare_newline(source: &[u16], cursors: &[[i32; 2]]) -> Option<Batch> {
+    let mut edits: Vec<_> = cursors.iter().map(|&[a,b]| Edit {
+        start: a.min(b), end: a.max(b), ..Default::default()
+    }).collect();
+    let n = plan(&mut edits, source.len().try_into().ok()?, &[10], false)?;
+    edits.truncate(n);
+    let first = edits.first()?.start as usize;
+    let last = edits.last()?.end as usize;
+    let combined = n >= 32;
+    let replace_document = n > 128 && last - first > 262144;
+    let mut data = Vec::new();
+    let (mut work, mut delta) = (0usize, 0i64);
+    for edit in &mut edits {
+        let offset = data.len();
+        let (caret, scanned) = smart_newline::append(source, edit.start as usize, edit.end as usize, &mut data)?;
+        work = work.checked_add(scanned)?;
+        if work > smart_newline::MAX_BATCH_WORK || data.len() > smart_newline::MAX_BATCH_OUTPUT {
+            return prepare(source, cursors, &[10], false);
+        }
+        edit.offset = offset.try_into().ok()?;
+        edit.len = (data.len() - offset).try_into().ok()?;
+        edit.caret = (i64::from(edit.start) + delta + i64::try_from(caret).ok()?).try_into().ok()?;
+        delta += i64::from(edit.len) - i64::from(edit.end - edit.start);
+    }
+    if i64::try_from(source.len()).ok()? + delta >= i64::from(i32::MAX) {
+        return prepare(source, cursors, &[10], false);
+    }
+    if combined {
+        data = assemble(&source[first..last], &edits, &data)?;
+        if replace_document {
+            data = [&source[..first], &data[..], &source[last..]].concat();
+        }
+    }
+    Some(Batch { edits, data, replace_document, combined })
+}
+
 #[repr(C)]
 struct PlanView {
     edits: *const Edit,
@@ -136,6 +176,23 @@ unsafe extern "C" fn edit_prepare(
     let Some(batch) = prepare(&h.text, positions, value, paste) else {
         return std::ptr::null_mut();
     };
+    expose(batch, out)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn edit_prepare_newline(
+    h: &crate::history::History,
+    positions: *const [i32; 2],
+    count: usize,
+    out: &mut PlanView,
+) -> *mut Batch {
+    let positions = unsafe { std::slice::from_raw_parts(positions, count) };
+    let Some(batch) = prepare_newline(&h.text, positions) else {
+        return std::ptr::null_mut();
+    };
+    expose(batch, out)
+}
+fn expose(batch: Batch, out: &mut PlanView) -> *mut Batch {
     *out = PlanView {
         edits: batch.edits.as_ptr(),
         count: batch.edits.len(),
@@ -187,6 +244,37 @@ mod tests {
         let multi = prepare(&[10], &[[0, 0], [1, 1]], &value, true).unwrap();
         assert_eq!(multi.edits[1].offset, 2);
         assert_eq!(multi.edits[1].len, 1);
+    }
+    #[test]
+    fn smart_newline_distinct_carets_overlap_and_combined() {
+        let source: Vec<_> = "    {}\n\t[]".encode_utf16().collect();
+        let batch = prepare_newline(&source, &[[9, 9], [5, 5], [5, 5]]).unwrap();
+        assert_eq!(batch.edits.len(), 2);
+        assert_eq!(batch.edits[0].primary, 0);
+        assert_eq!(batch.edits[0].caret, 14);
+        assert_eq!(batch.edits[1].primary, 1);
+        assert_eq!(batch.edits[1].caret, 26);
+        assert_eq!(String::from_utf16(&batch.data).unwrap(), "\n        \n    \n\t\t\n\t");
+        let many = "()\n".repeat(32).encode_utf16().collect::<Vec<_>>();
+        let cursors = (0..32).map(|i| [3 * i + 1; 2]).collect::<Vec<_>>();
+        let combined = prepare_newline(&many, &cursors).unwrap();
+        assert!(combined.combined);
+        assert_eq!(combined.edits.last().unwrap().caret, 189);
+        assert_eq!(String::from_utf16(&combined.data).unwrap(), "\n\t\n)\n(".repeat(31) + "\n\t\n");
+    }
+    #[test]
+    fn smart_newline_budget_falls_back_consistently() {
+        // 1,200 carets near a giant line's tail: bounded lookback budget
+        // eventually refuses the *entire* optional smart plan, retaining
+        // normal combined literal-newline semantics for every caret.
+        let mut source = vec![u16::from(b'x'); 6000];
+        source[0..3].copy_from_slice(&[40,41,10]);
+        let cursors: Vec<_> = std::iter::once([1,1]).chain((4800..6000).map(|p| [p,p])).collect();
+        let smart = prepare_newline(&source, &cursors).unwrap();
+        let plain = prepare(&source, &cursors, &[10], false).unwrap();
+        assert_eq!(smart.data, plain.data);
+        assert_eq!(smart.edits.iter().map(|e| e.caret).collect::<Vec<_>>(),
+                   plain.edits.iter().map(|e| e.caret).collect::<Vec<_>>());
     }
     #[test]
     fn invalid_edits_are_rejected() {
