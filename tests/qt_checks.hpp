@@ -133,6 +133,43 @@ public:
         fprintf(stderr,"SMART_RETURN PASS keypad, indent, distinct cursors, selection, undo/redo, literal paste, read-only\n");
         return true;
     }
+    bool repeatedSelectionSmoke() {
+        Editor e;e.resize(600,240);e.highlight->overrideLanguage="Plain Text";
+        e.show();QApplication::processEvents();
+        auto reset=[&](const QString &text,QList<Selection> ranges){
+            e.setPlainText(text);e.selectMatches(std::move(ranges));
+        };
+        auto chord=[&](int key){
+            QKeyEvent event(QEvent::KeyPress,key,Qt::ControlModifier);
+            QApplication::sendEvent(&e,&event);
+        };
+        auto same=[&](const QString &text,const QList<Selection> &ranges,const char *stage){
+            const auto c=e.textCursor();
+            bool ok=e.toPlainText()==text&&!ranges.isEmpty()&&c.anchor()==ranges[0].anchor&&c.position()==ranges[0].pos
+                 && e.extra.size()==ranges.size()-1;
+            for(qsizetype i=0;ok&&i<e.extra.size();++i)
+                ok=e.extra[i].anchor==ranges[i+1].anchor&&e.extra[i].pos==ranges[i+1].pos;
+            if(!ok)fprintf(stderr,"REPEAT_SELECTION FAIL %s primary=%d:%d extras=%lld\n",stage,c.anchor(),c.position(),(long long)e.extra.size());
+            return ok;
+        };
+        reset("one two one",{{1,1}});chord(Qt::Key_D);
+        if(!same("one two one",{{0,3}},"first word only"))return false;
+        chord(Qt::Key_D);if(!same("one two one",{{0,3},{8,11}},"next occurrence"))return false;
+        reset("aaaa",{{0,2}});chord(Qt::Key_D);
+        if(!same("aaaa",{{0,2},{2,4}},"adjacent allowed"))return false;
+        chord(Qt::Key_D);if(!same("aaaa",{{0,2},{2,4}},"wrapped overlap rejected"))return false;
+        reset(QStringLiteral("😀😀😀"),{{4,2}});chord(Qt::Key_D);chord(Qt::Key_D);
+        if(!same(QStringLiteral("😀😀😀"),{{4,2},{4,6},{0,2}},"UTF16 reversed and wrapped"))return false;
+        reset("one\ntwo\nthree",{{1,1}});chord(Qt::Key_L);
+        if(!same("one\ntwo\nthree",{{0,4}},"first logical line"))return false;
+        chord(Qt::Key_L);if(!same("one\ntwo\nthree",{{0,8}},"repeat extends next line"))return false;
+        chord(Qt::Key_L);chord(Qt::Key_L);
+        if(!same("one\ntwo\nthree",{{0,13}},"EOF stops"))return false;
+        reset("one\ntwo\nthree",{{5,5}});auto clip=e.clipboardData(false);
+        if(!clip||clip->text()!="two\n"||clip->data(Editor::linewiseMime)!="1")return false;
+        fprintf(stderr,"REPEAT_SELECTION PASS first word, adjacent, overlap rejection, UTF16 wrap, repeated logical line, unchanged line clipboard\n");
+        return true;
+    }
     bool menuNavigationSmoke() {
         if(!activateForInput())return false;
         add({},QStringLiteral("first line\nsecond line"),QStringLiteral("Menu alpha"));
@@ -2770,7 +2807,8 @@ static std::optional<int> runWindowChecks(QApplication &app) {
         if(!checks.pairedDelimiterSmoke())return 165;
         if(const int result=linewiseClipboardSmoke())return result;
         if(!checks.smartReturnSmoke())return 166;
-        fprintf(stderr,"EDITING_GROUP PASS paired delimiters, linewise clipboard, smart Return\n");
+        if(!checks.repeatedSelectionSmoke())return 167;
+        fprintf(stderr,"EDITING_GROUP PASS paired delimiters, linewise clipboard, smart Return, repeated selection\n");
         return 0;
     }
     if(qEnvironmentVariableIsSet("MYTED_PAIRED_DELIMITER_SMOKE"))return QtChecks().pairedDelimiterSmoke()?0:165;

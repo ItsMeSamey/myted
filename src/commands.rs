@@ -20,6 +20,15 @@ fn line(t: &[u16], a: usize, b: usize) -> [usize; 2] {
     };
     [start(t, a), last]
 }
+// Only the explicit Select Line command grows an already complete line
+// selection. Clipboard/other line-based operations keep line() semantics.
+fn select_line(t: &[u16], a: usize, b: usize) -> [usize; 2] {
+    let mut range = line(t, a, b);
+    if a < b && range == [a, b] && b < t.len() && t[b - 1] == 10 {
+        range[1] = (end(t, b) + 1).min(t.len());
+    }
+    range
+}
 fn word(t: &[u16], pos: usize, left: bool) -> Option<usize> {
     let from = start(t, pos);
     let to = end(t, pos);
@@ -55,12 +64,33 @@ fn add_next(t: &[u16], cursors: &[[usize; 2]]) -> Option<Value> {
     let &[x, y] = cursors.last()?;
     let from = x.max(y).min(t.len());
     let mut ranges = cursors.to_vec();
-    let used: BTreeSet<_> = cursors.iter().map(|&[a, b]| [a.min(b), a.max(b)]).collect();
+    // Normalize only the overlap index: retain the actual selection order
+    // and direction. Adjacent ranges are allowed; empty carets do not own a
+    // text interval. Coalescing makes each candidate check logarithmic.
+    let mut used = Vec::with_capacity(cursors.len());
+    for &[a,b] in cursors {
+        if a.max(b) > t.len() { return None; }
+        if a != b { used.push([a.min(b),a.max(b)]); }
+    }
+    used.sort_unstable();
+    let mut n = 0;
+    for i in 0..used.len() {
+        let span = used[i];
+        if n > 0 && span[0] <= used[n - 1][1] {
+            used[n - 1][1] = used[n - 1][1].max(span[1]);
+        } else {
+            used[n] = span; n += 1;
+        }
+    }
+    used.truncate(n);
     if let Some(range) = (from..t.len())
         .chain(0..from)
         .filter(|&i| t[i..].starts_with(needle))
         .map(|i| [i, i + needle.len()])
-        .find(|r| !used.contains(r))
+        .find(|r| {
+            let i = used.partition_point(|span| span[1] <= r[0]);
+            used.get(i).is_none_or(|span| span[0] >= r[1])
+        })
     {
         ranges.push(range);
     }
@@ -215,7 +245,10 @@ fn command(t: &[u16], cursors: &[[usize; 2]], op: &str) -> Option<Value> {
                     ranges.push(range)
                 }
             }
-            "line" => ranges.push(line(t, a, b)),
+            "line" => {
+                let range = select_line(t, a, b);
+                if seen.insert(range) { ranges.push(range); }
+            }
             "split" => {
                 let mut p = a;
                 loop {
@@ -337,6 +370,31 @@ unsafe extern "C" fn editor_command(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn next_occurrence_adjacent_nonoverlapping_wrap_and_utf16() {
+        let t: Vec<_> = "aaaa".encode_utf16().collect();
+        assert_eq!(command(&t, &[[0,2]], "next").unwrap()["ranges"], json!([[0,2],[2,4]]));
+        assert_eq!(command(&t, &[[0,2],[2,4]], "next").unwrap()["ranges"], json!([[0,2],[2,4]]));
+        // A wrapped overlapping candidate is skipped, but the adjacent
+        // candidate on the other side remains available.
+        let t: Vec<_> = "aaaaaa".encode_utf16().collect();
+        assert_eq!(command(&t, &[[4,2],[5,5]], "next").unwrap()["ranges"], json!([[4,2],[5,5],[0,2]]));
+        let t: Vec<_> = "😀😀😀".encode_utf16().collect();
+        assert_eq!(command(&t, &[[4,2]], "next").unwrap()["ranges"], json!([[4,2],[4,6]]));
+        assert_eq!(command(&t, &[[4,2],[4,6]], "next").unwrap()["ranges"], json!([[4,2],[4,6],[0,2]]));
+        assert_eq!(command(&t, &[[4,2],[4,6],[0,2]], "next").unwrap()["ranges"], json!([[4,2],[4,6],[0,2]]));
+    }
+    #[test]
+    fn repeat_line_selection_grows_only_explicit_command() {
+        let t: Vec<_> = "one\ntwo\nthree".encode_utf16().collect();
+        for (before,after) in [([1,1],[0,4]),([0,4],[0,8]),([0,8],[0,13]),([0,13],[0,13]),([4,0],[0,8])] {
+            assert_eq!(command(&t,&[before],"line").unwrap()["ranges"],json!([after]));
+        }
+        let copied=command(&t,&[[0,4]],"clipboard").unwrap();
+        assert_eq!(copied["text"],json!("one\n"));
+        assert_eq!(copied["ranges"],json!([[0,4]]));
+        assert_eq!(command(&t,&[[5,5],[6,6]],"line").unwrap()["ranges"],json!([[4,8]]));
+    }
     #[test]
     fn grouped_line_commands() {
         let text: Vec<_> = "a\nb\nc\nd".encode_utf16().collect();

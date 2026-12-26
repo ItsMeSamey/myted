@@ -696,9 +696,8 @@ public:
         if (!c.hasSelection()) {
             c.select(QTextCursor::WordUnderCursor);
             setTextCursor(c);
+            return; // The first Ctrl+D selects only the current word.
         }
-        if (!c.hasSelection())
-            return;
         applyRanges(command("next"));
     }
     QList<Selection> matches(const Search &re) {
