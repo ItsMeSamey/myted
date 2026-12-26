@@ -2017,6 +2017,62 @@ static int smoke() {
         if (suggest() != changed)
             return 140;
     }
+    // Linewise clipboard semantics through actual editor/production Rust,
+    // without using the system clipboard. Retain plain text for other apps.
+    {
+        Editor line;
+        line.setPlainText("one\ntwo\nthree");
+        line.selectMatches({{5,5}});
+        auto cut=line.clipboardData(true);
+        if(!cut || cut->text()!="two\n" || cut->data(Editor::linewiseMime)!="1" ||
+           line.toPlainText()!="one\nthree")return 181;
+        line.undo();
+        if(line.toPlainText()!="one\ntwo\nthree" || line.textCursor().position()!=5 ||
+           line.textCursor().hasSelection())return 182;
+        line.selectMatches({{13,13}});
+        auto final=line.clipboardData(true);
+        if(!final || final->text()!="three\n" || line.toPlainText()!="one\ntwo")return 183;
+        line.undo();
+        if(line.toPlainText()!="one\ntwo\nthree" || line.textCursor().position()!=13 ||
+           line.textCursor().hasSelection())return 184;
+        line.setPlainText("abc\ndef");
+        line.selectMatches({{1,1}});
+        line.pasteMime(cut.get());
+        if(line.toPlainText()!="two\nabc\ndef" || line.textCursor().position()!=4)return 185;
+        line.undo();
+        if(line.toPlainText()!="abc\ndef" || line.textCursor().position()!=1 ||
+           line.textCursor().hasSelection())return 186;
+        line.selectMatches({{1,1},{5,5}});
+        QMimeData pair;pair.setText("α\nβ\n");pair.setData(Editor::linewiseMime,"1");
+        line.pasteMime(&pair);
+        if(line.toPlainText()!=QStringLiteral("α\nabc\nβ\ndef") || line.extra.size()!=1)return 187;
+        line.undo();
+        if(line.toPlainText()!="abc\ndef" || line.textCursor().position()!=1 ||
+           line.extra.size()!=1 || line.extra.first().pos!=5)return 188;
+        line.selectMatches({{1,1},{2,2}});
+        line.pasteMime(&pair);
+        if(line.toPlainText()!=QStringLiteral("α\nβ\nabc\ndef") || !line.extra.isEmpty())return 189;
+        line.setPlainText("abc");
+        line.selectMatches({{1,1}});
+        QMimeData plain;plain.setText("X\n");
+        line.pasteMime(&plain);
+        if(line.toPlainText()!="aX\nbc")return 190;
+        line.setPlainText("abc");
+        line.selectMatches({{1,2}});
+        auto selected=line.clipboardData(false);
+        if(!selected || selected->text()!="b" || selected->hasFormat(Editor::linewiseMime))return 191;
+        line.pasteMime(cut.get());
+        if(line.toPlainText()!="atwo\nc")return 192;
+        line.setPlainText("abc");
+        line.selectMatches({{3,3}});
+        line.pasteMime(final.get());
+        if(line.toPlainText()!="three\nabc" || line.textCursor().position()!=6)return 193;
+        line.setPlainText("abc\ndef");
+        line.selectMatches({{1,2},{5,5}});
+        line.pasteMime(&pair);
+        if(line.toPlainText()!=QStringLiteral("aαc\ndβef"))return 194;
+        fprintf(stderr,"LINEWISE_CLIPBOARD PASS cut/last/undo/interior/multi/dedupe/generic/selected/mixed\n");
+    }
     Editor e;
     e.setPlainText("a\nb\nc\nd");
     e.selectMatches({{2, 2}, {4, 4}});

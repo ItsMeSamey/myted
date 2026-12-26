@@ -775,11 +775,47 @@ public:
             paintCursors();
     }
     void duplicate() { lineCommand("duplicate"); }
-    void pasteAll() { insertAll(QApplication::clipboard()->text(), !extra.isEmpty()); }
-    void copySelection(bool cut) {
+    // Plain text remains interoperable; only our explicit whole-line copy
+    // carries this private hint. A generic clipboard ending in LF is NOT
+    // inferred to be linewise.
+    static constexpr const char *linewiseMime = "application/x-myted-linewise-v1";
+    void pasteMime(const QMimeData *data) {
+        if(!data || !data->hasText() || isReadOnly())return;
+        const QString text=data->text();
+        const bool linewise=data->hasFormat(linewiseMime) && data->data(linewiseMime)=="1" && text.endsWith('\n') &&
+            !textCursor().hasSelection() &&
+            std::none_of(extra.cbegin(),extra.cend(),[](auto c){return c.hasSelection();});
+        if(linewise){
+            auto positions=cursorState();
+            // Logical document blocks, not visual wrapped rows. Keep the
+            // pre-paste cursor state for undo and dedup duplicate targets in
+            // the existing Rust planner.
+            for(qsizetype i=0;i<positions.size();i+=2){
+                const int start=document()->findBlock(positions[i+1]).position();
+                positions[i]=positions[i+1]=start;
+            }
+            insertAll(text,!extra.isEmpty(),true,&positions);
+        }else insertAll(text,!extra.isEmpty());
+    }
+    void pasteAll() { pasteMime(QApplication::clipboard()->mimeData()); }
+    std::unique_ptr<QMimeData> clipboardData(bool cut) {
         auto result=command("clipboard");
-        QApplication::clipboard()->setText(result["text"].toString());
-        if(cut&&!isReadOnly()){applyRanges(result);insertAll("");}
+        if(result.isEmpty())return {};
+        auto data=std::make_unique<QMimeData>();
+        data->setText(result["text"].toString());
+        if(result["linewise"].toBool())data->setData(linewiseMime,"1");
+        if(cut&&!isReadOnly()){
+            QVarLengthArray<int,16> targets;
+            for(const auto value:result["ranges"].toArray()){
+                const auto pair=value.toArray();
+                targets.append(pair[0].toInt());targets.append(pair[1].toInt());
+            }
+            if(!targets.isEmpty())insertAll("",false,false,&targets);
+        }
+        return data;
+    }
+    void copySelection(bool cut) {
+        if(auto data=clipboardData(cut))QApplication::clipboard()->setMimeData(data.release());
     }
 
     void selectOccurrences() {
@@ -802,14 +838,16 @@ public:
         all.erase(all.begin() + n, all.end());
         selectMatches(std::move(all));
     }
-    void insertAll(const QString &value, bool paste = false) {
+    void insertAll(const QString &value, bool paste = false, bool linewise = false,
+                   const QVarLengthArray<int,16> *targets = nullptr) {
         if (isReadOnly())
             return;
         auto positions = cursorState();
+        const auto &edits=targets?*targets:positions;
         PlanView plan{};
-        std::unique_ptr<void, decltype(&edit_free)> owner(edit_prepare(history, positions.constData(),
-                                                                       positions.size() / 2, value.utf16(),
-                                                                       value.size(), paste, &plan),
+        std::unique_ptr<void, decltype(&edit_free)> owner(edit_prepare(history, edits.constData(),
+                                                                       edits.size() / 2, value.utf16(),
+                                                                       value.size(), paste, linewise, &plan),
                                                           edit_free);
         if (!owner)
             return;
@@ -928,8 +966,7 @@ public:
 
 protected:
     void insertFromMimeData(const QMimeData *data) override {
-        if (data->hasText())
-            insertAll(data->text(), !extra.isEmpty());
+        pasteMime(data);
     }
     void contextMenuEvent(QContextMenuEvent *e) override {
         if(retired_)return;
@@ -947,8 +984,8 @@ protected:
         item("edit-undo","Undo",QKeySequence::Undo,editable&&(historyActions&1),[this]{undo();});
         item("edit-redo","Redo",QKeySequence::Redo,editable&&(historyActions&2),[this]{redo();})->setShortcuts(historyRedoKeys());
         menu->addSeparator();
-        item("edit-cut","Cut",QKeySequence::Cut,editable&&selected,[this]{copySelection(true);});
-        item("edit-copy","Copy",QKeySequence::Copy,selected,[this]{copySelection(false);});
+        item("edit-cut","Cut",QKeySequence::Cut,editable&&(selected||!document()->isEmpty()),[this]{copySelection(true);});
+        item("edit-copy","Copy",QKeySequence::Copy,selected||!document()->isEmpty(),[this]{copySelection(false);});
         item("edit-paste","Paste",QKeySequence::Paste,editable&&canPaste(),[this]{pasteAll();});
         item("edit-delete","Delete",QKeySequence::Delete,editable&&selected,[this]{deleteAll(false,false);});
         menu->addSeparator();
