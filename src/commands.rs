@@ -311,7 +311,11 @@ fn command(t: &[u16], cursors: &[[usize; 2]], op: &str) -> Option<Value> {
         .map(|p| p.1)
         .collect::<Vec<_>>()
         .join(if lines { "" } else { "\n" });
-    Some(json!({"ranges":ranges,"text":text}))
+    let mut result = json!({"ranges":ranges,"text":text});
+    if op == "clipboard" {
+        result["linewise"] = json!(lines);
+    }
+    Some(result)
 }
 #[unsafe(no_mangle)]
 unsafe extern "C" fn editor_command(
@@ -345,6 +349,24 @@ mod tests {
         let result = command(&text, &[[6, 6], [2, 2]], "deleteLine").unwrap();
         assert_eq!(result["edits"], json!([[2, 4, ""], [5, 7, ""]]));
         assert_eq!(result["ranges"], json!([[3, 3], [2, 2]]));
+    }
+    #[test]
+    fn clipboard_linewise_identity_and_final_line() {
+        let text: Vec<_> = "one\ntwo\nthree".encode_utf16().collect();
+        let line = command(&text, &[[5,5]], "clipboard").unwrap();
+        assert_eq!(line["linewise"], json!(true));
+        assert_eq!(line["text"], json!("two\n"));
+        assert_eq!(line["ranges"], json!([[4,8]]));
+        let end = command(&text, &[[13,13]], "clipboard").unwrap();
+        assert_eq!(end["linewise"], json!(true));
+        assert_eq!(end["text"], json!("three\n"));
+        assert_eq!(end["ranges"], json!([[7,13]]));
+        let same = command(&text, &[[4,4],[6,6],[8,8]], "clipboard").unwrap();
+        assert_eq!(same["text"], json!("two\nthree\n"));
+        let selected = command(&text, &[[4,6],[8,8]], "clipboard").unwrap();
+        assert_eq!(selected["linewise"], json!(false));
+        assert_eq!(selected["text"], json!("tw"));
+        assert_eq!(selected["ranges"], json!([[4,6]]));
     }
     #[test]
     fn graphemes() {

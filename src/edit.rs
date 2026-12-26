@@ -10,7 +10,7 @@ pub struct Edit {
     primary: i32,
 }
 
-fn plan(edits: &mut [Edit], limit: i32, value: &[u16], paste: bool) -> Option<usize> {
+fn plan(edits: &mut [Edit], limit: i32, value: &[u16], paste: bool, linewise: bool) -> Option<usize> {
     let original = edits.len();
     edits.first_mut()?.primary = 1;
     edits.sort_unstable_by_key(|e| (e.start, e.end));
@@ -32,16 +32,20 @@ fn plan(edits: &mut [Edit], limit: i32, value: &[u16], paste: bool) -> Option<us
         n += 1;
     }
     let lines = value.strip_suffix(&[10]).unwrap_or(value);
-    let distribute = paste && n == original && lines.split(|&c| c == 10).count() == n;
+    // A linewise clipboard has a real final LF. Unlike generic distributed
+    // text, each copied logical line must keep its delimiter.
+    let distribute = paste && (linewise || n == original) && lines.split(|&c| c == 10).count() == n
+        && (!linewise || value.ends_with(&[10]));
     let mut parts = lines.split(|&c| c == 10);
     let mut delta = 0i64;
     let mut offset = 0;
     for e in &mut edits[..n] {
         let chunk = if distribute { parts.next()? } else { value };
         e.offset = offset;
-        e.len = chunk.len().try_into().ok()?;
+        let length: i32 = chunk.len().try_into().ok()?;
+        e.len = length.checked_add(if distribute && linewise { 1 } else { 0 })?;
         if distribute {
-            offset = offset.checked_add(e.len)?.checked_add(1)?;
+            offset = offset.checked_add(length)?.checked_add(1)?;
         }
         delta += i64::from(e.len) - i64::from(e.end - e.start);
         e.caret = (i64::from(e.end) + delta).try_into().ok()?;
@@ -69,7 +73,7 @@ struct Batch {
     replace_document: bool,
     combined: bool,
 }
-fn prepare(source: &[u16], cursors: &[[i32; 2]], value: &[u16], paste: bool) -> Option<Batch> {
+fn prepare(source: &[u16], cursors: &[[i32; 2]], value: &[u16], paste: bool, linewise: bool) -> Option<Batch> {
     let mut edits: Vec<_> = cursors
         .iter()
         .map(|&[a, b]| Edit {
@@ -91,6 +95,7 @@ fn prepare(source: &[u16], cursors: &[[i32; 2]], value: &[u16], paste: bool) -> 
         source.len().try_into().ok()?,
         &data,
         paste && cursors.len() > 1,
+        linewise,
     )?;
     edits.truncate(n);
     let first = edits.first()?.start as usize;
@@ -129,11 +134,12 @@ unsafe extern "C" fn edit_prepare(
     value: *const u16,
     len: usize,
     paste: bool,
+    linewise: bool,
     out: &mut PlanView,
 ) -> *mut Batch {
     let positions = unsafe { std::slice::from_raw_parts(positions, count) };
     let value = unsafe { std::slice::from_raw_parts(value, len) };
-    let Some(batch) = prepare(&h.text, positions, value, paste) else {
+    let Some(batch) = prepare(&h.text, positions, value, paste, linewise) else {
         return std::ptr::null_mut();
     };
     *out = PlanView {
@@ -164,7 +170,7 @@ mod tests {
     #[test]
     fn merge_preserves_primary_and_adjacent_ranges() {
         let mut edits = [span(3, 6), span(1, 4), span(6, 7), span(1, 1)];
-        assert_eq!(plan(&mut edits, 7, &[0], false), Some(2));
+        assert_eq!(plan(&mut edits, 7, &[0], false, false), Some(2));
         assert_eq!(edits[0].primary, 1);
         assert_eq!(edits[1].caret, 3);
         assert_eq!(assemble(&[42; 6], &edits[..2], &[0]), Some(vec![0, 0]));
@@ -173,7 +179,7 @@ mod tests {
     fn distributed_paste() {
         let mut edits = [span(2, 3), span(0, 1)];
         let value: Vec<_> = "😀\n日\n".encode_utf16().collect();
-        assert_eq!(plan(&mut edits, 3, &value, true), Some(2));
+        assert_eq!(plan(&mut edits, 3, &value, true, false), Some(2));
         assert_eq!(edits[1].primary, 1);
         assert_eq!(edits[1].caret, 4);
         let result = assemble(&[97, 10, 98], &edits, &value).unwrap();
@@ -182,16 +188,48 @@ mod tests {
     #[test]
     fn paste_preserves_single_trailing_newline_and_splits_multiple() {
         let value: Vec<_> = "a\r\nb\u{2028}".encode_utf16().collect();
-        let single = prepare(&[], &[[0, 0]], &value, true).unwrap();
+        let single = prepare(&[], &[[0, 0]], &value, true, false).unwrap();
         assert_eq!(String::from_utf16(&single.data).unwrap(), "a\nb\n");
-        let multi = prepare(&[10], &[[0, 0], [1, 1]], &value, true).unwrap();
+        let multi = prepare(&[10], &[[0, 0], [1, 1]], &value, true, false).unwrap();
         assert_eq!(multi.edits[1].offset, 2);
         assert_eq!(multi.edits[1].len, 1);
     }
     #[test]
+    fn linewise_distribution_preserves_each_delimiter() {
+        let source: Vec<_> = "abc\ndef".encode_utf16().collect();
+        let value: Vec<_> = "😀\n日\n".encode_utf16().collect();
+        // Targets already point at logical block starts; retain first input
+        // primary even when sorted order differs.
+        let batch = prepare(&source, &[[4, 4], [0, 0]], &value, true, true).unwrap();
+        assert_eq!(batch.edits[0].len, 3);
+        assert_eq!(batch.edits[1].offset, 3);
+        assert_eq!(batch.edits[1].len, 2);
+        assert_eq!(batch.edits[1].primary, 1);
+        let result=assemble(&source[..4], &batch.edits, &batch.data).unwrap();
+        assert_eq!(String::from_utf16(&result).unwrap(), "😀\nabc\n日\n");
+        // Two cursors on one logical block merge; paste all copied lines once.
+        let same = prepare(&source, &[[0, 0], [0, 0]], &value, true, true).unwrap();
+        assert_eq!(same.edits.len(), 1);
+        assert_eq!(same.edits[0].len as usize, value.len());
+        assert_eq!(same.edits[0].primary, 1);
+        // A,A,B means two distinct logical destinations, so distribute
+        // two copied lines once each rather than duplicate the whole block.
+        let mixed = prepare(&source, &[[0, 0], [0, 0], [4, 4]], &value, true, true).unwrap();
+        assert_eq!(mixed.edits.len(), 2);
+        assert_eq!(mixed.edits[0].primary, 1);
+        assert_eq!(mixed.edits[0].len, 3);
+        assert_eq!(mixed.edits[1].offset, 3);
+        assert_eq!(mixed.edits[1].len, 2);
+        // One copied line repeated at distinct targets keeps LF at each.
+        let one: Vec<_> = "x\n".encode_utf16().collect();
+        let repeat=prepare(&source, &[[0, 0], [4, 4]], &one, true, true).unwrap();
+        assert_eq!(repeat.edits[0].len, 2);
+        assert_eq!(repeat.edits[1].len, 2);
+    }
+    #[test]
     fn invalid_edits_are_rejected() {
         for mut e in [span(-1, 2), span(1, 0), span(0, 3)] {
-            assert_eq!(plan(std::slice::from_mut(&mut e), 2, &[], false), None);
+            assert_eq!(plan(std::slice::from_mut(&mut e), 2, &[], false, false), None);
         }
     }
 }
