@@ -344,6 +344,16 @@ public:
         reset(QStringLiteral("() e\u0301"),{{1,1},{5,5}});erase();
         if(!same(" ",{{0,0},{1,1}},"mixed paired and grapheme erase"))return false;
         e.undo();if(!same(QStringLiteral("() e\u0301"),{{1,1},{5,5}},"mixed erase original cursor undo"))return false;
+        reset(QStringLiteral("é"),{{1,1}});key('(');
+        if(!same(QStringLiteral("é()"),{{2,2}},"auto mate after Unicode"))return false;
+        erase();
+        if(!same(QStringLiteral("é"),{{1,1}},"erase pair after Unicode"))return false;
+        e.undo();if(!same(QStringLiteral("é()"),{{2,2}},"Unicode pair undo"))return false;
+        e.redo();if(!same(QStringLiteral("é"),{{1,1}},"Unicode pair redo"))return false;
+        reset(QStringLiteral("😀[]界 ''😀"),{{7,7},{3,3}});erase();
+        if(!same(QStringLiteral("😀界 😀"),{{4,4},{2,2}},"pairs beside Unicode scalars"))return false;
+        reset(QStringLiteral("()\u0301"),{{1,1}});erase();
+        if(!same(QStringLiteral(")\u0301"),{{0,0}},"preserve marked closer"))return false;
         reset(QStringLiteral("\u0600()"),{{2,2}});erase();
         if(!same(")",{{0,0}},"Unicode Prepend with opener deletes complete grapheme only"))return false;
         reset(QStringLiteral("()\u200d"),{{1,1}});erase();
@@ -2345,7 +2355,7 @@ public:
         QMimeData mime;
         mime.setUrls({QUrl::fromLocalFile(file.fileName())});
         auto *viewport = current().editor->viewport();
-        QDragEnterEvent enter(QPointF(5, 5), Qt::CopyAction, &mime, Qt::LeftButton, Qt::NoModifier);
+        QDragEnterEvent enter(QPoint(5, 5), Qt::CopyAction, &mime, Qt::LeftButton, Qt::NoModifier);
         QApplication::sendEvent(viewport, &enter);
         QDropEvent drop(QPointF(5, 5), Qt::CopyAction, &mime, Qt::LeftButton, Qt::NoModifier);
         QApplication::sendEvent(viewport, &drop);

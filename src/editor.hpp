@@ -1043,15 +1043,8 @@ public:
         if(range.hasSelection())return false;
         const int p=range.pos;
         const QChar open=delimiterCharAt(p-1),mate=delimiterMate(open);
-        // Adjacent non-ASCII scalars may participate in a grapheme even
-        // when they are not marks (Prepend, ZWJ, variation selectors, etc.).
-        // Only widen deletion when both outside neighbors are ASCII or
-        // document/paragraph boundaries; otherwise the Rust grapheme
-        // planner below owns the ordinary Backspace without a second plan.
-        const auto boundary=[](QChar c){return c.unicode()<128||c==QChar::ParagraphSeparator;};
         return !mate.isNull()&&delimiterCharAt(p)==mate&&
-            (!quoteDelimiter(open)||!escapedDelimiterAt(p-1))&&
-            boundary(delimiterCharAt(p-2))&&boundary(delimiterCharAt(p+1));
+            (!quoteDelimiter(open)||!escapedDelimiterAt(p-1));
     }
     bool eraseDelimiterPair() {
         if(isReadOnly())return true;
@@ -1060,20 +1053,26 @@ public:
         if(!emptyDelimiterPair(textCursor())&&std::none_of(extra.cbegin(),extra.cend(),
             [this](const Selection &range){return emptyDelimiterPair(range);}))return false;
         auto edits=delimiterRanges();
-        for(auto &e:edits)if(emptyDelimiterPair(e.range)){
-            const int p=e.start();
-            e.range={p-1,p+1};e.kind=DelimiterEdit::Erase;
-        }
-        // Preserve the existing Rust grapheme policy at every non-paired
-        // cursor in a mixed operation, and never split a selected range.
+        // Both delimiters must be standalone graphemes. The ordinary
+        // Backspace range already tells us whether the opener is one.
         const auto ordinary=command("backspace")["ranges"].toArray();
         if(ordinary.size()!=edits.size())return false;
+        QJsonArray forward;
         for(qsizetype i=0;i<edits.size();++i){
             auto &e=edits[i];
-            if(e.kind!=DelimiterEdit::Erase){
-                const auto pair=ordinary[i].toArray();e.range={pair[0].toInt(),pair[1].toInt()};
-                e.kind=DelimiterEdit::Erase;
+            const auto pair=ordinary[i].toArray();
+            const int p=e.start();
+            bool widen=emptyDelimiterPair(e.range)&&qMin(pair[0].toInt(),pair[1].toInt())==p-1;
+            // ASCII cannot extend a closing delimiter. For other neighbors
+            // consult the same Rust grapheme planner as forward Delete.
+            const auto after=delimiterCharAt(p+1);
+            if(widen&&after.unicode()>=128&&after!=QChar::ParagraphSeparator){
+                if(forward.isEmpty())forward=command("delete")["ranges"].toArray();
+                if(forward.size()!=edits.size())return false;
+                widen=forward[i].toArray()[1].toInt()==p+1;
             }
+            e.range=widen?Selection{p-1,p+1}:Selection{pair[0].toInt(),pair[1].toInt()};
+            e.kind=DelimiterEdit::Erase;
         }
         normalizeDelimiterRanges(edits);
         return applyDelimiterEdits(std::move(edits),{},{});
