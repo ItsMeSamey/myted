@@ -75,6 +75,7 @@ MODULE = Path("native/applications/myted")
 SUPPORT = {
     Path("LICENSE.txt"),
     Path("qt/include/smallthingz/LICENSE-myted"),
+    Path("qt/include/smallthingz/icon_theme.hpp"),
     Path("qt/include/smallthingz/scroll_style.hpp"),
     Path("qt/include/smallthingz/sharp_style.hpp"),
     Path("qt/include/smallthingz/surface_color.hpp"),
