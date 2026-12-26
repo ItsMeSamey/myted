@@ -7,6 +7,95 @@
 // entered via explicit MYTED_* switches in an isolated state directory.
 class QtChecks final : public Window {
 public:
+    bool pairedDelimiterSmoke() {
+        Editor e;e.resize(600,240);e.highlight->overrideLanguage="Plain Text";
+        e.show();QApplication::processEvents();
+        auto reset=[&](const QString &text,QList<Selection> ranges){
+            e.setPlainText(text);e.selectMatches(std::move(ranges));
+        };
+        auto key=[&](QChar ch){
+            QKeyEvent event(QEvent::KeyPress,int(ch.unicode()),Qt::NoModifier,QString(ch));
+            QApplication::sendEvent(&e,&event);
+        };
+        auto erase=[&]{
+            QKeyEvent event(QEvent::KeyPress,Qt::Key_Backspace,Qt::NoModifier);
+            QApplication::sendEvent(&e,&event);
+        };
+        auto same=[&](const QString &text,const QList<Selection> &ranges,const char *why){
+            const auto c=e.textCursor();
+            bool valid=e.toPlainText()==text&&!ranges.isEmpty()&&
+                       c.anchor()==ranges[0].anchor&&c.position()==ranges[0].pos&&
+                       e.extra.size()+1==ranges.size();
+            for(qsizetype i=1;valid&&i<ranges.size();++i)
+                valid=e.extra[i-1].anchor==ranges[i].anchor&&e.extra[i-1].pos==ranges[i].pos;
+            if(!valid)fprintf(stderr,"PAIRED_DELIMITER FAIL %s actual=%s primary=%d:%d extras=%lld\n",why,
+                e.toPlainText().toUtf8().constData(),c.anchor(),c.position(),(long long)e.extra.size());
+            return valid;
+        };
+        for(const QString pair:{QStringLiteral("()"),QStringLiteral("[]"),QStringLiteral("{}"),
+                                QStringLiteral("\"\""),QStringLiteral("''")}){
+            reset("",{{0,0}});key(pair[0]);
+            if(!same(pair,{{1,1}},"auto mate"))return false;
+            const auto before=e.historyJson()["nodes"].toArray().size();
+            key(pair[1]);if(!same(pair,{{2,2}},"skip existing mate")||
+                e.historyJson()["nodes"].toArray().size()!=before)return false;
+            e.undo();if(!same("",{{0,0}},"skip does not add undo revision"))return false;
+            e.redo();if(!same(pair,{{2,2}},"redo exact skipped caret"))return false;
+            reset("",{{0,0}});key(pair[0]);erase();
+            if(!same("",{{0,0}},"empty pair backspace"))return false;
+            e.undo();if(!same(pair,{{1,1}},"paired erase original caret undo"))return false;
+        }
+        reset("word",{{2,2}});key('(');
+        if(!same("wo(rd",{{3,3}},"before word literal bracket"))return false;
+        reset("dont",{{3,3}});key('\'');
+        if(!same("don't",{{4,4}},"apostrophe literal"))return false;
+        reset("word",{{4,4}});key('"');
+        if(!same("word\"",{{5,5}},"quote after word literal"))return false;
+        reset("\\",{{1,1}});key('"');
+        if(!same("\\\"",{{2,2}},"escaped quote literal"))return false;
+        reset("\\\\",{{2,2}});key('"');
+        if(!same("\\\\\"\"",{{3,3}},"even escape permits pair"))return false;
+        reset("a)",{{1,1}});key(')');
+        if(!same("a)",{{2,2}},"existing bracket skip"))return false;
+        reset("a",{{1,1}});key(')');
+        if(!same("a)",{{2,2}},"unmatched closing literal"))return false;
+        const auto unicode=QStringLiteral("😀\nabc");
+        reset(unicode,{{int(unicode.size()),0}});key('{');
+        if(!same("{"+unicode+"}",{{int(unicode.size()+1),1}},"reversed multiline Unicode wrap"))return false;
+        e.undo();if(!same(unicode,{{int(unicode.size()),0}},"wrap undo direction"))return false;
+        e.redo();if(!same("{"+unicode+"}",{{int(unicode.size()+1),1}},"wrap redo direction"))return false;
+        reset("ab cd",{{5,3},{0,2}});key('[');
+        if(!same("[ab] [cd]",{{8,6},{1,3}},"unsorted primary and secondary wrap"))return false;
+        reset(") x ",{{0,0},{4,4}});key(')');
+        if(!same(") x )",{{1,1},{5,5}},"mixed skip and literal"))return false;
+        reset("x ",{{2,2},{0,0}});key('(');
+        if(!same("(x ()",{{4,4},{1,1}},"mixed pair and literal"))return false;
+        reset(QStringLiteral("() e\u0301"),{{1,1},{5,5}});erase();
+        if(!same(" ",{{0,0},{1,1}},"mixed paired and grapheme erase"))return false;
+        e.undo();if(!same(QStringLiteral("() e\u0301"),{{1,1},{5,5}},"mixed erase original cursor undo"))return false;
+        reset(QStringLiteral("\u0600()"),{{2,2}});erase();
+        if(!same(")",{{0,0}},"Unicode Prepend with opener deletes complete grapheme only"))return false;
+        reset(QStringLiteral("()\u200d"),{{1,1}});erase();
+        if(!same(QStringLiteral(")\u200d"),{{0,0}},"adjacent ZWJ keeps closing grapheme intact"))return false;
+        reset(QStringLiteral("Ae\u0301"),{{3,3}});erase();
+        if(!same("A",{{1,1}},"ordinary grapheme deletion"))return false;
+        e.undo();if(!same(QStringLiteral("Ae\u0301"),{{3,3}},"ordinary erase restores original caret"))return false;
+        reset("abc",{{0,3}});key('"');
+        if(!same("\"abc\"",{{1,4}},"double quote wrap reselects content"))return false;
+        reset("abc",{{3,0}});key('\'');
+        if(!same("'abc'",{{4,1}},"single quote wrap retains direction"))return false;
+        reset("abc",{{0,2},{1,3}});key('(');
+        if(!same("(abc)",{{1,4}},"overlapping selections wrap once"))return false;
+        reset("",{{0,0}});e.insertAll("(",true);
+        if(!same("(",{{1,1}},"literal paste path"))return false;
+        reset("",{{0,0}});QInputMethodEvent ime;ime.setCommitString("[");
+        QApplication::sendEvent(&e,&ime);
+        if(!same("[",{{1,1}},"IME commit is literal"))return false;
+        reset("",{{0,0}});e.setReadOnly(true);key('{');erase();e.setReadOnly(false);
+        if(!same("",{{0,0}},"read-only unchanged"))return false;
+        fprintf(stderr,"PAIRED_DELIMITER PASS five pairs, skip, literal contexts, selection wrap, Unicode, multicursor, undo, paste/IME, read-only\n");
+        return true;
+    }
     bool menuNavigationSmoke() {
         if(!activateForInput())return false;
         add({},QStringLiteral("first line\nsecond line"),QStringLiteral("Menu alpha"));
@@ -2571,6 +2660,7 @@ static std::optional<int> runWindowChecks(QApplication &app) {
         fprintf(stderr,"LAUNCHER_ASSET PASS packaged SVG equals embedded fallback, both theme and fallback rendered at 16/32/64 pix\n");
         return 0;
     }
+    if(qEnvironmentVariableIsSet("MYTED_PAIRED_DELIMITER_SMOKE"))return QtChecks().pairedDelimiterSmoke()?0:165;
     if(qEnvironmentVariableIsSet("MYTED_MENU_NAVIGATION_SMOKE"))return QtChecks().menuNavigationSmoke()?0:156;
     if(qEnvironmentVariableIsSet("MYTED_LAYOUT_EDGE_SMOKE"))return QtChecks().layoutEdgeSmoke()?0:154;
     if(qEnvironmentVariableIsSet("MYTED_SLIM_STYLE_SMOKE"))return QtChecks().slimStyleSmoke()?0:155;

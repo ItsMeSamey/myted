@@ -802,13 +802,14 @@ public:
         all.erase(all.begin() + n, all.end());
         selectMatches(std::move(all));
     }
-    void insertAll(const QString &value, bool paste = false) {
+    void insertAll(const QString &value, bool paste = false, const QVarLengthArray<int,16> *targets=nullptr) {
         if (isReadOnly())
             return;
         auto positions = cursorState();
+        const auto &admitted=targets?*targets:positions;
         PlanView plan{};
-        std::unique_ptr<void, decltype(&edit_free)> owner(edit_prepare(history, positions.constData(),
-                                                                       positions.size() / 2, value.utf16(),
+        std::unique_ptr<void, decltype(&edit_free)> owner(edit_prepare(history, admitted.constData(),
+                                                                       admitted.size() / 2, value.utf16(),
                                                                        value.size(), paste, &plan),
                                                           edit_free);
         if (!owner)
@@ -850,6 +851,195 @@ public:
         }
         paintCursors();
     }
+    // Only physical text keys enter this path. Paste, IME and completion
+    // continue using the ordinary insertion machinery without auto-pairing.
+    struct DelimiterEdit {
+        enum Kind { Literal, Pair, Wrap, Skip, Erase };
+        Selection range{0,0};
+        int order=0;
+        Kind kind=Literal;
+        int start() const { return qMin(range.anchor,range.pos); }
+        int end() const { return qMax(range.anchor,range.pos); }
+    };
+    static QChar delimiterMate(QChar ch) {
+        switch(ch.unicode()) {
+        case '(': return QChar(')');
+        case '[': return QChar(']');
+        case '{': return QChar('}');
+        case '"': case '\'': return ch;
+        default: return {};
+        }
+    }
+    static bool quoteDelimiter(QChar ch) { return ch==QChar('"')||ch==QChar('\''); }
+    static bool closingDelimiter(QChar ch) {
+        return ch==QChar(')')||ch==QChar(']')||ch==QChar('}')||quoteDelimiter(ch);
+    }
+    QChar delimiterCharAt(int p) const {
+        return p>=0&&p<document()->characterCount()-1 ? document()->characterAt(p) : QChar();
+    }
+    bool escapedDelimiterAt(int p) const {
+        bool escaped=false;
+        while(p>0&&delimiterCharAt(p-1)==QChar('\\')){escaped=!escaped;--p;}
+        return escaped;
+    }
+    static bool wordDelimiterNeighbor(QChar ch) {
+        return ch.isLetterOrNumber()||ch.isMark()||ch.isSurrogate()||ch==QChar('_');
+    }
+    static bool canCloseBefore(QChar ch) {
+        return ch.isNull()||ch.isSpace()||closingDelimiter(ch)||
+               ch==QChar(',')||ch==QChar(';')||ch==QChar(':')||ch==QChar('.');
+    }
+    // Match ordinary insertAll overlap semantics, retaining the primary
+    // cursor (and otherwise the earliest admitted cursor) and its direction.
+    static void normalizeDelimiterRanges(QList<DelimiterEdit> &edits) {
+        std::sort(edits.begin(),edits.end(),[](const auto &a,const auto &b){
+            if(a.start()!=b.start())return a.start()<b.start();
+            if(a.end()!=b.end())return a.end()<b.end();
+            return a.order<b.order;
+        });
+        qsizetype n=0;
+        for(qsizetype i=0;i<edits.size();++i){
+            const auto next=edits[i];
+            if(n&&(next.start()<edits[n-1].end()||next.start()==edits[n-1].start())){
+                auto &prev=edits[n-1];const int lo=prev.start(),hi=qMax(prev.end(),next.end());
+                const auto owner=prev.order<next.order?prev:next;
+                prev.order=owner.order;
+                prev.range=owner.range.anchor>owner.range.pos?Selection{hi,lo}:Selection{lo,hi};
+            }else edits[n++]=next;
+        }
+        edits.resize(n);
+    }
+    bool applyDelimiterEdits(QList<DelimiterEdit> edits,QChar typed,QChar mate) {
+        if(edits.isEmpty()||isReadOnly())return false;
+        QList<Selection> finalRanges;
+        finalRanges.reserve(edits.size());
+        qint64 delta=0;
+        bool changes=false;
+        for(qsizetype i=0;i<edits.size();++i){
+            const auto &e=edits[i];const qint64 lo=qint64(e.start())+delta;
+            qint64 a=lo,b=lo;
+            switch(e.kind){
+            case DelimiterEdit::Wrap:
+                a=lo+1;b=a+e.end()-e.start();delta+=2;
+                if(e.range.anchor>e.range.pos)std::swap(a,b);
+                break;
+            case DelimiterEdit::Pair: a=b=lo+1;delta+=2;break;
+            case DelimiterEdit::Literal: a=b=lo+1;delta+=1-qint64(e.end()-e.start());break;
+            case DelimiterEdit::Skip: a=b=lo+1;break;
+            case DelimiterEdit::Erase: delta-=e.end()-e.start();break;
+            }
+            if(a<0||b<0||a>=std::numeric_limits<int>::max()||b>=std::numeric_limits<int>::max())return false;
+            finalRanges.append({int(a),int(b)});
+            changes|=e.kind!=DelimiterEdit::Skip&&(e.kind!=DelimiterEdit::Erase||e.start()!=e.end());
+        }
+        if(qint64(document()->characterCount())+delta>std::numeric_limits<int>::max())return false;
+        // Capture pre-edit cursors, group all changes into one revision,
+        // and restore selection direction without copying selected contents.
+        const auto original=cursorState();
+        if(changes){
+            history_sync(history,original.constData(),original.size()/2);
+            clearCursors();
+            QTextCursor c(document());c.beginEditBlock();
+            for(qsizetype i=edits.size();i>0;--i){
+                const auto &e=edits[i-1];
+                if(e.kind==DelimiterEdit::Skip)continue;
+                if(e.kind==DelimiterEdit::Wrap){
+                    c.setPosition(e.end());c.insertText(QString(mate));
+                    c.setPosition(e.start());c.insertText(QString(typed));
+                }else{
+                    c.setPosition(e.start());c.setPosition(e.end(),QTextCursor::KeepAnchor);
+                    if(e.kind==DelimiterEdit::Erase){if(c.hasSelection())c.removeSelectedText();}
+                    else if(e.kind==DelimiterEdit::Pair)c.insertText(QString(typed)+mate);
+                    else c.insertText(QString(typed));
+                }
+            }
+            c.endEditBlock();
+        }
+        // Restore admission order (the primary selection is always first).
+        QList<qsizetype> order;
+        order.reserve(edits.size());
+        for(qsizetype i=0;i<edits.size();++i)order.append(i);
+        std::sort(order.begin(),order.end(),[&](qsizetype a,qsizetype b){return edits[a].order<edits[b].order;});
+        QList<Selection> restored;
+        restored.reserve(order.size());
+        for(auto i:order)restored.append(finalRanges[i]);
+        selectMatches(std::move(restored));
+        if(changes){
+            const auto committed=cursorState();
+            history_sync(history,committed.constData(),committed.size()/2);
+        }
+        return true;
+    }
+    QList<DelimiterEdit> delimiterRanges() const {
+        QList<DelimiterEdit> ranges;
+        ranges.reserve(extra.size()+1);
+        ranges.append({Selection(textCursor()),0});
+        for(qsizetype i=0;i<extra.size();++i)ranges.append({extra[i],int(i+1)});
+        return ranges;
+    }
+    bool typeDelimiter(QChar ch) {
+        const QChar mate=delimiterMate(ch);
+        if(mate.isNull()&&!closingDelimiter(ch))return false;
+        if(isReadOnly())return true;
+        auto edits=delimiterRanges();
+        normalizeDelimiterRanges(edits);
+        bool special=false;
+        for(auto &e:edits){
+            if(e.start()!=e.end()){
+                if(!mate.isNull())e.kind=DelimiterEdit::Wrap;
+            }else{
+                const int p=e.start();const QChar prev=delimiterCharAt(p-1),next=delimiterCharAt(p);
+                const bool escaped=quoteDelimiter(ch)&&escapedDelimiterAt(p);
+                const bool inWordQuote=quoteDelimiter(ch)&&wordDelimiterNeighbor(prev)&&
+                                       wordDelimiterNeighbor(delimiterCharAt(p+1));
+                if(!escaped&&!inWordQuote&&closingDelimiter(ch)&&next==ch)e.kind=DelimiterEdit::Skip;
+                else if(!mate.isNull()&&!escaped&&canCloseBefore(next)&&
+                        (!quoteDelimiter(ch)||!wordDelimiterNeighbor(prev)))
+                    e.kind=DelimiterEdit::Pair;
+            }
+            special|=e.kind!=DelimiterEdit::Literal;
+        }
+        return special&&applyDelimiterEdits(std::move(edits),ch,mate);
+    }
+    bool emptyDelimiterPair(Selection range) const {
+        if(range.hasSelection())return false;
+        const int p=range.pos;
+        const QChar open=delimiterCharAt(p-1),mate=delimiterMate(open);
+        // Adjacent non-ASCII scalars may participate in a grapheme even
+        // when they are not marks (Prepend, ZWJ, variation selectors, etc.).
+        // Only widen deletion when both outside neighbors are ASCII or
+        // document/paragraph boundaries; otherwise the Rust grapheme
+        // planner below owns the ordinary Backspace without a second plan.
+        const auto boundary=[](QChar c){return c.unicode()<128||c==QChar::ParagraphSeparator;};
+        return !mate.isNull()&&delimiterCharAt(p)==mate&&
+            (!quoteDelimiter(open)||!escapedDelimiterAt(p-1))&&
+            boundary(delimiterCharAt(p-2))&&boundary(delimiterCharAt(p+1));
+    }
+    bool eraseDelimiterPair() {
+        if(isReadOnly())return true;
+        // Ordinary Backspace avoids both allocating another plan and
+        // running its Rust grapheme/command planner twice.
+        if(!emptyDelimiterPair(textCursor())&&std::none_of(extra.cbegin(),extra.cend(),
+            [this](const Selection &range){return emptyDelimiterPair(range);}))return false;
+        auto edits=delimiterRanges();
+        for(auto &e:edits)if(emptyDelimiterPair(e.range)){
+            const int p=e.start();
+            e.range={p-1,p+1};e.kind=DelimiterEdit::Erase;
+        }
+        // Preserve the existing Rust grapheme policy at every non-paired
+        // cursor in a mixed operation, and never split a selected range.
+        const auto ordinary=command("backspace")["ranges"].toArray();
+        if(ordinary.size()!=edits.size())return false;
+        for(qsizetype i=0;i<edits.size();++i){
+            auto &e=edits[i];
+            if(e.kind!=DelimiterEdit::Erase){
+                const auto pair=ordinary[i].toArray();e.range={pair[0].toInt(),pair[1].toInt()};
+                e.kind=DelimiterEdit::Erase;
+            }
+        }
+        normalizeDelimiterRanges(edits);
+        return applyDelimiterEdits(std::move(edits),{},{});
+    }
     void deleteAll(bool backwards, bool word) {
         if (isReadOnly())
             return;
@@ -857,8 +1047,11 @@ public:
             command(word ? (backwards ? "eraseLeft" : "eraseRight") : (backwards ? "backspace" : "delete"));
         if (plan.isEmpty())
             return;
-        applyRanges(plan);
-        insertAll("");
+        const auto ranges=plan["ranges"].toArray();
+        QVarLengthArray<int,16> targets;
+        targets.reserve(2*ranges.size());
+        for(auto value:ranges){const auto pair=value.toArray();targets.append(pair[0].toInt());targets.append(pair[1].toInt());}
+        if(!targets.isEmpty())insertAll("",false,&targets);
     }
     int replaceAll(Search re, const QString &value, bool captures) {
         if (isReadOnly())
@@ -1127,6 +1320,7 @@ protected:
                 return;
             }
             if (!e->text().isEmpty() && e->text().front().unicode() >= 32) {
+                if(e->text().size()==1&&typeDelimiter(e->text().front())){e->accept();return;}
                 insertAll(e->text());
                 return;
             }
@@ -1134,6 +1328,7 @@ protected:
         bool ctrl = e->modifiers() & Qt::ControlModifier;
         if (!(e->modifiers() & ~(Qt::ControlModifier | Qt::ShiftModifier))) {
             if (e->key() == Qt::Key_Backspace || e->key() == Qt::Key_Delete) {
+                if(e->key()==Qt::Key_Backspace&&!ctrl&&eraseDelimiterPair()){e->accept();return;}
                 deleteAll(e->key() == Qt::Key_Backspace, ctrl);
                 return;
             }
