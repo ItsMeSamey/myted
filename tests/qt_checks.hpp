@@ -10,6 +10,26 @@
 class QtChecks final : public Window {
 public:
     bool fileDropCopySmoke(){
+        // Native Qt Wayland URI offers return a QByteArray from
+        // QWaylandMimeData::retrieveData_sys. Base QMimeData::setData
+        // instead canonicalizes URI-list into QUrls before retrieval.
+        // Exercise the real raw format boundary, never a fake normalized
+        // invalid URI that the native recipient could not actually see.
+        class RawUriMime final:public QMimeData{
+            QByteArray wire_;
+        public:
+            explicit RawUriMime(QByteArray wire):wire_(std::move(wire)){}
+            QStringList formats()const override{
+                auto formats=QMimeData::formats();
+                if(!formats.contains(QStringLiteral("text/uri-list")))formats.prepend(QStringLiteral("text/uri-list"));
+                return formats;
+            }
+        protected:
+            QVariant retrieveData(const QString &format,QMetaType type)const override{
+                if(format==QStringLiteral("text/uri-list"))return wire_;
+                return QMimeData::retrieveData(format,type);
+            }
+        };
         QTemporaryDir directory;
         if(!directory.isValid())return false;
         const auto first=directory.filePath("a file.txt"),second=directory.filePath("b\nline.txt");
@@ -44,16 +64,17 @@ public:
                "file://user:pass@localhost:9/tmp/x","file://localhost:123/tmp/x",
                "file://localhost:/tmp/x","file:///tmp/%FF","file:///tmp/%GG","file:///tmp/%00",
                "file:///tmp/x?ignored=1","file:///tmp/x#ignored","file:relative"}){
-            QMimeData malformed;
-            malformed.setData("text/uri-list",QUrl::fromLocalFile(first).toEncoded()+"\r\n"+bad+"\r\n");
+            const auto wire=QUrl::fromLocalFile(first).toEncoded()+"\r\n"+bad+"\r\n";
+            RawUriMime malformed(wire);
             malformed.setText("ordinary text must not be inserted");
-            if(offer(malformed,both)||drop(malformed,both)||received||!editor.toPlainText().isEmpty())return false;
+            if(malformed.data("text/uri-list")!=wire||offer(malformed,both)||drop(malformed,both)||
+               received||!editor.toPlainText().isEmpty())return false;
         }
-        QMimeData localhost;
         auto localhostUri=QUrl::fromLocalFile(first).toEncoded();
         localhostUri.replace("file:///","file://LOCALHOST/");
-        localhost.setData("text/uri-list",localhostUri+"\r\n");
-        if(!offer(localhost,both))return false;
+        const auto wire=localhostUri+"\r\n";
+        RawUriMime localhost(wire);
+        if(localhost.data("text/uri-list")!=wire||!offer(localhost,both))return false;
         QDropEvent localhostDrop(point,both,&localhost,Qt::LeftButton,Qt::ShiftModifier);
         if(ted_file_drop::paths(localhostDrop,true)!=QStringList{first})return false;
         if(!offer(valid,both))return false;
