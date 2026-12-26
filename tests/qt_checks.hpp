@@ -3,10 +3,96 @@
 #include <malloc.h>
 #include <cstring>
 #include <QCryptographicHash>
+#include <QTemporaryDir>
+#include <QFile>
 // Compiled into the same binary as the desktop application. Tests are only
 // entered via explicit MYTED_* switches in an isolated state directory.
 class QtChecks final : public Window {
 public:
+    bool fileDropCopySmoke(){
+        QTemporaryDir directory;
+        if(!directory.isValid())return false;
+        const auto first=directory.filePath("a file.txt"),second=directory.filePath("b.txt");
+        for(const auto &path:{first,second}){
+            QFile file(path);if(!file.open(QIODevice::WriteOnly)||file.write("fixture\n")!=8)return false;
+        }
+        QMimeData valid;valid.setUrls({QUrl::fromLocalFile(first),QUrl::fromLocalFile(second)});
+        QMimeData invalid;invalid.setUrls({QUrl::fromLocalFile(first),QUrl::fromLocalFile(directory.path())});
+        QMimeData remote;remote.setUrls({QUrl(QStringLiteral("https://example.invalid/"))});
+        const auto both=Qt::CopyAction|Qt::MoveAction;
+        auto copyAccepted=[](const QDropEvent &event){return event.isAccepted()&&event.dropAction()==Qt::CopyAction;};
+        // Actual editor viewport overrides, with a synthetic callback
+        // that records exactly what was routed and never touches a clipboard.
+        Editor editor;editor.resize(500,200);editor.show();
+        QApplication::processEvents();
+        int received=0;QStringList delivered;bool admit=true;
+        editor.fileDrop=[&](const QStringList &paths){++received;delivered=paths;return admit;};
+        const QPoint point(10,10);
+        auto offer=[&](QMimeData &mime,Qt::DropActions actions){
+            QDragEnterEvent enter(point,actions,&mime,Qt::LeftButton,Qt::ShiftModifier);
+            QApplication::sendEvent(editor.viewport(),&enter);
+            return enter.isAccepted()&&enter.dropAction()==Qt::CopyAction;
+        };
+        auto drop=[&](QMimeData &mime,Qt::DropActions actions){
+            QDropEvent event(point,actions,&mime,Qt::LeftButton,Qt::ShiftModifier);
+            QApplication::sendEvent(editor.viewport(),&event);
+            return copyAccepted(event);
+        };
+        if(offer(valid,Qt::MoveAction)||drop(valid,Qt::MoveAction)||received)return false;
+        if(offer(invalid,both)||offer(remote,both)||received)return false;
+        if(!offer(valid,both))return false;
+        QDragMoveEvent move(point,both,&valid,Qt::LeftButton,Qt::ShiftModifier);
+        QApplication::sendEvent(editor.viewport(),&move);
+        if(!copyAccepted(move)||!drop(valid,both)||received!=1||delivered!=QStringList{first,second})return false;
+        admit=false;
+        if(!offer(valid,both)||drop(valid,both)||received!=2)return false;
+        // The source can change between drag enter and drop. A mixed
+        // invalid file-list is never dispatched partially.
+        admit=true;
+        if(!offer(valid,both))return false;
+        valid.setUrls({QUrl::fromLocalFile(first),QUrl::fromLocalFile(directory.filePath("missing"))});
+        if(drop(valid,both)||received!=2)return false;
+        valid.setUrls({QUrl::fromLocalFile(first),QUrl::fromLocalFile(second)});
+        editor.retire();
+        if(offer(valid,both)||drop(valid,both)||received!=2)return false;
+
+        // Window path opens real disposable files without changing them,
+        // and refuses Move even when the source provides no Copy option.
+        const auto count=docs.size();
+        QDragEnterEvent windowMove(point,Qt::MoveAction,&valid,Qt::LeftButton,Qt::ShiftModifier);
+        dragEnterEvent(&windowMove);
+        QDropEvent refused(point,Qt::MoveAction,&valid,Qt::LeftButton,Qt::ShiftModifier);
+        dropEvent(&refused);
+        if(windowMove.isAccepted()||refused.isAccepted()||docs.size()!=count)return false;
+        QDropEvent invalidWindow(point,both,&invalid,Qt::LeftButton,Qt::ShiftModifier);
+        dropEvent(&invalidWindow);
+        if(invalidWindow.isAccepted()||docs.size()!=count)return false;
+        QDragEnterEvent windowEnter(point,both,&valid,Qt::LeftButton,Qt::ShiftModifier);
+        dragEnterEvent(&windowEnter);
+        QDragMoveEvent windowHover(point,both,&valid,Qt::LeftButton,Qt::ShiftModifier);
+        dragMoveEvent(&windowHover);
+        QDropEvent windowDrop(point,both,&valid,Qt::LeftButton,Qt::ShiftModifier);
+        dropEvent(&windowDrop);
+        if(!copyAccepted(windowEnter)||!copyAccepted(windowHover)||!copyAccepted(windowDrop))return false;
+        bool foundFirst=false,foundSecond=false;
+        for(const auto &doc:docs){foundFirst|=doc.path==first;foundSecond|=doc.path==second;}
+        if(!foundFirst||!foundSecond)return false;
+        for(const auto &path:{first,second}){QFile file(path);if(!file.open(QIODevice::ReadOnly)||file.readAll()!="fixture\n")return false;}
+        // Ordinary text-only drag still follows native QPlainTextEdit.
+        Editor text;text.resize(500,200);text.show();text.setPlainText("abc");
+        auto cursor=text.textCursor();cursor.movePosition(QTextCursor::End);text.setTextCursor(cursor);
+        QApplication::processEvents();
+        QMimeData words;words.setText("def");
+        const auto at=text.cursorRect().center();
+        QDragEnterEvent textEnter(at,Qt::CopyAction,&words,Qt::LeftButton,Qt::NoModifier);
+        QApplication::sendEvent(text.viewport(),&textEnter);
+        QDropEvent textDrop(at,Qt::CopyAction,&words,Qt::LeftButton,Qt::NoModifier);
+        QApplication::sendEvent(text.viewport(),&textDrop);
+        if(!textEnter.isAccepted()||!textDrop.isAccepted()||text.toPlainText()!="abcdef")return false;
+        fprintf(stderr,"MYTED_FILE_DROP_COPY_PASS\n");
+        return true;
+    }
+
     bool pairedDelimiterSmoke() {
         Editor e;e.resize(600,240);e.highlight->overrideLanguage="Plain Text";
         e.show();QApplication::processEvents();
@@ -2901,6 +2987,7 @@ static std::optional<int> runWindowChecks(QApplication &app) {
         return QtChecks().mappedEditSmoke() ? 0 : 97;
     if (qEnvironmentVariableIsSet("MYTED_LARGE_SMOKE"))
         return QtChecks().largeSmoke() ? 0 : 85;
+    if(qEnvironmentVariableIsSet("MYTED_FILE_DROP_COPY_SMOKE"))return QtChecks().fileDropCopySmoke()?0:165;
     if (qEnvironmentVariableIsSet("MYTED_FILE_SMOKE"))
         return QtChecks().fileSmoke() ? 0 : 134;
     if (qEnvironmentVariableIsSet("MYTED_ARCHIVE_SMOKE"))

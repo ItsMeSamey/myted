@@ -2,6 +2,7 @@
 #include "highlight.hpp"
 #include "history_graph.hpp"
 #include "surface_palette.hpp"
+#include "file_drop.hpp"
 #include <QVarLengthArray>
 inline void coalesceScrollBar(QScrollBar *bar,QObject *owner,std::function<bool()> alive) {
             auto *frame = new QTimer(bar);
@@ -415,7 +416,7 @@ public:
     int visibleGutterWidth() const { return gutterWidth(); }
 
 public:
-    std::function<void(const QList<QUrl> &)> fileDrop;
+    std::function<bool(const QStringList &)> fileDrop;
     std::function<void(bool)> pageScroll;
     // A clipped presentation host supplies smooth pixel scrolling while
     // QPlainTextEdit retains its native lazy visual-line layout and hit test.
@@ -1211,23 +1212,31 @@ protected:
         QPlainTextEdit::wheelEvent(e);
     }
     void dragEnterEvent(QDragEnterEvent *e) override {
-        if (e->mimeData()->hasUrls()) {
-            e->acceptProposedAction();
+        if(retired_){e->ignore();return;}
+        if(e->mimeData()->hasUrls()){
+            ted_file_drop::finish(*e,fileDrop&&!ted_file_drop::paths(*e,true).isEmpty());
             return;
         }
         QPlainTextEdit::dragEnterEvent(e);
     }
     void dragMoveEvent(QDragMoveEvent *e) override {
-        if (e->mimeData()->hasUrls()) {
-            e->acceptProposedAction();
+        if(retired_){e->ignore();return;}
+        if(e->mimeData()->hasUrls()){
+            // No file stat on every pointer motion. Revalidate on drop.
+            ted_file_drop::finish(*e,fileDrop&&!ted_file_drop::paths(*e,false).isEmpty());
             return;
         }
         QPlainTextEdit::dragMoveEvent(e);
     }
     void dropEvent(QDropEvent *e) override {
-        if (e->mimeData()->hasUrls() && fileDrop) {
-            fileDrop(e->mimeData()->urls());
-            e->acceptProposedAction();
+        if(retired_){e->ignore();return;}
+        if(e->mimeData()->hasUrls()){
+            const auto paths=ted_file_drop::paths(*e,true);
+            // The callback may open a modal error and retire this editor.
+            // Hold its own copy and do not touch the originating editor
+            // after invoking it.
+            const auto open=fileDrop;
+            ted_file_drop::finish(*e,open&&!paths.isEmpty()&&open(paths));
             return;
         }
         QPlainTextEdit::dropEvent(e);

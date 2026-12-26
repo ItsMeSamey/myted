@@ -226,16 +226,15 @@ class Window : public QMainWindow {
         editor->highlight->overrideLanguage = o["syntax"].toString();
         editor->highlight->refresh();
     }
-    void reopenArchived(int i) {
+    bool reopenArchived(int i) {
         auto o = object(archive_take(model.get(), i));
-        if (o.contains("reopen")) {
-            openPath(o["reopen"].toString());
-            return;
-        }
+        if (o.contains("reopen"))
+            return openPath(o["reopen"].toString());
         if (o.isEmpty())
-            return;
+            return false;
         restoreDocument(o);
         persist();
+        return true;
     }
     Doc &current() { return docs[stack->currentIndex()]; }
     void chromeButton(QToolButton *b,QStyle::StandardPixmap symbol,bool compact=false){
@@ -323,11 +322,9 @@ class Window : public QMainWindow {
         name = object(workspace_add(model.get(), meta.constData()))["name"].toString();
         auto *e = new Editor;
         const QPointer<Editor> owner(e);
-        e->fileDrop = [this,owner](const QList<QUrl> &urls) {
-            if(!owner||owner->retired())return;
-            for (auto url : urls)
-                if (url.isLocalFile() && QFileInfo(url.toLocalFile()).isFile())
-                    openPath(url.toLocalFile());
+        e->fileDrop = [this,owner](const QStringList &paths) {
+            if(!owner||owner->retired())return false;
+            return openDroppedPaths(paths,owner.data());
         };
         e->highlight->path = path.isEmpty() ? name : path;
         themeEditor(e);
@@ -413,7 +410,7 @@ class Window : public QMainWindow {
             bar->setValue(bar->maximum());
         }
     }
-    void openLarge(QString path, qint64 offset = 0) {
+    bool openLarge(QString path, qint64 offset = 0) {
         add(path, {}, QFileInfo(path).fileName(), false, 0, "Paged UTF-8", "Read-only");
         auto &d = current();
         auto *editor = d.editor;
@@ -427,31 +424,38 @@ class Window : public QMainWindow {
                     break;
                 }
         };
-        loadPage(d, offset);
+        return loadPage(d, offset);
     }
-    void openPath(QString path) {
+    bool openPath(QString path) {
         if (path.isEmpty())
-            return;
+            return false;
         auto doc = object(workspace_open(model.get(), path.toUtf8().constData()));
         if (doc.contains("error")) {
             QMessageBox::warning(this, "Open", doc["error"].toString());
-            return;
+            return false;
         }
         if (doc.contains("focus")) {
             stack->setCurrentIndex(doc["focus"].toInt());
             updateUi();
             schedule();
-            return;
+            return true;
         }
-        if (doc.contains("archive")) {
-            reopenArchived(doc["archive"].toInt());
-            return;
-        }
-        if (doc["large"].toBool()) {
-            openLarge(doc["path"].toString());
-            return;
-        }
+        if (doc.contains("archive"))
+            return reopenArchived(doc["archive"].toInt());
+        if (doc["large"].toBool())
+            return openLarge(doc["path"].toString());
+        if(doc.isEmpty())return false;
         restoreDocument(doc);
+        return true;
+    }
+    bool openDroppedPaths(const QStringList &paths,Editor *origin=nullptr){
+        const QPointer<Editor> owner(origin);
+        bool opened=false;
+        for(const auto &path:paths){
+            if(origin&&(!owner||owner->retired()))break;
+            if(openPath(path))opened=true;
+        }
+        return opened;
     }
     bool saveMapped(Doc &d) { return !d.editor->document()->isModified() || updatePage(d, SavePage); }
     void restoreMapped(const QJsonObject &o) {
@@ -1445,14 +1449,14 @@ public:
 
 protected:
     void dragEnterEvent(QDragEnterEvent *e) override {
-        if (e->mimeData()->hasUrls())
-            e->acceptProposedAction();
+        ted_file_drop::finish(*e,!ted_file_drop::paths(*e,true).isEmpty());
+    }
+    void dragMoveEvent(QDragMoveEvent *e) override {
+        ted_file_drop::finish(*e,!ted_file_drop::paths(*e,false).isEmpty());
     }
     void dropEvent(QDropEvent *e) override {
-        for (auto url : e->mimeData()->urls())
-            if (url.isLocalFile() && QFileInfo(url.toLocalFile()).isFile())
-                openPath(url.toLocalFile());
-        e->acceptProposedAction();
+        const auto paths=ted_file_drop::paths(*e,true);
+        ted_file_drop::finish(*e,!paths.isEmpty()&&openDroppedPaths(paths));
     }
     void hideEvent(QHideEvent *event) override {QMainWindow::hideEvent(event);syncVisualExposure();}
     void showEvent(QShowEvent *event) override {QMainWindow::showEvent(event);syncVisualExposure();}
