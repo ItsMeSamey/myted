@@ -839,13 +839,14 @@ public:
         selectMatches(std::move(all));
     }
     void insertAll(const QString &value, bool paste = false, bool linewise = false,
-                   const QVarLengthArray<int,16> *targets = nullptr) {
+                   const QVarLengthArray<int,16> *targets = nullptr, bool smartNewline = false) {
         if (isReadOnly())
             return;
         auto positions = cursorState();
         const auto &edits=targets?*targets:positions;
         PlanView plan{};
-        std::unique_ptr<void, decltype(&edit_free)> owner(edit_prepare(history, edits.constData(),
+        std::unique_ptr<void, decltype(&edit_free)> owner(smartNewline ? edit_prepare_newline(history, edits.constData(), edits.size() / 2, &plan) :
+                                                        edit_prepare(history, edits.constData(),
                                                                        edits.size() / 2, value.utf16(),
                                                                        value.size(), paste, linewise, &plan),
                                                           edit_free);
@@ -1146,11 +1147,12 @@ protected:
             pasteAll();
             return;
         }
+        // Return/Enter from the keypad carries only an extra KeypadModifier.
+        // Keep popup/IME/paste and intentional other modifiers unchanged.
+        if ((k==Qt::Key_Return||k==Qt::Key_Enter) && !(mods & ~(Qt::ShiftModifier|Qt::KeypadModifier))) {
+            insertAll("\n", false, false, nullptr, true);e->accept();return;
+        }
         if (!(e->modifiers() & ~Qt::ShiftModifier)) {
-            if (e->key() == Qt::Key_Return || e->key() == Qt::Key_Enter) {
-                insertAll("\n");
-                return;
-            }
             if (e->key() == Qt::Key_Backtab) {
                 lineCommand("unindent");
                 return;
