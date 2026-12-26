@@ -48,6 +48,7 @@ fn diff_bounds(old: &[u16], new: &[u16]) -> EditBounds {
         inserted: new.len() - prefix - suffix,
     }
 }
+#[cfg(test)]
 pub fn diff(old: &[u16], new: &[u16]) -> Delta {
     let b = diff_bounds(old,new);
     Delta {
@@ -57,16 +58,25 @@ pub fn diff(old: &[u16], new: &[u16]) -> Delta {
     }
 }
 pub fn apply(text: &mut Vec<u16>, delta: Delta) -> bool {
-    let Some(end) = delta.offset.checked_add(delta.removed) else {
+    apply_edit(text, delta.offset, delta.removed, delta.inserted)
+}
+
+fn apply_edit(
+    text: &mut Vec<u16>,
+    offset: usize,
+    removed: usize,
+    inserted: impl IntoIterator<Item = u16>,
+) -> bool {
+    let Some(end) = offset.checked_add(removed) else {
         return false;
     };
     if end > text.len()
-        || text.get(delta.offset).is_some_and(|&c| low(c))
+        || text.get(offset).is_some_and(|&c| low(c))
         || text.get(end).is_some_and(|&c| low(c))
     {
         return false;
     }
-    text.splice(delta.offset..end, delta.inserted);
+    text.splice(offset..end, inserted);
     true
 }
 #[cfg(test)]
@@ -402,7 +412,8 @@ impl History {
             });
             return true;
         }
-        let delta = if pos >= 0 {
+        // Both forms borrow the caller’s UTF-16 until the splice completes.
+        let (start, removed, inserted) = if pos >= 0 {
             let start = pos as usize;
             let Some(end) = start.checked_add(removed) else {
                 return false;
@@ -416,36 +427,33 @@ impl History {
             if self.text[start..end] == *data {
                 return true;
             }
-            Delta {
-                offset: start,
-                removed,
-                inserted: data.to_vec(),
-            }
+            (start, removed, data)
         } else {
             if parent >= 0 && self.text == data {
                 return true;
             }
-            diff(&self.text, data)
+            let b = diff_bounds(&self.text, data);
+            (b.offset, b.removed, &data[b.offset..b.offset + b.inserted])
         };
         let mut replay = if parent < 0 {
             ReplayBudget::default()
         } else {
             ReplayBudget::after(
                 &self.nodes[parent as usize],
-                delta.offset,
-                delta.removed,
-                delta.inserted.len(),
+                start,
+                removed,
+                inserted.len(),
             )
         };
-        let next_len = self.text.len() - delta.removed + delta.inserted.len();
+        let next_len = self.text.len() - removed + inserted.len();
         if replay.needs_snapshot(next_len) {
             replay = ReplayBudget::default();
         }
-        let (offset, removed) = (delta.offset as i32, delta.removed);
-        let payload = (replay.depth != 0).then(|| pack(&delta.inserted));
+        let offset = start as i32;
+        let payload = (replay.depth != 0).then(|| pack(inserted));
         let lossless = self.retained_lossless &&
-            char::decode_utf16(delta.inserted.iter().copied()).all(|c|c.is_ok());
-        if !apply(&mut self.text, delta) {
+            char::decode_utf16(inserted.iter().copied()).all(|c|c.is_ok());
+        if !apply_edit(&mut self.text, start, removed, inserted.iter().copied()) {
             return false;
         }
         self.retained_lossless = lossless;
@@ -942,6 +950,25 @@ mod branch_tests {
             tree["nodes"][0][key] = value;
             assert!(History::validated(&tree.to_string()).is_none());
             tree["nodes"][0][key] = old;
+        }
+    }
+    #[test]
+    fn full_and_incremental_replacements_own_the_same_revision() {
+        let mut h = History::new();
+        let base: Vec<_> = "a😀z".encode_utf16().collect();
+        assert!(h.record(&base, -1, 0, base.len(), String::new(), vec![]));
+        let mut full = h.clone();
+        let expected: Vec<_> = "a日🌱z".encode_utf16().collect();
+        {
+            let input = expected.clone();
+            assert!(h.record(&input[1..4], 1, 2, input.len(), String::new(), vec![]));
+            assert!(full.record(&input, -1, 0, input.len(), String::new(), vec![]));
+        }
+        assert_eq!(json!(h), json!(full));
+        for history in [h, full] {
+            assert_eq!(history.text, expected);
+            assert_eq!(history.reconstruct(0).unwrap(), base);
+            assert_eq!(history.reconstruct(1).unwrap(), expected);
         }
     }
     #[test]
