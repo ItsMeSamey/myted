@@ -1632,6 +1632,10 @@ extern "C" int run_ui(int argc, char **argv) {
        (qEnvironmentVariable("MYTED_PRIVATE_NATIVE_DROP")!="1"||
         !QGuiApplication::platformName().startsWith("wayland")||
         !qEnvironmentVariableIsSet("WAYLAND_DISPLAY")||QFileInfo::exists("/home/a")))return 166;
+    if(qEnvironmentVariableIsSet("MYTED_NATIVE_DELETE_SMOKE")&&
+       (qEnvironmentVariable("MYTED_PRIVATE_NATIVE_DELETE")!="1"||
+        !QGuiApplication::platformName().startsWith("wayland")||
+        !qEnvironmentVariableIsSet("WAYLAND_DISPLAY")||QFileInfo::exists("/home/a")))return 168;
     auto lockPath = QString::fromUtf8(take(instance_lock_path()));
     if (lockPath.isEmpty()) {
         QMessageBox::warning(nullptr, "MyTed", "Cannot access the recovery directory.");

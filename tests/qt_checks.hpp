@@ -199,6 +199,72 @@ public:
         return true;
     }
 
+    bool physicalDeleteSmoke(){
+        Editor e;e.resize(600,240);e.highlight->overrideLanguage="Plain Text";e.show();QApplication::processEvents();
+        auto reset=[&](const QString &s,QList<Selection> cursors){e.setPlainText(s);e.selectMatches(std::move(cursors));};
+        auto key=[&](int k,Qt::KeyboardModifiers mods,const QString &text){
+            QKeyEvent event(QEvent::KeyPress,k,mods,text);QApplication::sendEvent(&e,&event);
+        };
+        auto same=[&](const QString &expected,int pos,const char *why){
+            if(e.toPlainText()==expected&&e.textCursor().position()==pos&&e.toPlainText().isValidUtf16())return true;
+            fprintf(stderr,"PHYSICAL_DELETE FAIL %s text=%s pos=%d\n",why,e.toPlainText().toUtf8().toHex().constData(),e.textCursor().position());return false;
+        };
+        const QString del(QChar(0x7f)),back(QChar(8));
+        reset("abc",{{1,1}});key(Qt::Key_Delete,Qt::NoModifier,del);
+        if(!same("ac",1,"native DEL payload"))return false;
+        e.undo();if(!same("abc",1,"undo DEL"))return false;
+        key(Qt::Key_Delete,Qt::KeypadModifier,del);if(!same("ac",1,"keypad DEL"))return false;
+        reset("abc",{{1,1}});key(Qt::Key_Backspace,Qt::NoModifier,back);if(!same("bc",0,"backspace"))return false;
+        reset("abc",{{1,1}});key(Qt::Key_Delete,Qt::NoModifier,{});if(!same("ac",1,"empty Delete payload"))return false;
+        reset("one two",{{0,0}});key(Qt::Key_Delete,Qt::ControlModifier,del);if(!same("two",0,"word Delete"))return false;
+        reset("one two",{{7,7}});key(Qt::Key_Backspace,Qt::ControlModifier,back);if(!same("one ",4,"word Backspace"))return false;
+        reset("a\nb",{{1,1}});key(Qt::Key_Delete,Qt::NoModifier,del);if(!same("ab",1,"join line"))return false;
+        reset("abc",{{3,1}});key(Qt::Key_Delete,Qt::NoModifier,del);if(!same("a",1,"selected Delete"))return false;
+        reset("abcd",{{0,0},{2,2}});key(Qt::Key_Delete,Qt::NoModifier,del);
+        if(!same("bd",0,"multiple carets")||e.extra.size()!=1||e.extra[0].pos!=1)return false;
+        for(const QString g:{QStringLiteral("😀"),QStringLiteral("e\u0301"),QStringLiteral("👩🏽‍💻")}){
+            reset(g+"x",{{0,0}});key(Qt::Key_Delete,Qt::NoModifier,del);if(!same("x",0,"whole grapheme forward"))return false;
+            reset(g+"x",{{int(g.size()),int(g.size())}});key(Qt::Key_Backspace,Qt::NoModifier,back);
+            if(!same("x",0,"whole grapheme backward"))return false;
+        }
+        reset("x",{{1,1}});const auto nodes=e.historyJson()["nodes"].toArray().size();
+        key(Qt::Key_Delete,Qt::NoModifier,del);if(!same("x",1,"EOF")||e.historyJson()["nodes"].toArray().size()!=nodes)return false;
+        for(const QString bad:{del,QString(QChar(0x85)),QStringLiteral("a")+del,QString(QChar(0xd800))}){
+            reset("ab",{{1,1}});key(Qt::Key_A,Qt::NoModifier,bad);if(!same("ab",1,"invalid physical text"))return false;
+            reset("ab",{{0,0},{2,2}});key(Qt::Key_A,Qt::GroupSwitchModifier,bad);if(!same("ab",0,"invalid AltGr text"))return false;
+        }
+        reset("",{{0,0}});const auto unicode=QStringLiteral("😀e\u0301\u200d");
+        key(Qt::Key_unknown,Qt::NoModifier,unicode);if(!same(unicode,int(unicode.size()),"valid Unicode text"))return false;
+        reset("ab",{{0,0},{2,2}});key(Qt::Key_E,Qt::GroupSwitchModifier,QStringLiteral("€"));
+        if(!same(QStringLiteral("€ab€"),1,"AltGr multi insert"))return false;
+        reset("",{{0,0}});QInputMethodEvent ime;ime.setCommitString(unicode);QApplication::sendEvent(&e,&ime);
+        if(!same(unicode,int(unicode.size()),"IME commit"))return false;
+        reset("abc",{{1,1}});e.setReadOnly(true);key(Qt::Key_Delete,Qt::NoModifier,del);
+        if(!same("abc",1,"read-only Delete"))return false;
+        e.setReadOnly(false);key(Qt::Key_Delete,Qt::NoModifier,del);if(!same("ac",1,"editable Delete"))return false;
+        fprintf(stderr,"PHYSICAL_DELETE PASS native-payload, keypad, word/selection, grapheme and UTF16 text/IME\n");return true;
+    }
+    bool nativeDeleteSmoke(){
+        if(qEnvironmentVariable("MYTED_PRIVATE_NATIVE_DELETE")!="1"||
+           !QGuiApplication::platformName().startsWith("wayland")||
+           !qEnvironmentVariableIsSet("WAYLAND_DISPLAY")||QFileInfo::exists("/home/a"))return false;
+        class NativeEditor final:public Editor{
+        public:
+            unsigned deletes=0;QString payload;
+        protected:
+            void keyPressEvent(QKeyEvent *e)override{
+                if(e->key()==Qt::Key_Delete){++deletes;payload=e->text();}
+                Editor::keyPressEvent(e);
+            }
+        } e;
+        e.resize(600,240);e.highlight->overrideLanguage="Plain Text";e.setPlainText("abc");e.selectMatches({{1,1}});
+        e.show();e.setFocus();QApplication::processEvents();
+        fprintf(stderr,"MYTED_NATIVE_DELETE_READY\n");fflush(stderr);
+        QElapsedTimer timer;timer.start();
+        while(timer.elapsed()<15000&&e.deletes==0){QApplication::processEvents();QThread::msleep(5);}
+        if(e.deletes!=1||e.toPlainText()!="ac"||e.textCursor().position()!=1)return false;
+        fprintf(stderr,"MYTED_NATIVE_DELETE_PASS payload=%s\n",e.payload.toUtf8().toHex().constData());return true;
+    }
     bool pairedDelimiterSmoke() {
         Editor e;e.resize(600,240);e.highlight->overrideLanguage="Plain Text";
         e.show();QApplication::processEvents();
@@ -3044,6 +3110,8 @@ static std::optional<int> runWindowChecks(QApplication &app) {
         fprintf(stderr,"EDITING_GROUP PASS paired delimiters, linewise clipboard, smart Return, repeated selection\n");
         return 0;
     }
+    if(qEnvironmentVariableIsSet("MYTED_PHYSICAL_DELETE_SMOKE"))return QtChecks().physicalDeleteSmoke()?0:168;
+    if(qEnvironmentVariableIsSet("MYTED_NATIVE_DELETE_SMOKE"))return QtChecks().nativeDeleteSmoke()?0:168;
     if(qEnvironmentVariableIsSet("MYTED_PAIRED_DELIMITER_SMOKE"))return QtChecks().pairedDelimiterSmoke()?0:165;
     if(qEnvironmentVariableIsSet("MYTED_MENU_NAVIGATION_SMOKE"))return QtChecks().menuNavigationSmoke()?0:156;
     if(qEnvironmentVariableIsSet("MYTED_LAYOUT_EDGE_SMOKE"))return QtChecks().layoutEdgeSmoke()?0:154;

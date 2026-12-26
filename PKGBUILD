@@ -82,6 +82,7 @@ check() {
         XDG_CONFIG_HOME="$drop_state/config" XDG_CACHE_HOME="$drop_state/cache" XDG_DATA_HOME="$drop_state/data" \
         DBUS_SESSION_BUS_ADDRESS="unix:path=$drop_state/no-bus" DBUS_SYSTEM_BUS_ADDRESS="unix:path=$drop_state/no-system" \
         QT_QPA_PLATFORM=offscreen MYTED_FILE_DROP_COPY_SMOKE=1 "$srcdir/target/release/myted"
+    QT_QPA_PLATFORM=offscreen XDG_STATE_HOME="$drop_state/state" MYTED_PHYSICAL_DELETE_SMOKE=1 "$srcdir/target/release/myted"
     rm -rf "$drop_state"
     local tab_state
     tab_state=$(mktemp -d "$srcdir/tab-life.XXXXXX")

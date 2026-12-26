@@ -29,6 +29,19 @@ fn select_line(t: &[u16], a: usize, b: usize) -> [usize; 2] {
     }
     range
 }
+// Restored/explicit cursor ranges can fall inside a UTF-16 surrogate
+// pair. Destructive operations must never leave half of a scalar behind.
+fn split_scalar(t: &[u16], p: usize) -> bool {
+    p > 0 && p < t.len()
+        && (0xd800..=0xdbff).contains(&t[p - 1])
+        && (0xdc00..=0xdfff).contains(&t[p])
+}
+fn scalar_safe_erase(t: &[u16], [anchor, pos]: [usize; 2]) -> [usize; 2] {
+    let (a, b) = (anchor.min(pos), anchor.max(pos));
+    let lo = a - usize::from(split_scalar(t, a));
+    let hi = b + usize::from(split_scalar(t, b));
+    if anchor <= pos { [lo, hi] } else { [hi, lo] }
+}
 fn word(t: &[u16], pos: usize, left: bool) -> Option<usize> {
     let from = start(t, pos);
     let to = end(t, pos);
@@ -241,6 +254,7 @@ fn command(t: &[u16], cursors: &[[usize; 2]], op: &str) -> Option<Value> {
                         target,
                     ]
                 };
+                let range = if op.starts_with("erase") { scalar_safe_erase(t, range) } else { range };
                 if seen.insert(range) {
                     ranges.push(range)
                 }
@@ -295,7 +309,7 @@ fn command(t: &[u16], cursors: &[[usize; 2]], op: &str) -> Option<Value> {
             }
             "backspace" | "delete" => {
                 if a != b {
-                    ranges.push([a, b]);
+                    ranges.push(scalar_safe_erase(t, [a, b]));
                     continue;
                 }
                 let back = op == "backspace";
@@ -311,25 +325,28 @@ fn command(t: &[u16], cursors: &[[usize; 2]], op: &str) -> Option<Value> {
                 }
                 let from = start(t, a);
                 let to = end(t, a);
-                let other = if back && a == from {
-                    a.saturating_sub(1)
+                let range = if back && a == from {
+                    [a, a.saturating_sub(1)]
                 } else if !back && a == to {
-                    (a + 1).min(t.len())
+                    [a, (a + 1).min(t.len())]
                 } else {
                     let text = String::from_utf16(&t[from..to]).ok()?;
                     let mut at = from;
-                    let mut boundary = a;
+                    let mut range = [a, a];
                     for g in text.graphemes(true) {
                         let next = at + g.encode_utf16().count();
                         if (back && next >= a) || (!back && next > a) {
-                            boundary = if back { at } else { next };
+                            range = if at < a && a < next {
+                                // A caret inside a grapheme erases it whole.
+                                if back { [next, at] } else { [at, next] }
+                            } else { [a, if back { at } else { next }] };
                             break;
                         }
                         at = next;
                     }
-                    boundary
+                    range
                 };
-                ranges.push([a, other])
+                ranges.push(range)
             }
             _ => return None,
         }
@@ -425,6 +442,28 @@ mod tests {
         assert_eq!(selected["linewise"], json!(false));
         assert_eq!(selected["text"], json!("tw"));
         assert_eq!(selected["ranges"], json!([[4,6]]));
+    }
+    #[test]
+    fn destructive_ranges_preserve_utf16_and_interior_graphemes() {
+        for g in ["😀", "e\u{301}", "👩🏽‍💻", "🇦🇺"] {
+            let t: Vec<_> = g.encode_utf16().collect();
+            for p in 1..t.len() {
+                assert_eq!(command(&t,&[[p,p]],"delete").unwrap()["ranges"],json!([[0,t.len()]]));
+                assert_eq!(command(&t,&[[p,p]],"backspace").unwrap()["ranges"],json!([[t.len(),0]]));
+            }
+        }
+        let t:Vec<_>="a😀b".encode_utf16().collect();
+        for op in ["delete","backspace","eraseLeft","eraseRight"] {
+            for r in [[1,2],[2,1],[2,3],[3,2]] {
+                assert_eq!(command(&t,&[r],op).unwrap()["ranges"],json!([[1,3]]));
+            }
+        }
+        let t:Vec<_>="😀 x".encode_utf16().collect();
+        assert_eq!(command(&t,&[[1,1]],"eraseLeft").unwrap()["ranges"],json!([[2,0]]));
+        assert_eq!(command(&t,&[[1,1]],"eraseRight").unwrap()["ranges"],json!([[0,3]]));
+        // A correctly bounded explicit combining-mark selection remains exact.
+        let t:Vec<_>="e\u{301}x".encode_utf16().collect();
+        assert_eq!(command(&t,&[[1,2]],"delete").unwrap()["ranges"],json!([[1,2]]));
     }
     #[test]
     fn graphemes() {

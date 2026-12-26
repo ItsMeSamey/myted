@@ -1298,6 +1298,14 @@ protected:
         }
         QPlainTextEdit::inputMethodEvent(e);
     }
+    // Physical Delete may carry DEL (U+007f) in its native text.
+    // Validate the entire UTF-16 payload, not just the first code unit.
+    // Format/combining characters and valid surrogate pairs are legitimate.
+    static bool physicalKeyText(const QString &text) {
+        if(text.isEmpty()||!text.isValidUtf16())return false;
+        for(QChar ch:text){const auto u=ch.unicode();if(u<0x20||(u>=0x7f&&u<=0x9f))return false;}
+        return true;
+    }
     void keyPressEvent(QKeyEvent *e) override {
         if(retired_){e->accept();return;}
         if (e->matches(QKeySequence::Undo) || (e->modifiers() == Qt::ControlModifier && e->key() == Qt::Key_Z)) {
@@ -1352,7 +1360,15 @@ protected:
         if ((k==Qt::Key_Return||k==Qt::Key_Enter) && !(mods & ~(Qt::ShiftModifier|Qt::KeypadModifier))) {
             insertAll("\n", false, false, nullptr, true);e->accept();return;
         }
-        if (!(e->modifiers() & ~Qt::ShiftModifier)) {
+        // Editing keys take precedence over the translated text payload.
+        // Platform Cut/Paste shortcuts above keep their normal precedence.
+        const bool ctrl=mods & Qt::ControlModifier;
+        if((k==Qt::Key_Backspace||k==Qt::Key_Delete)&&
+           !(mods&~(Qt::ControlModifier|Qt::ShiftModifier|Qt::KeypadModifier))){
+            if(k==Qt::Key_Backspace&&!ctrl&&eraseDelimiterPair()){e->accept();return;}
+            deleteAll(k==Qt::Key_Backspace,ctrl);e->accept();return;
+        }
+        if (!(mods & ~(Qt::ShiftModifier|Qt::KeypadModifier))) {
             if (e->key() == Qt::Key_Backtab) {
                 lineCommand("unindent");
                 return;
@@ -1365,19 +1381,19 @@ protected:
                     insertAll("\t");
                 return;
             }
-            if (!e->text().isEmpty() && e->text().front().unicode() >= 32) {
+            if (physicalKeyText(e->text())) {
                 if(e->text().size()==1&&typeDelimiter(e->text().front())){e->accept();return;}
-                insertAll(e->text());
-                return;
+                insertAll(e->text());e->accept();return;
             }
         }
-        bool ctrl = e->modifiers() & Qt::ControlModifier;
-        if (!(e->modifiers() & ~(Qt::ControlModifier | Qt::ShiftModifier))) {
-            if (e->key() == Qt::Key_Backspace || e->key() == Qt::Key_Delete) {
-                if(e->key()==Qt::Key_Backspace&&!ctrl&&eraseDelimiterPair()){e->accept();return;}
-                deleteAll(e->key() == Qt::Key_Backspace, ctrl);
-                return;
-            }
+        // Do not hand malformed text to Qt's fallback insertion path.
+        // Preserve non-text special keys and their native navigation.
+        if(!e->text().isEmpty()&&!physicalKeyText(e->text())&&
+           (k<Qt::Key_Escape||k==Qt::Key_unknown)&&
+           (!(mods&~(Qt::ShiftModifier|Qt::KeypadModifier))||mods.testFlag(Qt::GroupSwitchModifier))){
+            e->accept();return;
+        }
+        if (!(mods & ~(Qt::ControlModifier | Qt::ShiftModifier))) {
             if (ctrl && (e->key() == Qt::Key_Left || e->key() == Qt::Key_Right)) {
                 bool left = e->key() == Qt::Key_Left, shift = e->modifiers() & Qt::ShiftModifier;
                 applyRanges(command(shift ? (left ? "extendLeft" : "extendRight")
@@ -1423,8 +1439,7 @@ protected:
             }
             if (k == Qt::Key_Control || k == Qt::Key_Shift || k == Qt::Key_Alt || k == Qt::Key_Meta)
                 return;
-            if (!e->text().isEmpty() && e->text().front().unicode() >= 32 &&
-                e->modifiers().testFlag(Qt::GroupSwitchModifier)) {
+            if (physicalKeyText(e->text()) && mods.testFlag(Qt::GroupSwitchModifier)) {
                 insertAll(e->text());
                 return;
             }
