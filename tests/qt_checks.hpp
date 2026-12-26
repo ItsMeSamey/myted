@@ -78,6 +78,20 @@ public:
         for(const auto &doc:docs){foundFirst|=doc.path==first;foundSecond|=doc.path==second;}
         if(!foundFirst||!foundSecond)return false;
         for(const auto &path:{first,second}){QFile file(path);if(!file.open(QIODevice::ReadOnly)||file.readAll()!="fixture\n")return false;}
+        // A failed initial pager read must not register an empty document
+        // that a later open would focus as a false success.
+        const auto beforePage=docs.size();
+        const QPointer<Editor> previous=current().editor;
+        const auto missingPage=directory.filePath("unavailable-page.txt");
+        if(openLarge(missingPage)||docs.size()!=beforePage||current().editor!=previous)return false;
+        if(restoreDocument(QJsonObject{{"large",true},{"path",missingPage},{"dirty",false}})||
+           docs.size()!=beforePage||current().editor!=previous)return false;
+        {QFile file(missingPage);if(!file.open(QIODevice::WriteOnly)||file.write("now readable")!=12)return false;}
+        if(!openPath(missingPage)||current().path!=missingPage||current().editor->toPlainText()!="now readable")return false;
+        const auto lostPage=directory.filePath("missing-dirty");
+        if(!restoreDocument(QJsonObject{{"large",true},{"path",lostPage},{"dirty",true},
+                 {"name","recover"},{"text","unsaved page"}})||!current().path.isEmpty()||
+           current().editor->toPlainText()!="unsaved page"||!current().editor->document()->isModified())return false;
         // Ordinary text-only drag still follows native QPlainTextEdit.
         Editor text;text.resize(500,200);text.show();text.setPlainText("abc");
         auto cursor=text.textCursor();cursor.movePosition(QTextCursor::End);text.setTextCursor(cursor);

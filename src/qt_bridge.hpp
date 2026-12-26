@@ -85,6 +85,8 @@ int workspace_poll(void *);
 bool workspace_persist(void *, int, EditorView *, size_t, bool, int, bool);
 char *workspace_snapshot(const void *, size_t, EditorView *);
 char *archive_take(void *, int);
+char *archive_peek(const void *, int);
+bool archive_consume(void *, int, const char *);
 char *archive_list(const void *);
 void history_sync(void *, const int *, size_t);
 }

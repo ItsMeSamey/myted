@@ -552,6 +552,58 @@ extern "C" fn archive_take(w: &mut Workspace, index: i32) -> *mut c_char {
     };
     output(v.to_string())
 }
+// Peek without consuming. The exact serialized receipt stays valid only
+// if that slot still contains the same archive/closed-file value.
+fn archive_preview(w: &Workspace, index: i32) -> Option<std::borrow::Cow<'_, Value>> {
+    let i = usize::try_from(index).unwrap_or_else(|_| w.session.archived.len().saturating_sub(1));
+    if let Some(v) = w.session.archived.get(i) {
+        Some(std::borrow::Cow::Borrowed(v))
+    } else if index < 0 {
+        w.closed.last().map(|p| std::borrow::Cow::Owned(json!({"reopen":p})))
+    } else {
+        None
+    }
+}
+#[unsafe(no_mangle)]
+extern "C" fn archive_peek(w: &Workspace, index: i32) -> *mut c_char {
+    output(archive_preview(w,index).map(|v|v.to_string()).unwrap_or_else(|| "{}".into()))
+}
+// Compare serialization directly against the receipt without allocating a
+// second large archive string or parsing a second copy of dirty history.
+struct ArchiveReceipt<'a>(&'a [u8]);
+impl io::Write for ArchiveReceipt<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if !self.0.starts_with(buf) {
+            return Err(io::Error::new(io::ErrorKind::InvalidData,"archive receipt changed"));
+        }
+        self.0=&self.0[buf.len()..];
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> io::Result<()> { Ok(()) }
+}
+fn consume_archive(w: &mut Workspace,index: i32,expected: &[u8]) -> bool {
+    let Some(value)=archive_preview(w,index) else { return false; };
+    let mut compare=ArchiveReceipt(expected);
+    if serde_json::to_writer(&mut compare,value.as_ref()).is_err()||!compare.0.is_empty() {
+        return false;
+    }
+    drop(value);
+    let i=usize::try_from(index).unwrap_or_else(|_|w.session.archived.len().saturating_sub(1));
+    if i<w.session.archived.len(){
+        w.session.archived.remove(i);
+        w.structural_change=true;
+        true
+    }else if index<0{
+        w.closed.pop().is_some()
+    }else{
+        false
+    }
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn archive_consume(w: &mut Workspace,index: i32,expected: *const c_char) -> bool {
+    if expected.is_null(){return false;}
+    consume_archive(w,index,unsafe{input(expected)}.as_bytes())
+}
 #[unsafe(no_mangle)]
 extern "C" fn archive_list(w: &Workspace) -> *mut c_char {
     output(
@@ -589,6 +641,31 @@ extern "C" fn workspace_cycle(w: &Workspace, index: usize, back: bool) -> usize 
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn archive_open_receipt_is_peek_then_exact_consume() {
+        let mut w=Workspace::default();
+        w.session.archived.push(json!({"path":"/fixture/missing","large":true,"dirty":false}));
+        w.session.archived.push(json!({"path":"/fixture/other","text":"draft","dirty":true}));
+        let receipt=archive_preview(&w,0).unwrap().to_string();
+        assert_eq!(w.session.archived.len(),2);
+        assert!(!consume_archive(&mut w,1,receipt.as_bytes()));
+        assert!(!consume_archive(&mut w,0,b"{}"));
+        assert_eq!(w.session.archived.len(),2);
+        assert!(consume_archive(&mut w,0,receipt.as_bytes()));
+        assert_eq!(w.session.archived[0]["path"],"/fixture/other");
+        assert!(!consume_archive(&mut w,0,receipt.as_bytes()));
+        let second=archive_preview(&w,-1).unwrap().to_string();
+        assert!(consume_archive(&mut w,-1,second.as_bytes()));
+        assert!(w.session.archived.is_empty());
+        w.closed.push("/fixture/closed".into());
+        let closed=archive_preview(&w,-1).unwrap().to_string();
+        assert!(!consume_archive(&mut w,-1,b"{}"));
+        assert_eq!(w.closed.len(),1);
+        assert!(consume_archive(&mut w,-1,closed.as_bytes()));
+        assert!(w.closed.is_empty());
+    }
+
+
     use super::*;
     fn tab(path: &str) -> Tab {
         Tab {

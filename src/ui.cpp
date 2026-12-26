@@ -213,11 +213,9 @@ class Window : public QMainWindow {
     std::unique_ptr<void, decltype(&workspace_free)> model{workspace_new(), workspace_free};
     QJsonArray archived() const { return QJsonDocument::fromJson(take(archive_list(model.get()))).array(); }
     static constexpr int Keep = 1001;
-    void restoreDocument(const QJsonObject &o) {
-        if (o["large"].toBool()) {
-            restoreMapped(o);
-            return;
-        }
+    bool restoreDocument(const QJsonObject &o) {
+        if (o["large"].toBool())
+            return restoreMapped(o);
         add(o["path"].toString(), o["text"].toString(), o["name"].toString(), o["dirty"].toBool(),
             o["cursor"].toInt(), o["encoding"].toString("UTF-8"), o["newline"].toString("LF"),
             QByteArray::fromHex(o["baseline"].toString().toLatin1()));
@@ -225,15 +223,21 @@ class Window : public QMainWindow {
         editor->loadHistory(o["history"].toObject());
         editor->highlight->overrideLanguage = o["syntax"].toString();
         editor->highlight->refresh();
+        return true;
     }
     bool reopenArchived(int i) {
-        auto o = object(archive_take(model.get(), i));
-        if (o.contains("reopen"))
-            return openPath(o["reopen"].toString());
-        if (o.isEmpty())
-            return false;
-        restoreDocument(o);
-        persist();
+        const auto receipt=take(archive_peek(model.get(),i));
+        const auto o=QJsonDocument::fromJson(receipt).object();
+        if(o.isEmpty())return false;
+        const bool closed=o.contains("reopen");
+        if(!(closed?openPath(o["reopen"].toString()):restoreDocument(o)))return false;
+        // Do not destroy a saved archive or closed-file receipt until an
+        // actual document exists. Never consume a replacement at the index.
+        if(!archive_consume(model.get(),i,receipt.constData())){
+            notify("Archive changed while opening; not removed again");
+            return true;
+        }
+        if(!closed)persist();
         return true;
     }
     Doc &current() { return docs[stack->currentIndex()]; }
@@ -311,7 +315,8 @@ class Window : public QMainWindow {
         return true;
     }
     void add(QString path = {}, QString text = {}, QString name = {}, bool dirty = false, int pos = 0,
-             QString encoding = "UTF-8", QString newline = "LF", QByteArray baseline = {}) {
+             QString encoding = "UTF-8", QString newline = "LF", QByteArray baseline = {},
+             std::unique_ptr<Editor> prepared = {}) {
         auto meta = QJsonDocument(QJsonObject{{"path", path},
                                               {"name", name},
                                               {"encoding", encoding},
@@ -320,7 +325,7 @@ class Window : public QMainWindow {
                                               {"large", encoding == "Paged UTF-8"}})
                         .toJson(QJsonDocument::Compact);
         name = object(workspace_add(model.get(), meta.constData()))["name"].toString();
-        auto *e = new Editor;
+        auto *e = prepared?prepared.release():new Editor;
         const QPointer<Editor> owner(e);
         e->fileDrop = [this,owner](const QStringList &paths) {
             if(!owner||owner->retired())return false;
@@ -382,6 +387,10 @@ class Window : public QMainWindow {
             notify(page["error"].toString());
             return false;
         }
+        applyPage(d,page,request);
+        return true;
+    }
+    void applyPage(Doc &d,const QJsonObject &page,qint64 request,bool textAlready=false){
         d.largeSize = page["size"].toInteger();
         d.offset = page["offset"].toInteger();
         d.pageEnd = page["end"].toInteger();
@@ -389,7 +398,7 @@ class Window : public QMainWindow {
         if (request == SavePage)
             d.editor->markSaved();
         else {
-            d.editor->setPlainText(page["text"].toString());
+            if(!textAlready)d.editor->setPlainText(page["text"].toString());
             d.editor->loadHistory(page["history"].toObject());
             d.editor->document()->setModified(false);
         }
@@ -399,7 +408,6 @@ class Window : public QMainWindow {
             persist();
         else
             schedule();
-        return true;
     }
     bool loadPage(Doc &d, qint64 offset) { return updatePage(d, qMax(qint64(0), offset)); }
     void navigatePage(Doc &d, bool down) {
@@ -411,7 +419,17 @@ class Window : public QMainWindow {
         }
     }
     bool openLarge(QString path, qint64 offset = 0) {
-        add(path, {}, QFileInfo(path).fileName(), false, 0, "Paged UTF-8", "Read-only");
+        // The first page is the open receipt. Use the actual Pager that
+        // will own the new document; do not register a blank placeholder,
+        // reopen the file, or persist a rollback on a failed read.
+        auto prepared=std::make_unique<Editor>();
+        const auto page=prepared->page(path,qMax(qint64(0),offset));
+        if(page.isEmpty()||page.contains("error")){
+            notify(page["error"].toString("Unable to open initial page"));
+            return false;
+        }
+        add(path,page["text"].toString(),QFileInfo(path).fileName(),false,0,
+            "Paged UTF-8","Read-only",{},std::move(prepared));
         auto &d = current();
         auto *editor = d.editor;
         editor->setReadOnly(true);
@@ -424,7 +442,8 @@ class Window : public QMainWindow {
                     break;
                 }
         };
-        return loadPage(d, offset);
+        applyPage(d,page,qMax(qint64(0),offset),true);
+        return true;
     }
     bool openPath(QString path) {
         if (path.isEmpty())
@@ -444,9 +463,7 @@ class Window : public QMainWindow {
             return reopenArchived(doc["archive"].toInt());
         if (doc["large"].toBool())
             return openLarge(doc["path"].toString());
-        if(doc.isEmpty())return false;
-        restoreDocument(doc);
-        return true;
+        return !doc.isEmpty()&&restoreDocument(doc);
     }
     bool openDroppedPaths(const QStringList &paths,Editor *origin=nullptr){
         const QPointer<Editor> owner(origin);
@@ -458,10 +475,9 @@ class Window : public QMainWindow {
         return opened;
     }
     bool saveMapped(Doc &d) { return !d.editor->document()->isModified() || updatePage(d, SavePage); }
-    void restoreMapped(const QJsonObject &o) {
+    bool restoreMapped(const QJsonObject &o) {
         auto path = o["path"].toString();
-        if (QFileInfo(path).isFile()) {
-            openLarge(path, o["offset"].toString().toLongLong());
+        if (QFileInfo(path).isFile()&&openLarge(path,o["offset"].toString().toLongLong())){
             auto &d = current();
             bool same = d.editor->restorePages(o);
             d.editor->highlight->overrideLanguage = o["syntax"].toString();
@@ -469,17 +485,20 @@ class Window : public QMainWindow {
             if (!o["dirty"].toBool()) {
                 if (same)
                     d.editor->loadHistory(o["history"].toObject());
-                return;
+                return true;
             }
             if (same && enablePageEdit(d)) {
                 d.editor->setPlainText(o["text"].toString());
                 d.editor->loadHistory(o["history"].toObject());
                 d.editor->document()->setModified(true);
-                return;
+                return true;
             }
         }
-        if (o["dirty"].toBool())
-            add({}, o["text"].toString(), o["name"].toString() + " (recovered page)", true);
+        if (o["dirty"].toBool()){
+            add({},o["text"].toString(),o["name"].toString()+" (recovered page)",true);
+            return true;
+        }
+        return false;
     }
     bool enablePageEdit(Doc &d) {
         if (!d.largeSize)
