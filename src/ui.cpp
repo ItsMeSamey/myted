@@ -649,6 +649,8 @@ class Window : public QMainWindow {
         auto result = object(workspace_rename(model.get(), index, name.toUtf8().constData()));
         if (result.contains("error"))
             return false;
+        if (result["name"].toString() == d.name)
+            return true;
         if (!persist()) {
             take(workspace_rename(model.get(), index, d.name.toUtf8().constData()));
             return false;
@@ -1034,6 +1036,9 @@ class Window : public QMainWindow {
     void preference(const char *key, bool value = true) {
         auto was = prefs;
         prefs = workspace_preferences(model.get(), key, value);
+        if (was.fontSize == prefs.fontSize && was.dark == prefs.dark && was.systemTitle == prefs.systemTitle &&
+            was.lineNumbers == prefs.lineNumbers && was.wrap == prefs.wrap)
+            return;
         if (prefs.systemTitle != was.systemTitle) {
             auto state = windowState();
             setWindowFlag(Qt::FramelessWindowHint, !prefs.systemTitle);
@@ -1054,7 +1059,20 @@ class Window : public QMainWindow {
                                                      : QPlainTextEdit::NoWrap);
         }
         refreshHistoryIfExposed();
-        persist();
+        // Zoom repeats and other view preferences do not justify a full
+        // synchronous recovery replacement per event. The Rust model fences
+        // the next write as structural, and the existing metadata debounce
+        // preserves any earlier content checkpoint.
+        schedule(true);
+    }
+    void setSyntaxOverride(const QString &name) {
+        auto *highlight = current().editor->highlight;
+        if (highlight->overrideLanguage == name)
+            return;
+        highlight->overrideLanguage = name;
+        highlight->refresh();
+        if (!persist() && !timer.isActive())
+            timer.start(5000);
     }
     void cycle(bool back) {
         tabs->setCurrentIndex(workspace_cycle(model.get(), stack->currentIndex(), back));
@@ -1192,7 +1210,7 @@ public:
             stack->setCurrentIndex(i);
             current().editor->setFocus();
             updateUi();
-            schedule();
+            schedule(true);
         });
         connect(tabs, &QTabBar::tabCloseRequested, this, [this](int i) {
             if (i < 0 || i >= docs.size())
@@ -1261,18 +1279,14 @@ public:
         auto *syntaxMenu = view->addMenu("Syntax");
         auto *automatic = syntaxMenu->addAction("Automatic");
         connect(automatic, &QAction::triggered, this, [this] {
-            current().editor->highlight->overrideLanguage.clear();
-            current().editor->highlight->refresh();
-            persist();
+            setSyntaxOverride({});
         });
         syntaxMenu->addSeparator();
         for (auto v : QJsonDocument::fromJson(take(syntax_languages())).array()) {
             auto name = v.toString();
             auto *a = syntaxMenu->addAction(name);
             connect(a, &QAction::triggered, this, [this, name] {
-                current().editor->highlight->overrideLanguage = name;
-                current().editor->highlight->refresh();
-                persist();
+                setSyntaxOverride(name);
             });
         }
         // Paging is a document-specific capability. The action shortcuts

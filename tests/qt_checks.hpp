@@ -1475,12 +1475,53 @@ public:
         return true;
     }
     bool metadataCheckpointSmoke(){
-        show();add({},"one two three","Metadata checkpoint");if(!persist())return false;
+        const auto stateRoot=qEnvironmentVariable("XDG_STATE_HOME");
+        if(stateRoot.isEmpty())return false;
+        const auto base=QDir(stateRoot).filePath("myted/session.json");
+        auto statPath=[&](struct stat &s){return ::stat(QFile::encodeName(base).constData(),&s)==0;};
+        auto same=[](const struct stat&a,const struct stat&b) {
+            return a.st_dev==b.st_dev&&a.st_ino==b.st_ino&&a.st_size==b.st_size&&
+                   a.st_mtim.tv_sec==b.st_mtim.tv_sec&&a.st_mtim.tv_nsec==b.st_mtim.tv_nsec;
+        };
+        show();
+        add({},"second","Other tab");
+        add({},"one two three","Metadata checkpoint");
+        if(!persist())return false;
+        const auto active=stack->currentIndex();
+        struct stat before{},unchanged{},after{};
+        if(!statPath(before))return false;
+        preference("lineNumbers",prefs.lineNumbers);
+        setSyntaxOverride(current().editor->highlight->overrideLanguage);
+        if(!renameScratch(active," Metadata checkpoint ")||timer.isActive()||!statPath(unchanged)||!same(before,unchanged))return false;
+        const auto beforeZoom=prefs.fontSize;
+        const bool larger=beforeZoom<20;
+        preference(larger?"larger":"smaller");
+        preference(larger?"larger":"smaller");
+        if(prefs.fontSize!=beforeZoom+(larger?2:-2)||contentPending||!timer.isActive()||timer.remainingTime()<1000||
+           !statPath(unchanged)||!same(before,unchanged))return false;
+        // Existing-tab switching should reset only metadata debounce, not
+        // admit content-rate recovery writes or block the GUI.
+        tabs->setCurrentIndex(active-1);
+        tabs->setCurrentIndex(active);
+        if(contentPending||!timer.isActive()||timer.remainingTime()<1000||!statPath(unchanged)||!same(before,unchanged))return false;
+        QDeadlineTimer deadline(5000);
+        while((timer.isActive()||writePoll.isActive())&&!deadline.hasExpired()){
+            QApplication::processEvents();QThread::msleep(2);
+        }
+        QFile saved(base);
+        if(timer.isActive()||writePoll.isActive()||!statPath(after)||same(before,after)||!saved.open(QIODevice::ReadOnly))return false;
+        const auto committed=QJsonDocument::fromJson(saved.readAll()).object();
+        if(committed["fontSize"].toInt()!=prefs.fontSize||committed["active"].toInt()!=active)return false;
         auto *e=current().editor;for(int i=0;i<20;++i){e->moveCursor(i%2?QTextCursor::Start:QTextCursor::End);}
         if(contentPending||!timer.isActive()||timer.remainingTime()<1000)return false;
         e->insertPlainText(" edit");if(!contentPending||timer.remainingTime()>275)return false;
         e->moveCursor(QTextCursor::Start);if(timer.remainingTime()>275)return false;
-        return persist()&&!timer.isActive()&&!contentPending;
+        tabs->setCurrentIndex(active-1);
+        if(!contentPending||timer.remainingTime()>275)return false;
+        tabs->setCurrentIndex(active);
+        if(!persist()||timer.isActive()||contentPending)return false;
+        fprintf(stderr,"MYTED_METADATA_WRITE_COALESCING_PASS\n");
+        return true;
     }
     bool recoveryWritePerf() {
         const bool small=qEnvironmentVariableIsSet("MYTED_RECOVERY_WRITE_SMALL");

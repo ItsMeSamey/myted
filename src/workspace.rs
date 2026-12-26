@@ -426,8 +426,10 @@ impl Workspace {
         {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        t.name = name.to_owned();
-        self.structural_change = true;
+        if t.name != name {
+            t.name = name.to_owned();
+            self.structural_change = true;
+        }
         Ok(t.label())
     }
 }
@@ -571,8 +573,9 @@ unsafe extern "C" fn workspace_preferences(
     value: bool,
 ) -> Preferences {
     if !action.is_null() {
+        let previous = w.prefs;
         w.prefs.change(unsafe { input(action) }, value);
-        w.structural_change = true;
+        w.structural_change |= w.prefs != previous;
     }
     w.prefs
 }
@@ -594,6 +597,28 @@ mod tests {
             newline: "LF".into(),
             ..Default::default()
         }
+    }
+    #[test]
+    fn no_op_metadata_does_not_mark_structure_changed() {
+        let mut w = Workspace::default();
+        w.register(tab(""));
+        w.structural_change = false; // a successfully checkpointed scratch tab
+        let name = w.tabs[0].name.clone();
+        w.rename(0, &format!("  {name}  ")).unwrap();
+        assert!(!w.structural_change);
+        w.prefs.font_size = 40;
+        unsafe { workspace_preferences(&mut w, c"larger".as_ptr(), true) };
+        assert!(!w.structural_change);
+        unsafe { workspace_preferences(&mut w, c"smaller".as_ptr(), true) };
+        assert_eq!(w.prefs.font_size, 39);
+        assert!(w.structural_change);
+        let enabled = w.prefs.line_numbers;
+        unsafe { workspace_preferences(&mut w, c"lineNumbers".as_ptr(), enabled) };
+        assert!(w.structural_change); // a no-op never clears pending changes
+        w.structural_change = false;
+        w.rename(0, "New name").unwrap();
+        assert!(w.structural_change);
+        assert_eq!(w.tabs[0].name, "New name");
     }
     #[test]
     fn clean_save_keeps_file_inode_and_still_reports_external_edits() {
