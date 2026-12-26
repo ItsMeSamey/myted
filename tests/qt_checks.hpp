@@ -5,10 +5,65 @@
 #include <QCryptographicHash>
 #include <QTemporaryDir>
 #include <QFile>
+#include <QScopeGuard>
 // Compiled into the same binary as the desktop application. Tests are only
 // entered via explicit MYTED_* switches in an isolated state directory.
 class QtChecks final : public Window {
 public:
+    bool nativeFileDropSmoke(){
+        if(qEnvironmentVariable("MYTED_PRIVATE_NATIVE_DROP")!="1"||
+           !QGuiApplication::platformName().startsWith("wayland")||
+           !qEnvironmentVariableIsSet("WAYLAND_DISPLAY")||QFileInfo::exists("/home/a"))return false;
+        QTemporaryDir directory;
+        if(!directory.isValid())return false;
+        const auto first=directory.filePath("native file.txt"),second=directory.filePath("native\nline.txt");
+        const QStringList expected{first,second};
+        for(const auto &path:expected){
+            QFile file(path);
+            if(!file.open(QIODevice::WriteOnly)||file.write("native fixture\n")!=15)return false;
+        }
+        resize(800,500);show();
+        QApplication::processEvents();
+        const auto before=docs.size();
+        const QPointer<Editor> origin=current().editor;
+        if(!origin||!origin->fileDrop)return false;
+        origin->setFocus();
+        const auto initial=origin->toPlainText();
+        unsigned calls=0,accepted=0;
+        const auto actual=origin->fileDrop;
+        origin->fileDrop=[&](const QStringList &paths){
+            ++calls;
+            if(paths!=expected)return false;
+            const bool ok=actual(paths);
+            if(ok)++accepted;
+            return ok;
+        };
+        auto restore=qScopeGuard([&]{if(origin)origin->fileDrop=actual;});
+        // The other private Wayland client supplies these exact raw URI
+        // bytes and initiates the compositor seat drag. No synthetic Qt
+        // events, clipboard or file picker are used in this branch.
+        const auto wire=QUrl::fromLocalFile(first).toEncoded()+"\r\n"+QUrl::fromLocalFile(second).toEncoded()+"\r\n";
+        fprintf(stderr,"MYTED_NATIVE_FILE_DROP_READY %s\n",wire.toHex().constData());fflush(stderr);
+        QElapsedTimer timer;timer.start();
+        while(timer.elapsed()<15000 && calls==0){
+            QApplication::processEvents();QThread::msleep(5);
+        }
+        if(calls!=1||accepted!=1||!origin||origin->retired()||origin->toPlainText()!=initial||
+           docs.size()!=before+2)return false;
+        bool foundFirst=false,foundSecond=false;
+        for(const auto &doc:docs){
+            if(doc.path==first)foundFirst=doc.editor->toPlainText()=="native fixture\n";
+            if(doc.path==second)foundSecond=doc.editor->toPlainText()=="native fixture\n";
+        }
+        if(!foundFirst||!foundSecond)return false;
+        for(const auto &path:expected){
+            QFile file(path);
+            if(!file.open(QIODevice::ReadOnly)||file.readAll()!="native fixture\n")return false;
+        }
+        fprintf(stderr,"MYTED_NATIVE_FILE_DROP_COPY_PASS\n");
+        return true;
+    }
+
     bool fileDropCopySmoke(){
         // Native Qt Wayland URI offers return a QByteArray from
         // QWaylandMimeData::retrieveData_sys. Base QMimeData::setData
@@ -3038,6 +3093,7 @@ static std::optional<int> runWindowChecks(QApplication &app) {
         return QtChecks().mappedEditSmoke() ? 0 : 97;
     if (qEnvironmentVariableIsSet("MYTED_LARGE_SMOKE"))
         return QtChecks().largeSmoke() ? 0 : 85;
+    if(qEnvironmentVariableIsSet("MYTED_NATIVE_FILE_DROP_SMOKE"))return QtChecks().nativeFileDropSmoke()?0:166;
     if(qEnvironmentVariableIsSet("MYTED_FILE_DROP_COPY_SMOKE"))return QtChecks().fileDropCopySmoke()?0:165;
     if (qEnvironmentVariableIsSet("MYTED_FILE_SMOKE"))
         return QtChecks().fileSmoke() ? 0 : 134;

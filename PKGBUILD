@@ -3,7 +3,7 @@ pkgname=itsmesamey.myted
 # The old unnamespaced package owns the same executable paths.
 conflicts=('myted')
 pkgver=0.1.0
-pkgrel=38
+pkgrel=39
 pkgdesc='Compact native text editor with branching history and large-file support'
 arch=('x86_64')
 url='https://github.com/ItsMeSamey/myted'
@@ -75,6 +75,14 @@ check() {
     QT_QPA_PLATFORM=offscreen XDG_STATE_HOME="$state" MYTED_SCROLL_END_SMOKE=1 "$srcdir/target/release/myted"
     QT_QPA_PLATFORM=offscreen XDG_STATE_HOME="$state" MYTED_SCROLL_LINES=30000 MYTED_SCROLL_SMOKE=1 "$srcdir/target/release/myted"
     QT_QPA_PLATFORM=offscreen XDG_STATE_HOME="$state" TMPDIR="$state" MYTED_FILE_SMOKE=1 "$srcdir/target/release/myted"
+    local drop_state
+    drop_state=$(mktemp -d "$srcdir/file-drop.XXXXXX")
+    mkdir -m700 "$drop_state/runtime"
+    env -u DISPLAY -u WAYLAND_DISPLAY HOME="$drop_state" TMPDIR="$drop_state" XDG_RUNTIME_DIR="$drop_state/runtime" XDG_STATE_HOME="$drop_state/state" \
+        XDG_CONFIG_HOME="$drop_state/config" XDG_CACHE_HOME="$drop_state/cache" XDG_DATA_HOME="$drop_state/data" \
+        DBUS_SESSION_BUS_ADDRESS="unix:path=$drop_state/no-bus" DBUS_SYSTEM_BUS_ADDRESS="unix:path=$drop_state/no-system" \
+        QT_QPA_PLATFORM=offscreen MYTED_FILE_DROP_COPY_SMOKE=1 "$srcdir/target/release/myted"
+    rm -rf "$drop_state"
     local tab_state
     tab_state=$(mktemp -d "$srcdir/tab-life.XXXXXX")
     mkdir -m700 "$tab_state/runtime"
