@@ -3,7 +3,7 @@ pkgname=itsmesamey.myted
 # The old unnamespaced package owns the same executable paths.
 conflicts=('myted')
 pkgver=0.1.0
-pkgrel=36
+pkgrel=37
 pkgdesc='Compact native text editor with branching history and large-file support'
 arch=('x86_64')
 url='https://github.com/ItsMeSamey/myted'
@@ -90,5 +90,7 @@ package() {
     install -Dm755 "$srcdir/target/release/myted" "$pkgdir/usr/bin/myted"
     install -Dm644 packaging/myted.desktop "$pkgdir/usr/share/applications/myted.desktop"
     install -Dm644 packaging/myted.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/myted.svg"
+    ln -s myted.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/myted-editor.svg"
     install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+    bash tests/launcher_alias.sh "$pkgdir"
 }
