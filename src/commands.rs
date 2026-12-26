@@ -232,6 +232,7 @@ fn command(t: &[u16], cursors: &[[usize; 2]], op: &str) -> Option<Value> {
     let mut ranges = vec![];
     let mut parts = vec![];
     let mut seen = BTreeSet::new();
+    let mut suffix = None;
     let lines = op == "clipboard" && cursors.iter().all(|[a, b]| a == b);
     for &[anchor, pos] in cursors {
         let (a, b) = (anchor.min(pos), anchor.max(pos));
@@ -291,20 +292,19 @@ fn command(t: &[u16], cursors: &[[usize; 2]], op: &str) -> Option<Value> {
             }
             "clipboard" => {
                 if lines {
-                    let [mut from, to] = line(t, a, b);
+                    let [from, to] = line(t, a, b);
                     if !seen.insert([from, to]) {
                         continue;
                     }
                     let mut part = String::from_utf16_lossy(&t[from..to]);
                     if end(t, b) == t.len() {
                         part.push('\n');
-                        from = from.saturating_sub(1)
+                        suffix = Some(from);
                     }
                     parts.push((a, part));
                     ranges.push([from, to]);
                 } else if a != b {
-                    parts.push((a, String::from_utf16_lossy(&t[a..b])));
-                    ranges.push([a, b]);
+                    ranges.push(scalar_safe_erase(t, [a, b]));
                 }
             }
             "backspace" | "delete" => {
@@ -351,6 +351,42 @@ fn command(t: &[u16], cursors: &[[usize; 2]], op: &str) -> Option<Value> {
             _ => return None,
         }
     }
+    // Like deleteLine, take the separator before the whole selected suffix.
+    if let Some(mut lo) = suffix {
+        for &[from, to] in seen.range(..[lo, lo]).rev() {
+            if to != lo {
+                break;
+            }
+            lo = from;
+        }
+        let mut target = Some([lo.saturating_sub(1), t.len()]);
+        ranges.retain_mut(|r| {
+            if r[0] < lo {
+                true
+            } else if let Some(span) = target.take() {
+                *r = span;
+                true
+            } else {
+                false
+            }
+        });
+    } else if op == "clipboard" && !lines {
+        // Copy each expanded span once. Keep touching selections distinct
+        // and retain the first admitted cursor of each group for cut.
+        let mut ordered: Vec<_> = ranges.iter().copied().zip(0..).collect();
+        ordered.sort_unstable();
+        let mut pending = ordered.into_iter().peekable();
+        ranges.fill([0, 0]);
+        while let Some(([lo, mut hi], mut slot)) = pending.next() {
+            while let Some(([_, end], i)) = pending.next_if(|([start, _], _)| *start < hi) {
+                hi = hi.max(end);
+                slot = slot.min(i);
+            }
+            ranges[slot] = [lo, hi];
+            parts.push((lo, String::from_utf16_lossy(&t[lo..hi])));
+        }
+        ranges.retain(|[lo, hi]| lo < hi);
+    }
     parts.sort_by_key(|p| p.0);
     if op == "duplicate" {
         let edits: Vec<_> = parts.into_iter().map(|(pos, s)| (pos, pos, s)).collect();
@@ -387,6 +423,19 @@ unsafe extern "C" fn editor_command(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cut_merges_only_overlapping_scalar_spans() {
+        let t: Vec<_> = "a😀bXY".encode_utf16().collect();
+        for (cursors, text, ranges) in [
+            (vec![[1,2],[3,2]], "😀", json!([[1,3]])),
+            (vec![[0,2],[4,2]], "a😀b", json!([[0,4]])),
+            (vec![[5,6],[3,2],[1,2],[4,4],[0,1]], "a\n😀\nY", json!([[5,6],[1,3],[0,1]])),
+            (vec![[4,2],[1,3],[0,2],[3,5]], "a😀bX", json!([[0,5]])),
+        ] {
+            assert_eq!(command(&t, &cursors, "clipboard").unwrap(),
+                       json!({"ranges":ranges,"text":text,"linewise":false}));
+        }
+    }
     #[test]
     fn next_occurrence_adjacent_nonoverlapping_wrap_and_utf16() {
         let t: Vec<_> = "aaaa".encode_utf16().collect();
