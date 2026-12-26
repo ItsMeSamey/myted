@@ -525,9 +525,9 @@ public:
         // This avoids depending on desktop DnD seat setup in offscreen Qt.
         QTemporaryFile fixture;
         if(!fixture.open()||fixture.write("drop fixture")!=12||!fixture.flush())return false;
-        const QList<QUrl> urls{QUrl::fromLocalFile(fixture.fileName())};
+        const QStringList paths{fixture.fileName()};
         add({}, "retired drop","Retired drop",false); old=current().editor;
-        QMetaObject::invokeMethod(old,[old,urls]{if(old&&old->fileDrop)old->fileDrop(urls);},Qt::QueuedConnection);
+        QMetaObject::invokeMethod(old,[old,paths]{if(old&&old->fileDrop)old->fileDrop(paths);},Qt::QueuedConnection);
         closeDoc();
         if(!replacement()||!old)return false;
         next=current().editor;count=docs.size();
@@ -540,7 +540,7 @@ public:
         }
         if(!replacement())return false;
         live=current().editor;
-        QMetaObject::invokeMethod(live,[live,urls]{if(live->fileDrop)live->fileDrop(urls);},Qt::QueuedConnection);
+        QMetaObject::invokeMethod(live,[live,paths]{if(live->fileDrop)live->fileDrop(paths);},Qt::QueuedConnection);
         QCoreApplication::sendPostedEvents(live,QEvent::MetaCall);
         check(current().path==fixture.fileName()&&current().editor->toPlainText()=="drop fixture","live file drop");
 

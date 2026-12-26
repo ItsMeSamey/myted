@@ -42,6 +42,7 @@ fn main() {
     for source in [
         "src/ui.cpp",
         "src/editor.hpp",
+        "src/file_drop.hpp",
         "src/sharp_style.hpp",
         "src/surface_palette.hpp",
         "src/icon_theme.hpp",
