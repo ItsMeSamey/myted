@@ -82,7 +82,14 @@ check() {
         XDG_CONFIG_HOME="$drop_state/config" XDG_CACHE_HOME="$drop_state/cache" XDG_DATA_HOME="$drop_state/data" \
         DBUS_SESSION_BUS_ADDRESS="unix:path=$drop_state/no-bus" DBUS_SYSTEM_BUS_ADDRESS="unix:path=$drop_state/no-system" \
         QT_QPA_PLATFORM=offscreen MYTED_FILE_DROP_COPY_SMOKE=1 "$srcdir/target/release/myted"
-    QT_QPA_PLATFORM=offscreen XDG_STATE_HOME="$drop_state/state" MYTED_PHYSICAL_DELETE_SMOKE=1 "$srcdir/target/release/myted"
+    local delete_state
+    delete_state=$(mktemp -d "$srcdir/physical-delete.XXXXXX")
+    mkdir -m700 "$delete_state/runtime"
+    env -u DISPLAY -u WAYLAND_DISPLAY HOME="$delete_state" TMPDIR="$delete_state" XDG_RUNTIME_DIR="$delete_state/runtime" XDG_STATE_HOME="$delete_state/state" \
+        XDG_CONFIG_HOME="$delete_state/config" XDG_CACHE_HOME="$delete_state/cache" XDG_DATA_HOME="$delete_state/data" \
+        DBUS_SESSION_BUS_ADDRESS="unix:path=$delete_state/no-bus" DBUS_SYSTEM_BUS_ADDRESS="unix:path=$delete_state/no-system" \
+        QT_QPA_PLATFORM=offscreen MYTED_PHYSICAL_DELETE_SMOKE=1 "$srcdir/target/release/myted"
+    rm -rf "$delete_state"
     rm -rf "$drop_state"
     local tab_state
     tab_state=$(mktemp -d "$srcdir/tab-life.XXXXXX")

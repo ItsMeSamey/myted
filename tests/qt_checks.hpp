@@ -242,7 +242,20 @@ public:
         reset("abc",{{1,1}});e.setReadOnly(true);key(Qt::Key_Delete,Qt::NoModifier,del);
         if(!same("abc",1,"read-only Delete"))return false;
         e.setReadOnly(false);key(Qt::Key_Delete,Qt::NoModifier,del);if(!same("ac",1,"editable Delete"))return false;
-        fprintf(stderr,"PHYSICAL_DELETE PASS native-payload, keypad, word/selection, grapheme and UTF16 text/IME\n");return true;
+        // Exercise the real mapped Pager/History with a tiny private file;
+        // no 33-MiB fixture is needed to force the direct paged-open route.
+        QTemporaryFile mapped;
+        if(!mapped.open()||mapped.write("abc\n")!=4||!mapped.flush()||!openLarge(mapped.fileName()))return false;
+        auto &d=current();auto *page=d.editor;
+        if(!d.largeSize||!page->isReadOnly()||page->toPlainText()!="abc\n")return false;
+        page->selectMatches({{1,1}});
+        QKeyEvent locked(QEvent::KeyPress,Qt::Key_Delete,Qt::NoModifier,del);
+        QApplication::sendEvent(page,&locked);
+        if(page->toPlainText()!="abc\n"||!enablePageEdit(d))return false;
+        QKeyEvent unlocked(QEvent::KeyPress,Qt::Key_Delete,Qt::NoModifier,del);
+        QApplication::sendEvent(page,&unlocked);
+        if(page->toPlainText()!="ac\n"||page->textCursor().position()!=1||!mapped.seek(0)||mapped.readAll()!="abc\n")return false;
+        fprintf(stderr,"PHYSICAL_DELETE PASS native-payload, keypad, word/selection, grapheme, UTF16 text/IME and mapped page\n");return true;
     }
     bool nativeDeleteSmoke(){
         if(qEnvironmentVariable("MYTED_PRIVATE_NATIVE_DELETE")!="1"||
