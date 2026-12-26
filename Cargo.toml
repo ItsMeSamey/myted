@@ -2,6 +2,7 @@
 name = "myted"
 version = "0.1.0"
 edition = "2024"
+exclude = ["/pkg/"]
 default-run = "myted"
 license = "MIT"
 

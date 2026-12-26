@@ -1,6 +1,20 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")"
+if [ -z "${SMALLTHINGZ_UI_ARCHIVE:-}" ]; then
+    pin=$(python3 scripts/stage_ui.py --pin) || exit 1
+    _ui_commit=${pin% *}
+    _ui_sha256=${pin#* }
+    archive="smallthingz-ui-$_ui_commit.tar.gz"
+    if [ ! -f "$archive" ]; then
+        tmp=$(mktemp "./$archive.XXXXXX")
+        trap 'rm -f "$tmp"' EXIT
+        curl -fLsS "https://codeload.github.com/SmallThingz/ui/tar.gz/$_ui_commit" -o "$tmp"
+        printf '%s  %s\n' "$_ui_sha256" "$tmp" | sha256sum -c -
+        mv "$tmp" "$archive"
+        trap - EXIT
+    fi
+fi
 cargo build --release --locked
 bin_dir="${MYTED_BIN_DIR:-$HOME/.local/bin}"
 data_dir="${XDG_DATA_HOME:-$HOME/.local/share}"

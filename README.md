@@ -6,6 +6,25 @@ A compact Linux text editor for notes, everyday editing and large files. MyTed u
 
 ## Install
 
+Python 3.9+ verifies the SmallThingz/ui archive against `ui.lock` before
+C++ compilation. makepkg fetches it automatically. install.sh uses curl and
+sha256sum if the archive is missing. For direct Cargo builds and tests,
+run the following once from the repository root or set
+`SMALLTHINGZ_UI_ARCHIVE` to an existing absolute archive path.
+
+```sh
+pin=$(python3 scripts/stage_ui.py --pin) || exit 1
+_ui_commit=${pin% *}
+_ui_sha256=${pin#* }
+curl -fLsS "https://codeload.github.com/SmallThingz/ui/tar.gz/$_ui_commit" -o "smallthingz-ui-$_ui_commit.tar.gz"
+```
+
+Keep the archive available for offline builds. The verified cache under
+`build/smallthingz` contains only MyTed and its required headers and licenses,
+keyed by content. Update the commit and archive SHA-256 in both ui.lock and
+PKGBUILD and regenerate .SRCINFO when changing the pin.
+
+
 On Arch Linux, build and install from this checkout with `makepkg -si`. The package declares runtime, build and optional grammar dependencies separately.
 
 You need Rust with Cargo (edition 2024), a C++17 compiler, Qt 6 development tools including `qmake6` and `rcc`, PCRE2 and pkg-config. Use Qt 6.9 or later for emoji font fallback.
@@ -65,7 +84,7 @@ sh tests/check.sh
 sh tests/grammars.sh
 ```
 
-The integration suite runs Qt offscreen with isolated session state. The grammar test needs network access. Rust owns the workspace, sessions, file I/O, text buffers, history, editing plans, search, highlighting and single-instance transport. The desktop window lives in `src/ui.cpp`. The editor and highlighter widgets are in `src/editor.hpp` and `src/highlight.hpp`. Their Rust interface is declared in `src/qt_bridge.hpp`. The offscreen widget checks in `tests/qt_checks.hpp` run against the same binary you install.
+The integration suite runs Qt offscreen with isolated session state. The grammar test needs network access. Rust owns the workspace, sessions, file I/O, text buffers, history, editing plans, search, highlighting and single-instance transport. In SmallThingz/ui under `native/applications/myted`, the desktop window lives in `src/ui.cpp`. The editor and highlighter widgets are in `src/editor.hpp` and `src/highlight.hpp`. Their Rust interface is declared in `src/qt_bridge.hpp`. The offscreen widget checks in `tests/qt_checks.hpp` run against the same binary you install.
 
 ## License
 

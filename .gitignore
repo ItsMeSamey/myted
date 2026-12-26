@@ -1,3 +1,5 @@
 /target
 
 /.tmp/
+/build/smallthingz/
+/smallthingz-ui-*.tar.gz

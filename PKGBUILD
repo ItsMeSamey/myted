@@ -3,11 +3,11 @@ pkgname=itsmesamey.myted
 # The old unnamespaced package owns the same executable paths.
 conflicts=('myted')
 pkgver=0.1.0
-pkgrel=40
+pkgrel=41
 pkgdesc='Compact native text editor with branching history and large-file support'
 arch=('x86_64')
 url='https://github.com/ItsMeSamey/myted'
-license=('MIT')
+license=('MIT AND Apache-2.0')
 options=('!debug' '!lto')
 depends=('qt6-base>=6.9' 'glibc' 'libgcc' 'libstdc++' 'pcre2')
 makedepends=('rust' 'gcc' 'pkgconf')
@@ -17,30 +17,58 @@ optdepends=('curl: download optional syntax grammars'
             'noto-fonts: default editor font'
             'noto-fonts-emoji: emoji rendering')
 # Build from the checked-out source tree containing this PKGBUILD.
-source=()
-sha256sums=()
+_ui_commit=95633a1f32858e57c60e27f81774f5153612c82e
+_ui_sha256=8f6a12c047635095fffe057d213b80ecfb64822ec2ad046a60afc0429a1c10e3
+_ui_archive="smallthingz-ui-$_ui_commit.tar.gz"
+noextract=("$_ui_archive")
+makedepends+=(python)
+source+=("$_ui_archive::https://codeload.github.com/SmallThingz/ui/tar.gz/$_ui_commit")
+sha256sums+=("$_ui_sha256")
 
 prepare() {
     cd "$startdir"
+    local pin
+    pin=$(python3 scripts/stage_ui.py --pin) || return 1
+    [[ $pin == "$_ui_commit $_ui_sha256" ]] || { echo "ui.lock differs from PKGBUILD" >&2; return 1; }
     cargo fetch --locked --target x86_64-unknown-linux-gnu
 }
 
 build() {
     cd "$startdir"
+    export SMALLTHINGZ_UI_ARCHIVE="$srcdir/$_ui_archive"
     CARGO_TARGET_DIR="$srcdir/target" cargo build --release --frozen
 }
 
 check() {
     cd "$startdir"
+    export SMALLTHINGZ_UI_ARCHIVE="$srcdir/$_ui_archive"
+    local ui
+    ui=$(python3 scripts/stage_ui.py) || return 1
     # Headless private fixtures must not load the host GTK platform theme.
     unset QT_QPA_PLATFORMTHEME GTK_THEME
-    ${CXX:-c++} -std=c++17 -fPIC -no-pie tests/icon_theme.cpp -o "$srcdir/icon-theme-test" $(pkg-config --cflags --libs Qt6Widgets)
+    ${CXX:-c++} -std=c++17 -fPIC -no-pie -I"$ui/qt/include" "$ui/native/applications/myted/tests/icon_theme.cpp" -o "$srcdir/icon-theme-test" $(pkg-config --cflags --libs Qt6Widgets)
     QT_QPA_PLATFORM=offscreen "$srcdir/icon-theme-test"
     CARGO_TARGET_DIR="$srcdir/target" cargo test --frozen
     local state
     state=$(mktemp -d "$srcdir/test.XXXXXX")
     QT_QPA_PLATFORM=offscreen XDG_STATE_HOME="$state" MYTED_SMOKE=1 "$srcdir/target/release/myted"
-    QT_QPA_PLATFORM=offscreen XDG_STATE_HOME="$state" MYTED_LIVE_HIGHLIGHT_SMOKE=1 "$srcdir/target/release/myted"
+    # The live Rust fixture requires comment colors, absent in the basic lexer.
+    # Use the locked dependency's data without relying on personal grammars.
+    local syntax_home="$state/syntax-data"
+    cargo metadata --format-version=1 --frozen --filter-platform x86_64-unknown-linux-gnu |
+        python3 -I -c '
+import hashlib, json, sys
+from pathlib import Path
+manifest, = (Path(p["manifest_path"]) for p in json.load(sys.stdin)["packages"]
+             if p["name"] == "syntect" and p["version"] == "5.3.0")
+data = (manifest.parent / "assets/default_newlines.packdump").read_bytes()
+if hashlib.sha256(data).hexdigest() != "d740b20c12e40b678b9f1012401e1969aaa5cd55f1ab329ffeb94d746b06a5c0":
+    raise SystemExit("Unexpected Syntect fixture digest")
+dest = Path(sys.argv[1]) / "myted/grammars/syntax.packdump"
+dest.parent.mkdir(parents=True, exist_ok=True)
+dest.write_bytes(data)
+' "$syntax_home" || return 1
+    env -u MYTED_LIVE_HIGHLIGHT_BASELINE QT_QPA_PLATFORM=offscreen XDG_STATE_HOME="$state" XDG_DATA_HOME="$syntax_home" MYTED_LIVE_HIGHLIGHT_SMOKE=1 "$srcdir/target/release/myted"
     local metadata_state
     metadata_state=$(mktemp -d "$srcdir/metadata.XXXXXX")
     QT_QPA_PLATFORM=offscreen XDG_STATE_HOME="$metadata_state" MYTED_METADATA_SMOKE=1 "$srcdir/target/release/myted"
@@ -108,5 +136,10 @@ package() {
     install -Dm644 packaging/myted.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/myted.svg"
     ln -s myted.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/myted-editor.svg"
     install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+    local ui
+    ui=$(python3 scripts/stage_ui.py --archive "$srcdir/$_ui_archive") || return 1
+    install -Dm644 "$ui/LICENSE.txt" "$pkgdir/usr/share/licenses/$pkgname/SmallThingz-Apache-2.0.txt"
+    install -Dm644 "$ui/native/applications/myted/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/MyTed-MIT.txt"
+    install -Dm644 "$ui/qt/include/smallthingz/LICENSE-myted" "$pkgdir/usr/share/licenses/$pkgname/Qt-MyTed-MIT.txt"
     bash tests/launcher_alias.sh "$pkgdir"
 }
