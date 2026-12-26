@@ -34,7 +34,7 @@ fn plan(edits: &mut [Edit], limit: i32, value: &[u16], paste: bool, linewise: bo
     let lines = value.strip_suffix(&[10]).unwrap_or(value);
     // A linewise clipboard has a real final LF. Unlike generic distributed
     // text, each copied logical line must keep its delimiter.
-    let distribute = paste && n == original && lines.split(|&c| c == 10).count() == n
+    let distribute = paste && (linewise || n == original) && lines.split(|&c| c == 10).count() == n
         && (!linewise || value.ends_with(&[10]));
     let mut parts = lines.split(|&c| c == 10);
     let mut delta = 0i64;
@@ -212,6 +212,14 @@ mod tests {
         assert_eq!(same.edits.len(), 1);
         assert_eq!(same.edits[0].len as usize, value.len());
         assert_eq!(same.edits[0].primary, 1);
+        // A,A,B means two distinct logical destinations, so distribute
+        // two copied lines once each rather than duplicate the whole block.
+        let mixed = prepare(&source, &[[0, 0], [0, 0], [4, 4]], &value, true, true).unwrap();
+        assert_eq!(mixed.edits.len(), 2);
+        assert_eq!(mixed.edits[0].primary, 1);
+        assert_eq!(mixed.edits[0].len, 3);
+        assert_eq!(mixed.edits[1].offset, 3);
+        assert_eq!(mixed.edits[1].len, 2);
         // One copied line repeated at distinct targets keeps LF at each.
         let one: Vec<_> = "x\n".encode_utf16().collect();
         let repeat=prepare(&source, &[[0, 0], [4, 4]], &one, true, true).unwrap();

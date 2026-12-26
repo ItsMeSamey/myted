@@ -2052,6 +2052,14 @@ static int smoke() {
         line.selectMatches({{1,1},{2,2}});
         line.pasteMime(&pair);
         if(line.toPlainText()!=QStringLiteral("α\nβ\nabc\ndef") || !line.extra.isEmpty())return 189;
+        line.setPlainText("abc\ndef");
+        line.selectMatches({{2,2},{1,1},{5,5}});
+        line.pasteMime(&pair);
+        if(line.toPlainText()!=QStringLiteral("α\nabc\nβ\ndef") ||
+           line.textCursor().position()!=2 || line.extra.size()!=1)return 195;
+        line.undo();
+        if(line.toPlainText()!="abc\ndef" || line.textCursor().position()!=2 ||
+           line.extra.size()!=2 || line.extra.first().pos!=1 || line.extra.last().pos!=5)return 196;
         line.setPlainText("abc");
         line.selectMatches({{1,1}});
         QMimeData plain;plain.setText("X\n");
