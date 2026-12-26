@@ -1,8 +1,8 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
   <title>MyTed</title>
-  <path fill="#559ad4" d="M8 9h35l13 13v33H8z"/>
-  <path fill="#80bdf0" d="M8 22h48v33H8z"/>
-  <path fill="#a5d3f6" d="M43 9v13h13z"/>
-  <path fill="#eef6ff" d="M16 30h32v5H16zm0 11h20v4H16z"/>
-  <path fill="#245b91" d="M40 38h4v12h-4z"/>
+  <path fill="#559ad4" d="M11 5h29l14 14v40H11z"/>
+  <path fill="#eef6ff" d="M15 9h23v14h12v32H15z"/>
+  <path fill="#a5d3f6" d="M40 9l10 10H40z"/>
+  <path fill="#80bdf0" d="M21 27h23v4H21zm0 10h14v4H21zm0 10h14v4H21z"/>
+  <path fill="#245b91" d="M39 34h8v3h-2v13h2v3h-8v-3h2V37h-2z"/>
 </svg>
