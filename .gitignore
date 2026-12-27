@@ -3,3 +3,6 @@
 /.tmp/
 /build/smallthingz/
 /smallthingz-ui-*.tar.gz
+
+/smallthingz-stage-*.py
+/build/smallthingz-verified/

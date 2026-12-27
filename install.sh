@@ -1,19 +1,31 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")"
-if [ -z "${SMALLTHINGZ_UI_ARCHIVE:-}" ]; then
-    pin=$(python3 scripts/stage_ui.py --pin) || exit 1
-    _ui_commit=${pin% *}
-    _ui_sha256=${pin#* }
-    archive="smallthingz-ui-$_ui_commit.tar.gz"
-    if [ ! -f "$archive" ]; then
-        tmp=$(mktemp "./$archive.XXXXXX")
+fetch_verified() {
+    checksum=$1
+    dest=$2
+    url=$3
+    if [ ! -f "$dest" ]; then
+        tmp=$(mktemp "./$dest.XXXXXX")
         trap 'rm -f "$tmp"' EXIT
-        curl -fLsS "https://codeload.github.com/SmallThingz/ui/tar.gz/$_ui_commit" -o "$tmp"
-        printf '%s  %s\n' "$_ui_sha256" "$tmp" | sha256sum -c -
-        mv "$tmp" "$archive"
+        curl -fLsS "$url" -o "$tmp"
+        printf '%s  %s\n' "$checksum" "$tmp" | sha256sum -c -
+        mv "$tmp" "$dest"
         trap - EXIT
     fi
+}
+pin=$(python3 -I -B scripts/stage_ui.py --pin) || exit 1
+_ui_commit=${pin% *}
+_ui_sha256=${pin#* }
+if [ -z "${SMALLTHINGZ_UI_ARCHIVE:-}" ]; then
+    fetch_verified "$_ui_sha256" "smallthingz-ui-$_ui_commit.tar.gz" \
+        "https://codeload.github.com/SmallThingz/ui/tar.gz/$_ui_commit"
+fi
+stage_pin=$(python3 -I -B scripts/stage_ui.py --stage-pin) || exit 1
+_ui_helper_sha256=${stage_pin% *}
+if [ -z "${SMALLTHINGZ_UI_HELPER:-}" ]; then
+    fetch_verified "$_ui_helper_sha256" "smallthingz-stage-$_ui_helper_sha256.py" \
+        "https://raw.githubusercontent.com/SmallThingz/ui/$_ui_commit/scripts/stage_ui.py"
 fi
 cargo build --release --locked
 bin_dir="${MYTED_BIN_DIR:-$HOME/.local/bin}"

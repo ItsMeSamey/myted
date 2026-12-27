@@ -17,25 +17,32 @@ optdepends=('curl: download optional syntax grammars'
             'noto-fonts: default editor font'
             'noto-fonts-emoji: emoji rendering')
 # Build from the checked-out source tree containing this PKGBUILD.
-_ui_commit=e6b2ee768ffb8f543bede89a07b5f05acf8ad9f9
-_ui_sha256=6c6805c52d6a8e638f0ddbf6cef3c7e2b79ce9616d6c00fb438579858c934072
+_ui_commit=8e60b166126683569d5b94ef94e81e615114235e
+_ui_sha256=a06130e05cb32b465918b977f9aa69aecfc716cf31f54e8ad122a9a9939b62a3
+_ui_helper_sha256=93556d3a89a62181fccd0538689b7476e2ce450c859044e4d68773caae5af295
+_ui_selection_sha256=7702da932d47d8eae8d506ee3146c45f3dd8b3d4c00e0e1cf15a6f3bccb9fdf5
 _ui_archive="smallthingz-ui-$_ui_commit.tar.gz"
-noextract=("$_ui_archive")
+_ui_helper="smallthingz-stage-$_ui_helper_sha256.py"
+noextract=("$_ui_archive" "$_ui_helper")
 makedepends+=(python)
-source+=("$_ui_archive::https://codeload.github.com/SmallThingz/ui/tar.gz/$_ui_commit")
-sha256sums+=("$_ui_sha256")
+source+=("$_ui_archive::https://codeload.github.com/SmallThingz/ui/tar.gz/$_ui_commit"
+         "$_ui_helper::https://raw.githubusercontent.com/SmallThingz/ui/$_ui_commit/scripts/stage_ui.py")
+sha256sums+=("$_ui_sha256" "$_ui_helper_sha256")
 
 prepare() {
     cd "$startdir"
     local pin
-    pin=$(python3 scripts/stage_ui.py --pin) || return 1
+    pin=$(python3 -I -B scripts/stage_ui.py --pin) || return 1
     [[ $pin == "$_ui_commit $_ui_sha256" ]] || { echo "ui.lock differs from PKGBUILD" >&2; return 1; }
+    pin=$(python3 -I -B scripts/stage_ui.py --stage-pin) || return 1
+    [[ $pin == "$_ui_helper_sha256 $_ui_selection_sha256" ]] || { echo "ui.stage.lock differs from PKGBUILD" >&2; return 1; }
     cargo fetch --locked --target x86_64-unknown-linux-gnu
 }
 
 build() {
     cd "$startdir"
     export SMALLTHINGZ_UI_ARCHIVE="$srcdir/$_ui_archive"
+    export SMALLTHINGZ_UI_HELPER="$srcdir/$_ui_helper"
     # Reuse an explicitly chosen Cargo target in build, check and package.
     CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$srcdir/target}" cargo build --release --frozen
 }
@@ -44,8 +51,9 @@ check() {
     cd "$startdir"
     local cargo_target="${CARGO_TARGET_DIR:-$srcdir/target}"
     export SMALLTHINGZ_UI_ARCHIVE="$srcdir/$_ui_archive"
+    export SMALLTHINGZ_UI_HELPER="$srcdir/$_ui_helper"
     local ui
-    ui=$(python3 scripts/stage_ui.py) || return 1
+    ui=$(python3 -I -B scripts/stage_ui.py) || return 1
     # Headless private fixtures must not load the host GTK platform theme.
     unset QT_QPA_PLATFORMTHEME GTK_THEME
     ${CXX:-c++} -std=c++17 -fPIC -no-pie -I"$ui/qt/include" "$ui/native/applications/myted/tests/icon_theme.cpp" -o "$srcdir/icon-theme-test" $(pkg-config --cflags --libs Qt6Widgets)
@@ -146,7 +154,7 @@ package() {
     ln -s myted.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/myted-editor.svg"
     install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
     local ui
-    ui=$(python3 scripts/stage_ui.py --archive "$srcdir/$_ui_archive") || return 1
+    ui=$(python3 -I -B scripts/stage_ui.py --archive "$srcdir/$_ui_archive" --helper "$srcdir/$_ui_helper") || return 1
     install -Dm644 "$ui/LICENSE.txt" "$pkgdir/usr/share/licenses/$pkgname/SmallThingz-Apache-2.0.txt"
     install -Dm644 "$ui/native/applications/myted/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/MyTed-MIT.txt"
     install -Dm644 "$ui/qt/include/smallthingz/LICENSE-myted" "$pkgdir/usr/share/licenses/$pkgname/Qt-MyTed-MIT.txt"

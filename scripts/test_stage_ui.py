@@ -1,103 +1,110 @@
+"""MyTed compatibility and trusted-bootstrap argument tests.
+
+Archive parsing and adversarial cache tests live in SmallThingz/ui.
+"""
 import hashlib
-import io
+import os
 from pathlib import Path
-import tarfile
+import subprocess
+import sys
 import tempfile
 import unittest
 
-from stage_ui import MODULE, SUPPORT, stage
+CLI = Path(__file__).resolve().with_name("stage_ui.py")
 
 
-class StageTest(unittest.TestCase):
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+class ConsumerStageTest(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.base = Path(tmp.name)
-        self.lock = self.base / "ui.lock"
-        self.cache = self.base / "cache"
         self.rev = "a" * 40
         self.archive = self.base / f"smallthingz-ui-{self.rev}.tar.gz"
-        self.prefix = f"ui-{self.rev}/"
-        self.make()
+        self.archive.write_bytes(b"fixture archive; parser is not under test")
+        self.selection = self.base / "ui.sources.sha256"
+        self.selection.write_bytes(b"fixture selection")
+        source = b"""def stage_verified_selection(data, commit, digest, selection, selection_digest,
+                             helper_digest, cache, policy, namespace):
+    assert policy == 'content-json-v1' and namespace == ''
+    assert commit == 'a' * 40
+    return cache / 'delegated'
+"""
+        self.helper_sha = digest(source)
+        self.helper = self.base / f"smallthingz-stage-{self.helper_sha}.py"
+        self.helper.write_bytes(source)
+        self.lock = self.base / "ui.lock"
+        self.lock.write_text(f"_ui_commit={self.rev}\n_ui_sha256={digest(self.archive.read_bytes())}\n")
+        self.stage_lock = self.base / "ui.stage.lock"
+        self.stage_lock.write_text(f"_ui_helper_sha256={self.helper_sha}\n"
+                                   f"_ui_selection_sha256={digest(self.selection.read_bytes())}\n")
 
-    def make(self, extra=None, kind=tarfile.REGTYPE):
-        with tarfile.open(self.archive, "w:gz") as out:
-            entry = tarfile.TarInfo(self.prefix + str(MODULE / "demo.cpp"))
-            entry.size = 2
-            out.addfile(entry, io.BytesIO(b"ok"))
-            for path in sorted(SUPPORT | {MODULE / "LICENSE"}):
-                out.addfile(tarfile.TarInfo(self.prefix + str(path)))
-            if extra:
-                entry = tarfile.TarInfo(extra)
-                entry.type = kind
-                entry.linkname = "../../outside"
-                out.addfile(entry)
-        digest = hashlib.sha256(self.archive.read_bytes()).hexdigest()
-        self.lock.write_text(f"_ui_commit={self.rev}\n_ui_sha256={digest}\n")
+    def invoke(self, *args, **overrides):
+        env = {k: v for k, v in os.environ.items()
+               if not k.startswith("SMALLTHINGZ_UI_")}
+        env.update(overrides)
+        return subprocess.run([sys.executable, "-I", "-B", str(CLI), *map(str, args)],
+                              cwd=self.base, env=env, capture_output=True, text=True)
 
-    def prepare(self):
-        return stage(self.lock, None, self.cache)
+    def test_metadata_legacy_and_stage_pin(self):
+        self.archive.unlink()
+        self.helper.unlink()
+        result = self.invoke("--pin")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, f"{self.rev} {self.lock.read_text().split('=')[-1].strip()}\n")
+        result = self.invoke("--stage-pin")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, f"{self.helper_sha} {digest(self.selection.read_bytes())}\n")
 
-    def test_offline_and_warm(self):
-        root = self.prepare()
-        self.assertEqual((root / MODULE / "demo.cpp").read_bytes(), b"ok")
+    def test_metadata_is_data(self):
+        for path, option in [(self.lock, "--pin"), (self.stage_lock, "--stage-pin")]:
+            with self.subTest(option=option):
+                content = path.read_bytes()
+                for invalid in (content + b"echo unexpected\n", content.rstrip(b"\n"), b"x" * 300):
+                    path.write_bytes(invalid)
+                    self.assertNotEqual(self.invoke(option).returncode, 0)
+                path.write_bytes(content)
+                real = path.with_name(path.name + ".real")
+                path.rename(real)
+                path.symlink_to(real)
+                self.assertNotEqual(self.invoke(option).returncode, 0)
+                path.unlink()
+                real.rename(path)
 
-        def stats():
-            return {p: (p.stat().st_ino, p.stat().st_mtime_ns)
-                    for p in self.cache.rglob("*")}
+    def test_default_and_explicit_stage_arguments(self):
+        result = self.invoke()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "build/smallthingz/delegated")
+        cache = self.base / "new-cache"
+        result = self.invoke("--archive", self.archive, "--helper", self.helper, "--cache", cache)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), str(cache / "delegated"))
+        result = self.invoke(SMALLTHINGZ_UI_ARCHIVE=str(self.archive),
+                             SMALLTHINGZ_UI_HELPER=str(self.helper),
+                             SMALLTHINGZ_UI_CACHE=str(cache))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), str(cache / "delegated"))
 
-        before = stats()
-        self.assertEqual(root, self.prepare())
-        self.assertEqual(before, stats())
+    def test_unverified_helper_is_not_executed(self):
+        self.helper.write_bytes(b"raise AssertionError('UNVERIFIED_HELPER_EXECUTED')\n")
+        result = self.invoke()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("UI helper SHA-256 mismatch", result.stderr)
+        self.assertNotIn("UNVERIFIED_HELPER_EXECUTED", result.stderr)
 
-    def test_bad_hash_even_warm(self):
-        self.prepare()
-        self.archive.write_bytes(b"wrong")
-        with self.assertRaisesRegex(ValueError, "SHA-256"):
-            self.prepare()
-
-    def test_unrelated(self):
-        root = self.prepare()
-        self.make(self.prefix + "other/file")
-        self.assertEqual(root, self.prepare())
-        self.assertFalse((root / "other").exists())
-
-    def test_lock(self):
-        self.lock.write_text(self.lock.read_text() + "echo unexpected\n")
-        with self.assertRaises(ValueError):
-            self.prepare()
-
-    def test_paths(self):
-        for name in ("/absolute", "ui-other/file", self.prefix + "../outside",
-                     self.prefix + str(MODULE / "demo.cpp"), self.prefix + "x" * 161,
-                     self.prefix + "x/" * 33 + "file"):
-            with self.subTest(name=name), self.assertRaises(ValueError):
-                self.make(name)
-                self.prepare()
-        self.assertFalse(self.cache.exists())
-
-    def test_links_and_fifo(self):
-        for kind in (tarfile.SYMTYPE, tarfile.LNKTYPE, tarfile.FIFOTYPE):
-            with self.subTest(kind=kind), self.assertRaises(ValueError):
-                self.make(self.prefix + "link", kind)
-                self.prepare()
-        self.assertFalse(self.cache.exists())
-
-    def test_cache_links(self):
-        self.cache.symlink_to(self.base)
-        with self.assertRaises(ValueError):
-            self.prepare()
-        self.cache.unlink()
-        root = self.prepare()
-        (root / MODULE).rename(self.base / "outside")
-        (root / MODULE).symlink_to(self.base / "outside")
-        with self.assertRaises(ValueError):
-            self.prepare()
-
-    def test_cache_drift(self):
-        (self.prepare() / MODULE / "demo.cpp").write_bytes(b"no")
-        with self.assertRaises(ValueError):
-            self.prepare()
+    def test_manifest_and_archive_are_checked_before_helper(self):
+        for path, error in [(self.selection, "UI selection SHA-256 mismatch"),
+                            (self.archive, "UI SHA-256 mismatch")]:
+            with self.subTest(error=error):
+                original = path.read_bytes()
+                path.write_bytes(b"tampered")
+                result = self.invoke()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(error, result.stderr)
+                path.write_bytes(original)
 
 
 if __name__ == "__main__":

@@ -6,24 +6,35 @@ A compact Linux text editor for notes, everyday editing and large files. MyTed u
 
 ## Install
 
-Python 3.9+ verifies the SmallThingz/ui archive against `ui.lock` before
-C++ compilation. makepkg fetches it automatically. install.sh uses curl and
-sha256sum if the archive is missing. For direct Cargo builds and tests,
-run the following once from the repository root or set
-`SMALLTHINGZ_UI_ARCHIVE` to an existing absolute archive path.
+Python 3.9+ verifies the pinned SmallThingz/ui archive, separately pinned
+shared staging helper, and exact source manifest before C++ compilation.
+makepkg fetches both artifacts automatically. install.sh downloads missing
+artifacts with curl and verifies both SHA-256 checksums. For direct Cargo
+builds, fetch the same artifacts once from the repository root:
 
 ```sh
-pin=$(python3 scripts/stage_ui.py --pin) || exit 1
+pin=$(python3 -I -B scripts/stage_ui.py --pin) || exit 1
 _ui_commit=${pin% *}
 _ui_sha256=${pin#* }
-curl -fLsS "https://codeload.github.com/SmallThingz/ui/tar.gz/$_ui_commit" -o "smallthingz-ui-$_ui_commit.tar.gz"
+stage_pin=$(python3 -I -B scripts/stage_ui.py --stage-pin) || exit 1
+_ui_helper_sha256=${stage_pin% *}
+archive="smallthingz-ui-$_ui_commit.tar.gz"
+helper="smallthingz-stage-$_ui_helper_sha256.py"
+curl -fLsS "https://codeload.github.com/SmallThingz/ui/tar.gz/$_ui_commit" -o "$archive"
+curl -fLsS "https://raw.githubusercontent.com/SmallThingz/ui/$_ui_commit/scripts/stage_ui.py" -o "$helper"
+printf '%s  %s\n' "$_ui_sha256" "$archive" "$_ui_helper_sha256" "$helper" | sha256sum -c -
 ```
 
-Keep the archive available for offline builds. The verified cache under
-`build/smallthingz` contains only MyTed and its required headers and licenses,
-keyed by content. Update the commit and archive SHA-256 in both ui.lock and
-PKGBUILD and regenerate .SRCINFO when changing the pin.
-
+Keep both artifacts for offline builds, or set SMALLTHINGZ_UI_ARCHIVE and
+SMALLTHINGZ_UI_HELPER to existing absolute paths. The private verified
+cache under build/smallthingz contains only the exact selected MyTed
+sources, headers and notices, with its existing content-derived key.
+Entries must be mode 0644; the stager rejects drift without rewriting it.
+If a legacy cache was created under a restrictive umask, use a new clean
+cache with SMALLTHINGZ_UI_CACHE=build/smallthingz-verified rather than
+altering the existing one. Update ui.lock, ui.stage.lock, ui.sources.sha256
+and the matching PKGBUILD metadata together when changing a pin; regenerate
+.SRCINFO. The shared bootstrap is Apache-2.0, with its license in scripts.
 
 On Arch Linux, build and install from this checkout with `makepkg -si`. The package declares runtime, build and optional grammar dependencies separately.
 

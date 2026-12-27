@@ -7,29 +7,54 @@ fn query(key: &str) -> String {
     assert!(out.status.success());
     String::from_utf8(out.stdout).unwrap().trim().into()
 }
-fn main() {
-    println!("cargo:rerun-if-changed=ui.lock");
-    println!("cargo:rerun-if-changed=scripts/stage_ui.py");
-    println!("cargo:rerun-if-env-changed=SMALLTHINGZ_UI_ARCHIVE");
-    let archive = match std::env::var("SMALLTHINGZ_UI_ARCHIVE") {
+fn source_path(name: &str, pin_flag: &str, format_path: impl FnOnce(&str) -> String) -> String {
+    println!("cargo:rerun-if-env-changed={name}");
+    let path = match std::env::var(name) {
         Ok(path) => path,
         Err(std::env::VarError::NotPresent) => {
             let pin = Command::new("python3")
-                .args(["scripts/stage_ui.py", "--pin"])
+                .args(["-I", "-B", "scripts/stage_ui.py", pin_flag])
                 .stderr(std::process::Stdio::inherit())
                 .output()
-                .expect("Python 3.9+ required to read ui.lock");
-            assert!(pin.status.success(), "invalid ui.lock");
+                .expect("Python 3.9+ required to read UI locks");
+            assert!(pin.status.success(), "invalid UI lock");
             let fields = String::from_utf8(pin.stdout).unwrap();
-            let (commit, _) = fields.split_once(' ').unwrap();
-            format!("smallthingz-ui-{commit}.tar.gz")
+            let (first, _) = fields.split_once(' ').unwrap();
+            format_path(first)
         }
-        Err(e) => panic!("invalid archive path: {e}"),
+        Err(e) => panic!("invalid UI source path: {e}"),
     };
-    assert!(!archive.contains(['\r', '\n']), "invalid archive path");
-    println!("cargo:rerun-if-changed={archive}");
+    assert!(!path.contains(['\r', '\n']), "invalid UI source path");
+    println!("cargo:rerun-if-changed={path}");
+    path
+}
+fn main() {
+    for input in [
+        "ui.lock",
+        "ui.stage.lock",
+        "ui.sources.sha256",
+        "scripts/stage_ui.py",
+        "scripts/stage_ui_bootstrap.py",
+    ] {
+        println!("cargo:rerun-if-changed={input}");
+    }
+    println!("cargo:rerun-if-env-changed=SMALLTHINGZ_UI_CACHE");
+    let archive = source_path("SMALLTHINGZ_UI_ARCHIVE", "--pin", |commit| {
+        format!("smallthingz-ui-{commit}.tar.gz")
+    });
+    let helper = source_path("SMALLTHINGZ_UI_HELPER", "--stage-pin", |digest| {
+        format!("smallthingz-stage-{digest}.py")
+    });
     let staged = Command::new("python3")
-        .args(["scripts/stage_ui.py", "--archive", &archive])
+        .args([
+            "-I",
+            "-B",
+            "scripts/stage_ui.py",
+            "--archive",
+            &archive,
+            "--helper",
+            &helper,
+        ])
         .stderr(std::process::Stdio::inherit())
         .output()
         .expect("Python 3.9+ required to verify SmallThingz/ui");
