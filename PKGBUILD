@@ -3,7 +3,7 @@ pkgname=itsmesamey.myted
 # The old unnamespaced package owns the same executable paths.
 conflicts=('myted')
 pkgver=0.1.0
-pkgrel=42
+pkgrel=43
 pkgdesc='Compact native text editor with branching history and large-file support'
 arch=('x86_64')
 url='https://github.com/ItsMeSamey/myted'
@@ -17,8 +17,8 @@ optdepends=('curl: download optional syntax grammars'
             'noto-fonts: default editor font'
             'noto-fonts-emoji: emoji rendering')
 # Build from the checked-out source tree containing this PKGBUILD.
-_ui_commit=05c2390ea6cff2789e508f1d648a10f06751fc67
-_ui_sha256=d7050bc13c7725c1fb60a53215edbb8d2e31fb9b784a20132a137843693e20b1
+_ui_commit=c953c67eadd1c7a2ba2f36531f01dce51071d8a1
+_ui_sha256=7351741bbeecd3a5f5a4f5787d374f9cb1250f7e9ecfccb747dcb12e4c0c785d
 _ui_archive="smallthingz-ui-$_ui_commit.tar.gz"
 noextract=("$_ui_archive")
 makedepends+=(python)
@@ -47,7 +47,13 @@ check() {
     # Headless private fixtures must not load the host GTK platform theme.
     unset QT_QPA_PLATFORMTHEME GTK_THEME
     ${CXX:-c++} -std=c++17 -fPIC -no-pie -I"$ui/qt/include" "$ui/native/applications/myted/tests/icon_theme.cpp" -o "$srcdir/icon-theme-test" $(pkg-config --cflags --libs Qt6Widgets)
-    QT_QPA_PLATFORM=offscreen "$srcdir/icon-theme-test"
+    QT_QPA_PLATFORM=offscreen "$srcdir/icon-theme-test" || return 1
+    QT_QPA_PLATFORM=offscreen "$srcdir/icon-theme-test" --system-palette || return 1
+    ${CXX:-c++} -std=c++17 -fPIC -no-pie -I"$ui/qt/include" tests/desktop_ui_initializer.cpp -o "$srcdir/desktop-ui-initializer-test" $(pkg-config --cflags --libs Qt6Widgets) || return 1
+    local density
+    for density in 1 2; do
+        QT_QPA_PLATFORM=offscreen QT_STYLE_OVERRIDE=Fusion QT_SCALE_FACTOR="$density" "$srcdir/desktop-ui-initializer-test" || return 1
+    done
     CARGO_TARGET_DIR="$srcdir/target" cargo test --frozen
     local state
     state=$(mktemp -d "$srcdir/test.XXXXXX")
@@ -141,5 +147,6 @@ package() {
     install -Dm644 "$ui/LICENSE.txt" "$pkgdir/usr/share/licenses/$pkgname/SmallThingz-Apache-2.0.txt"
     install -Dm644 "$ui/native/applications/myted/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/MyTed-MIT.txt"
     install -Dm644 "$ui/qt/include/smallthingz/LICENSE-myted" "$pkgdir/usr/share/licenses/$pkgname/Qt-MyTed-MIT.txt"
+    install -Dm644 "$ui/qt/licenses/MyVid-MIT.txt" "$pkgdir/usr/share/licenses/$pkgname/Qt-MyVid-MIT.txt"
     bash tests/launcher_alias.sh "$pkgdir"
 }

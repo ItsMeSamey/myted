@@ -1,7 +1,7 @@
 pkgbase = itsmesamey.myted
 	pkgdesc = Compact native text editor with branching history and large-file support
 	pkgver = 0.1.0
-	pkgrel = 42
+	pkgrel = 43
 	url = https://github.com/ItsMeSamey/myted
 	arch = x86_64
 	license = MIT AND Apache-2.0
@@ -20,10 +20,10 @@ pkgbase = itsmesamey.myted
 	optdepends = noto-fonts: default editor font
 	optdepends = noto-fonts-emoji: emoji rendering
 	conflicts = myted
-	noextract = smallthingz-ui-05c2390ea6cff2789e508f1d648a10f06751fc67.tar.gz
+	noextract = smallthingz-ui-c953c67eadd1c7a2ba2f36531f01dce51071d8a1.tar.gz
 	options = !debug
 	options = !lto
-	source = smallthingz-ui-05c2390ea6cff2789e508f1d648a10f06751fc67.tar.gz::https://codeload.github.com/SmallThingz/ui/tar.gz/05c2390ea6cff2789e508f1d648a10f06751fc67
-	sha256sums = d7050bc13c7725c1fb60a53215edbb8d2e31fb9b784a20132a137843693e20b1
+	source = smallthingz-ui-c953c67eadd1c7a2ba2f36531f01dce51071d8a1.tar.gz::https://codeload.github.com/SmallThingz/ui/tar.gz/c953c67eadd1c7a2ba2f36531f01dce51071d8a1
+	sha256sums = 7351741bbeecd3a5f5a4f5787d374f9cb1250f7e9ecfccb747dcb12e4c0c785d
 
 pkgname = itsmesamey.myted
