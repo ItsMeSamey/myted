@@ -27,12 +27,14 @@ if [ -z "${SMALLTHINGZ_UI_HELPER:-}" ]; then
     fetch_verified "$_ui_helper_sha256" "smallthingz-stage-$_ui_helper_sha256.py" \
         "https://raw.githubusercontent.com/SmallThingz/ui/$_ui_commit/scripts/stage_ui.py"
 fi
+ui=$(python3 -I -B scripts/stage_ui.py) || exit 1
 cargo build --release --locked
 bin_dir="${MYTED_BIN_DIR:-$HOME/.local/bin}"
 data_dir="${XDG_DATA_HOME:-$HOME/.local/share}"
 install -d "$bin_dir" "$data_dir/applications" "$data_dir/icons/hicolor/scalable/apps"
 install -m 755 target/release/myted "$bin_dir/myted"
-install -m 644 packaging/myted.svg "$data_dir/icons/hicolor/scalable/apps/myted.svg"
+install -m 644 "$ui/native/applications/myted/resources/myted.svg" "$data_dir/icons/hicolor/scalable/apps/myted.svg"
+ln -sfnT myted.svg "$data_dir/icons/hicolor/scalable/apps/myted-editor.svg"
 # Absolute executable path also works when the desktop session lacks ~/.local/bin in PATH.
 target/release/myted --desktop-entry "$bin_dir/myted" "$data_dir/applications/myted.desktop"
 if command -v desktop-file-validate >/dev/null; then desktop-file-validate "$data_dir/applications/myted.desktop"; fi

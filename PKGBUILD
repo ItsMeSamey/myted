@@ -3,7 +3,7 @@ pkgname=itsmesamey.myted
 # The old unnamespaced package owns the same executable paths.
 conflicts=('myted')
 pkgver=0.1.0
-pkgrel=51
+pkgrel=52
 pkgdesc='Compact native text editor with branching history and large-file support'
 arch=('x86_64')
 url='https://github.com/ItsMeSamey/myted'
@@ -17,10 +17,10 @@ optdepends=('curl: download optional syntax grammars'
             'noto-fonts: default editor font'
             'noto-fonts-emoji: emoji rendering')
 # Build from the checked-out source tree containing this PKGBUILD.
-_ui_commit=5e72b1b9e01112cba6e2ebd6a030b5a9f89badba
-_ui_sha256=365962af6c4533daf4eff8f0a2f8c12d0461a5a06785779077d57a4f31a3b5b3
+_ui_commit=e0cdd3cf940eba18d579ae061665f776f5ec2e03
+_ui_sha256=43396c6917bb2d0d75c334e93fd06fd55638b176f9716ec628ed09abcc0f2491
 _ui_helper_sha256=93556d3a89a62181fccd0538689b7476e2ce450c859044e4d68773caae5af295
-_ui_selection_sha256=928d74f438f6fa5d30a5d74bc6749492a0ee3c1a8b5d3e1de7223dc5f421e008
+_ui_selection_sha256=b1cf8a9eee10415b236d48f1f4af87f271899b20d688d4c3f9243dd8632040b0
 _ui_archive="smallthingz-ui-$_ui_commit.tar.gz"
 _ui_helper="smallthingz-stage-$_ui_helper_sha256.py"
 _ui_test_commit=ec5d50325444e23d9eb52d34c9ccfaafd7ac7aff
@@ -108,7 +108,7 @@ dest.write_bytes(data)
     QT_QPA_PLATFORM=offscreen XDG_STATE_HOME="$state" MYTED_PIXEL_SCROLL_SMOKE=1 "$cargo_target/release/myted"
     QT_QPA_PLATFORM=offscreen XDG_STATE_HOME="$state" MYTED_PAGED_SHIFT_WHEEL_SMOKE=1 "$cargo_target/release/myted"
     QT_QPA_PLATFORM=offscreen XDG_STATE_HOME="$state" MYTED_MULTICURSOR_PROJECTION_SMOKE=1 "$cargo_target/release/myted"
-    QT_QPA_PLATFORM=offscreen XDG_STATE_HOME="$state" MYTED_LAUNCHER_ASSET_SMOKE="$startdir/packaging/myted.svg" "$cargo_target/release/myted"
+    QT_QPA_PLATFORM=offscreen XDG_STATE_HOME="$state" MYTED_LAUNCHER_ASSET_SMOKE="$ui/native/applications/myted/resources/myted.svg" "$cargo_target/release/myted"
     QT_QPA_PLATFORM=offscreen QT_STYLE_OVERRIDE=breeze XDG_STATE_HOME="$state" MYTED_THEME_VISIBILITY_SMOKE=1 "$cargo_target/release/myted"
     QT_QPA_PLATFORM=offscreen QT_STYLE_OVERRIDE=breeze XDG_STATE_HOME="$state" MYTED_MENU_NAVIGATION_SMOKE=1 "$cargo_target/release/myted"
     QT_QPA_PLATFORM=offscreen XDG_STATE_HOME="$state" MYTED_SECONDARY_DIALOG_SMOKE=1 "$cargo_target/release/myted"
@@ -156,11 +156,11 @@ package() {
     local cargo_target="${CARGO_TARGET_DIR:-$srcdir/target}"
     install -Dm755 "$cargo_target/release/myted" "$pkgdir/usr/bin/myted"
     install -Dm644 packaging/myted.desktop "$pkgdir/usr/share/applications/myted.desktop"
-    install -Dm644 packaging/myted.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/myted.svg"
-    ln -s myted.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/myted-editor.svg"
     install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
     local ui
     ui=$(python3 -I -B scripts/stage_ui.py --archive "$srcdir/$_ui_archive" --helper "$srcdir/$_ui_helper") || return 1
+    install -Dm644 "$ui/native/applications/myted/resources/myted.svg" "$pkgdir/usr/share/icons/hicolor/scalable/apps/myted.svg"
+    ln -s myted.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/myted-editor.svg"
     install -Dm644 "$ui/LICENSE.txt" "$pkgdir/usr/share/licenses/$pkgname/SmallThingz-Apache-2.0.txt"
     install -Dm644 "$ui/native/applications/myted/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/MyTed-MIT.txt"
     install -Dm644 "$ui/qt/include/smallthingz/LICENSE-myted" "$pkgdir/usr/share/licenses/$pkgname/Qt-MyTed-MIT.txt"

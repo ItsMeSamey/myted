@@ -73,7 +73,9 @@ fn main() {
     let rcc = std::path::PathBuf::from(query("QT_INSTALL_LIBEXECS")).join("rcc");
     assert!(
         Command::new(rcc)
-            .args(["-name", "myted", "packaging/myted.qrc", "-o"])
+            .args(["-name", "myted"])
+            .arg(app.join("resources/myted_icon.qrc"))
+            .arg("-o")
             .arg(&resource)
             .status()
             .unwrap()
@@ -99,6 +101,4 @@ fn main() {
     for lib in ["Qt6Widgets", "Qt6Gui", "Qt6Core", "Qt6Concurrent"] {
         println!("cargo:rustc-link-lib={lib}");
     }
-    println!("cargo:rerun-if-changed=packaging/myted.svg");
-    println!("cargo:rerun-if-changed=packaging/myted.qrc");
 }
