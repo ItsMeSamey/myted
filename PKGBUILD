@@ -3,7 +3,7 @@ pkgname=itsmesamey.myted
 # The old unnamespaced package owns the same executable paths.
 conflicts=('myted')
 pkgver=0.1.0
-pkgrel=53
+pkgrel=54
 pkgdesc='Compact native text editor with branching history and large-file support'
 arch=('x86_64')
 url='https://github.com/ItsMeSamey/myted'
@@ -17,10 +17,10 @@ optdepends=('curl: download optional syntax grammars'
             'noto-fonts: default editor font'
             'noto-fonts-emoji: emoji rendering')
 # Build from the checked-out source tree containing this PKGBUILD.
-_ui_commit=ef646017fd1d8d770748586522e6827b0a55c268
-_ui_sha256=a786c49c2311c572c4632fe9e063272b079ac6d09bcd885dfacf595bbeafe42a
+_ui_commit=9cc763cf132fa98e9774405b9ca2c4b2e45f20db
+_ui_sha256=8b085bd32a18b0fe8a3905ad8c3cddd212f8f153ff547d5ea9b271309c2ad4f6
 _ui_helper_sha256=93556d3a89a62181fccd0538689b7476e2ce450c859044e4d68773caae5af295
-_ui_selection_sha256=3bcca2291fd2859b37b52aea0ed495ad68143ebdeb43d9dddb04e9ecf73bdd28
+_ui_selection_sha256=8c6444c4f6ad3a258693ae5e082d1c9970f65c79eb4a3c73d515bb1ee1ce4c42
 _ui_archive="smallthingz-ui-$_ui_commit.tar.gz"
 _ui_helper="smallthingz-stage-$_ui_helper_sha256.py"
 _ui_test_commit=ec5d50325444e23d9eb52d34c9ccfaafd7ac7aff
@@ -96,6 +96,14 @@ dest.write_bytes(data)
     QT_QPA_PLATFORM=offscreen XDG_STATE_HOME="$metadata_state" MYTED_METADATA_SMOKE=1 "$cargo_target/release/myted"
     QT_QPA_PLATFORM=offscreen XDG_STATE_HOME="$metadata_state" MYTED_LITERAL_PERF=1 "$cargo_target/release/myted"
     rm -rf "$metadata_state"
+    local save_all_state
+    save_all_state=$(mktemp -d "$srcdir/save-all.XXXXXX")
+    mkdir -m700 "$save_all_state/runtime"
+    env -u DISPLAY -u WAYLAND_DISPLAY HOME="$save_all_state" TMPDIR="$save_all_state" XDG_RUNTIME_DIR="$save_all_state/runtime" \
+        XDG_STATE_HOME="$save_all_state/state" XDG_CONFIG_HOME="$save_all_state/config" XDG_CACHE_HOME="$save_all_state/cache" XDG_DATA_HOME="$save_all_state/data" \
+        DBUS_SESSION_BUS_ADDRESS="unix:path=$save_all_state/no-bus" DBUS_SYSTEM_BUS_ADDRESS="unix:path=$save_all_state/no-system" \
+        QT_QPA_PLATFORM=offscreen MYTED_SAVE_ALL_SMOKE=1 "$cargo_target/release/myted" || return 1
+    rm -rf "$save_all_state"
     QT_QPA_PLATFORM=offscreen XDG_STATE_HOME="$state" MYTED_HISTORY_SMOKE=1 "$cargo_target/release/myted"
     QT_QPA_PLATFORM=offscreen XDG_STATE_HOME="$state" MYTED_ROOT_SEED_SMOKE=1 "$cargo_target/release/myted"
     QT_QPA_PLATFORM=offscreen XDG_STATE_HOME="$state" MYTED_UNDO_SPLICE_VISUAL=1 "$cargo_target/release/myted"
