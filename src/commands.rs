@@ -115,21 +115,27 @@ fn word(t: &[u16], pos: usize, left: bool) -> Option<usize> {
     Some(if left { previous } else { to })
 }
 fn add_next(t: &[u16], cursors: &[[usize; 2]]) -> Option<Value> {
-    let &[a, b] = cursors.first()?;
+    // A restored raw selection can bisect a UTF-16 scalar. Match the
+    // entire scalar, not a surrogate that also occurs in unrelated emoji.
+    // Validate every range before admission; preserve order and direction.
+    let mut ranges = Vec::with_capacity(cursors.len());
+    for &[a, b] in cursors {
+        if a.max(b) > t.len() { return None; }
+        ranges.push(scalar_edit_range(t, [a, b]));
+    }
+    let &[a, b] = ranges.first()?;
     let needle = t.get(a.min(b)..a.max(b))?;
     if needle.is_empty() {
         return None;
     }
-    let &[x, y] = cursors.last()?;
-    let from = x.max(y).min(t.len());
-    let mut ranges = cursors.to_vec();
-    // Normalize only the overlap index: retain the actual selection order
-    // and direction. Adjacent ranges are allowed; empty carets do not own a
-    // text interval. Coalescing makes each candidate check logarithmic.
-    let mut used = Vec::with_capacity(cursors.len());
-    for &[a,b] in cursors {
-        if a.max(b) > t.len() { return None; }
-        if a != b { used.push([a.min(b),a.max(b)]); }
+    let &[x, y] = ranges.last()?;
+    let from = x.max(y);
+    // Normalize only the overlap index further. Adjacent ranges are
+    // allowed; empty carets do not own a text interval. Coalescing makes
+    // each candidate check logarithmic.
+    let mut used = Vec::with_capacity(ranges.len());
+    for &[a, b] in &ranges {
+        if a != b { used.push([a.min(b), a.max(b)]); }
     }
     used.sort_unstable();
     let mut n = 0;
@@ -144,7 +150,8 @@ fn add_next(t: &[u16], cursors: &[[usize; 2]]) -> Option<Value> {
     used.truncate(n);
     if let Some(range) = (from..t.len())
         .chain(0..from)
-        .filter(|&i| t[i..].starts_with(needle))
+        .filter(|&i| t[i..].starts_with(needle)
+            && !split_scalar(t, i) && !split_scalar(t, i + needle.len()))
         .map(|i| [i, i + needle.len()])
         .find(|r| {
             let i = used.partition_point(|span| span[1] <= r[0]);
@@ -500,6 +507,30 @@ mod tests {
         assert_eq!(command(&t, &[[4,2],[4,6]], "next").unwrap()["ranges"], json!([[4,2],[4,6],[0,2]]));
         assert_eq!(command(&t, &[[4,2],[4,6],[0,2]], "next").unwrap()["ranges"], json!([[4,2],[4,6],[0,2]]));
     }
+    #[test]
+    fn next_occurrence_never_matches_half_a_different_scalar() {
+        let text: Vec<_> = "😀😃😀".encode_utf16().collect();
+        assert_eq!(command(&text, &[[0, 1]], "next").unwrap()["ranges"],
+                   json!([[0, 2], [4, 6]]));
+        assert_eq!(command(&text, &[[1, 0]], "next").unwrap()["ranges"],
+                   json!([[2, 0], [4, 6]]));
+        assert_eq!(command(&text, &[[0, 1], [5, 4]], "next").unwrap()["ranges"],
+                   json!([[0, 2], [6, 4]]));
+        assert_eq!(command(&text, &[[0, 1], [3, 3]], "next").unwrap()["ranges"],
+                   json!([[0, 2], [4, 4], [4, 6]]));
+        assert!(command(&text, &[[0, 1], [7, 7]], "next").is_none());
+        let different: Vec<_> = "😀😃".encode_utf16().collect();
+        assert_eq!(command(&different, &[[0, 1]], "next").unwrap()["ranges"],
+                   json!([[0, 2]]));
+        // History can retain malformed UTF-16 temporarily. A lone unit
+        // may be matched elsewhere, but not inside a valid scalar.
+        for lone in [0xd83d, 0xde00] {
+            let malformed = [lone, 120, 0xd83d, 0xde00, lone, 122];
+            assert_eq!(command(&malformed, &[[0, 1]], "next").unwrap()["ranges"],
+                       json!([[0, 1], [4, 5]]));
+        }
+    }
+
     #[test]
     fn repeat_line_selection_grows_only_explicit_command() {
         let t: Vec<_> = "one\ntwo\nthree".encode_utf16().collect();
