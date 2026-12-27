@@ -131,6 +131,12 @@ fn add_next(t: &[u16], cursors: &[[usize; 2]]) -> Option<Value> {
     if needle.is_empty() {
         return None;
     }
+    // The primary selection already owns needle.len() units. No other
+    // nonoverlapping match can fit when it occupies over half the document.
+    // Avoid building a potentially huge prefix table for this no-op.
+    if needle.len() > t.len() / 2 {
+        return Some(json!({"ranges":ranges}));
+    }
     let &[x, y] = ranges.last()?;
     let from = x.max(y);
     // Normalize only the overlap index further. Adjacent ranges are
@@ -151,18 +157,24 @@ fn add_next(t: &[u16], cursors: &[[usize; 2]]) -> Option<Value> {
         }
     }
     used.truncate(n);
-    if let Some(range) = (from..t.len())
-        .chain(0..from)
-        .filter(|&i| t[i..].starts_with(needle)
-            && !split_scalar(t, i) && !split_scalar(t, i + needle.len()))
-        .map(|i| [i, i + needle.len()])
-        .find(|r| {
-            let i = used.partition_point(|span| span[1] <= r[0]);
-            used.get(i).is_none_or(|span| span[0] >= r[1])
-        })
-    {
-        ranges.push(range);
+    let matcher = crate::search::LiteralUtf16::new(needle);
+    let mut found = None;
+    let mut visit = |start: usize| {
+        let end = start + needle.len();
+        if split_scalar(t, start) || split_scalar(t, end) { return true; }
+        let i = used.partition_point(|span| span[1] <= start);
+        if used.get(i).is_none_or(|span| span[0] >= end) {
+            found = Some([start, end]);
+            false
+        } else { true }
+    };
+    // Rejected candidates (already selected or bisecting scalars) must
+    // not consume their whole match. The next valid start can overlap.
+    // Wrap considers starts before 'from', even when they end after it.
+    if matcher.visit(t, from..t.len(), true, &mut visit) {
+        matcher.visit(t, 0..from, true, &mut visit);
     }
+    if let Some(range) = found { ranges.push(range); }
     Some(json!({"ranges":ranges}))
 }
 // Coalesce adjacent selected lines before swapping blocks. A selection ending
@@ -513,6 +525,41 @@ mod tests {
         assert_eq!(command(&t, &[[4,2],[4,6]], "next").unwrap()["ranges"], json!([[4,2],[4,6],[0,2]]));
         assert_eq!(command(&t, &[[4,2],[4,6],[0,2]], "next").unwrap()["ranges"], json!([[4,2],[4,6],[0,2]]));
     }
+    #[test]
+    fn next_occurrence_large_selection_noop_and_exact_half() {
+        for size in [2usize, 17, 63] {
+            let text = vec![97; size * 2 - 1];
+            assert_eq!(command(&text, &[[size,0],[1,1]], "next").unwrap()["ranges"],
+                       json!([[size,0],[1,1]]));
+            let text = vec![97; size * 2];
+            assert_eq!(command(&text, &[[size,0]], "next").unwrap()["ranges"],
+                       json!([[size,0],[size,size*2]]));
+        }
+        let text: Vec<_> = "😀a".encode_utf16().collect();
+        assert_eq!(command(&text, &[[1,0],[3,3]], "next").unwrap()["ranges"],
+                   json!([[2,0],[3,3]]));
+    }
+
+    #[test]
+    fn next_occurrence_overlap_rejection_and_wrap_boundary() {
+        for size in [2usize, 17, 63] {
+            let text = vec![97; size * 3];
+            let ranges = [[0, size], [1, 1]];
+            // A rejected overlapping start at 1 must not skip the
+            // first available match, which starts exactly at size.
+            assert_eq!(command(&text, &ranges, "next").unwrap()["ranges"],
+                       json!([[0,size],[1,1],[size,size*2]]));
+            let mut wrap = vec![97; size];
+            wrap.push(98);
+            wrap.extend(std::iter::repeat_n(97, size));
+            let ranges = [[size+1,size*2+1], [1,1]];
+            // Wrap to a match beginning before, but ending after, the
+            // last cursor. Neither existing selection nor caret is lost.
+            assert_eq!(command(&wrap, &ranges, "next").unwrap()["ranges"],
+                       json!([[size+1,size*2+1],[1,1],[0,size]]));
+        }
+    }
+
     #[test]
     fn next_occurrence_never_matches_half_a_different_scalar() {
         let text: Vec<_> = "😀😃😀".encode_utf16().collect();

@@ -149,9 +149,88 @@ fn run(
     Ok(result)
 }
 
-// For case-sensitive literal queries the UTF-16 document is already the
-// exact search alphabet. Short needles use a bounded first-unit scan;
-// longer needles use KMP so repetitive documents cannot cause quadratic work.
+// Case-sensitive literal searches already have the exact UTF-16 alphabet.
+// Reuse one prefix table across searches (including wrapped selection
+// searches). Short needles use a bounded first-unit scan; longer needles
+// use KMP, including overlapping matches when requested.
+pub(crate) struct LiteralUtf16<'a> {
+    needle: &'a [u16],
+    prefix: Vec<usize>,
+    #[cfg(test)]
+    comparisons: std::cell::Cell<usize>,
+}
+impl<'a> LiteralUtf16<'a> {
+    pub(crate) fn new(needle: &'a [u16]) -> Self {
+        let mut matcher = Self {
+            needle,
+            prefix: Vec::new(),
+            #[cfg(test)]
+            comparisons: std::cell::Cell::new(0),
+        };
+        if needle.len() > 16 {
+            matcher.prefix.resize(needle.len(), 0);
+            let mut matched = 0;
+            for i in 1..needle.len() {
+                while matched != 0 && !matcher.equal(needle[i], needle[matched]) {
+                    matched = matcher.prefix[matched - 1];
+                }
+                if matcher.equal(needle[i], needle[matched]) { matched += 1; }
+                matcher.prefix[i] = matched;
+            }
+        }
+        matcher
+    }
+
+    #[inline]
+    fn equal(&self, a: u16, b: u16) -> bool {
+        #[cfg(test)]
+        self.comparisons.set(self.comparisons.get() + 1);
+        a == b
+    }
+
+    // `starts` bounds candidate starts, not the matched text. The final
+    // candidate may extend past starts.end (important at a wrap boundary).
+    // Return false only when the visitor stops early.
+    pub(crate) fn visit(
+        &self,
+        text: &[u16],
+        starts: std::ops::Range<usize>,
+        overlapping: bool,
+        mut visit: impl FnMut(usize) -> bool,
+    ) -> bool {
+        let needle = self.needle;
+        if needle.is_empty() || needle.len() > text.len() { return true; }
+        let end = starts.end.min(text.len() - needle.len() + 1);
+        let mut at = starts.start;
+        if at >= end { return true; }
+        if needle.len() <= 16 {
+            while at < end {
+                let Some(next) = text[at..end].iter().position(|&c| c == needle[0]) else { break };
+                at += next;
+                if text[at..].starts_with(needle) {
+                    if !visit(at) { return false; }
+                    at += if overlapping { 1 } else { needle.len() };
+                } else { at += 1; }
+            }
+        } else {
+            let start = at;
+            let scan_end = end + needle.len() - 1;
+            let mut matched = 0;
+            for (i, &c) in text[start..scan_end].iter().enumerate() {
+                while matched != 0 && !self.equal(c, needle[matched]) {
+                    matched = self.prefix[matched - 1];
+                }
+                if self.equal(c, needle[matched]) { matched += 1; }
+                if matched == needle.len() {
+                    if !visit(start + i + 1 - matched) { return false; }
+                    matched = if overlapping { self.prefix[matched - 1] } else { 0 };
+                }
+            }
+        }
+        true
+    }
+}
+
 fn literal_utf16(text: &[u16], needle: &[u16], mode: Mode, selection: [i32; 2]) -> ResultSet {
     let mut result = ResultSet::default();
     if needle.is_empty() || needle.len() > text.len() { return result; }
@@ -179,34 +258,7 @@ fn literal_utf16(text: &[u16], needle: &[u16], mode: Mode, selection: [i32; 2]) 
         }
         true
     };
-    if needle.len() <= 16 {
-        let mut at = 0;
-        while at <= text.len() - needle.len() {
-            let Some(next) = text[at..=text.len()-needle.len()].iter().position(|&c| c == needle[0]) else { break };
-            at += next;
-            if text[at..].starts_with(needle) {
-                if !visit(at) { break; }
-                at += needle.len();
-            } else { at += 1; }
-        }
-    } else {
-        let mut prefix = vec![0; needle.len()];
-        let mut matched = 0;
-        for i in 1..needle.len() {
-            while matched != 0 && needle[i] != needle[matched] { matched = prefix[matched-1]; }
-            if needle[i] == needle[matched] { matched += 1; }
-            prefix[i] = matched;
-        }
-        matched = 0;
-        for (i, &c) in text.iter().enumerate() {
-            while matched != 0 && c != needle[matched] { matched = prefix[matched-1]; }
-            if c == needle[matched] { matched += 1; }
-            if matched == needle.len() {
-                if !visit(i + 1 - matched) { break; }
-                matched = 0; // non-overlapping, just like PCRE2
-            }
-        }
-    }
+    LiteralUtf16::new(needle).visit(text, 0..text.len(), false, &mut visit);
     if result.ranges.is_empty() && let Some(pair) = fallback { result.ranges.extend(pair); }
     result
 }
@@ -286,6 +338,60 @@ pub unsafe extern "C" fn search_run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn overlapping_literal_window_and_early_stop() {
+        for size in [2, 17, 63] {
+            let needle = vec![97; size];
+            let text = vec![97; size * 3];
+            let matcher = LiteralUtf16::new(&needle);
+            let mut seen = Vec::new();
+            assert!(matcher.visit(&text, 1..size + 1, true, |at| {
+                seen.push(at); true
+            }));
+            assert_eq!(seen, (1..size + 1).collect::<Vec<_>>());
+            seen.clear();
+            assert!(!matcher.visit(&text, 1..size + 1, true, |at| {
+                seen.push(at); false
+            }));
+            assert_eq!(seen, [1]);
+            seen.clear();
+            assert!(matcher.visit(&text, 1..size + 1, false, |at| {
+                seen.push(at); true
+            }));
+            assert_eq!(seen, [1]);
+            // A candidate may end beyond the exclusive start bound.
+            seen.clear();
+            assert!(matcher.visit(&text, 0..1, true, |at| {
+                seen.push(at); true
+            }));
+            assert_eq!(seen, [0]);
+        }
+    }
+
+    #[test]
+    fn overlapping_literal_repetitive_no_match_linear_comparisons() {
+        let mut needle = vec![97; 2048];
+        needle.push(98);
+        let mut text = needle.clone();
+        text.push(99);
+        text.extend(std::iter::repeat_n(97, 65536));
+        let matcher = LiteralUtf16::new(&needle);
+        let from = needle.len();
+        let mut seen = Vec::new();
+        assert!(matcher.visit(&text, from..text.len(), true, |at| {
+            seen.push(at); true
+        }));
+        assert!(seen.is_empty());
+        assert!(matcher.visit(&text, 0..from, true, |at| {
+            seen.push(at); true
+        }));
+        assert_eq!(seen, [0]);
+        // Count actual character comparisons, not machine-dependent timing.
+        // Each mismatch fallback decreases matched; each successful step
+        // increases it by at most one, so scans/prefix construction are linear.
+        assert!(matcher.comparisons.get() <= 4 * (text.len() + needle.len()));
+    }
+
     #[test]
     fn literal_utf16_matches_pcre_oracle() {
         for text in ["", "aaaaa", "😀café CAFÉ cafés", "ab\0ba.\r\n", "aab".repeat(50).as_str(), "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab"] {
