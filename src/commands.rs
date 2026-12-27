@@ -31,7 +31,7 @@ fn select_line(t: &[u16], a: usize, b: usize) -> [usize; 2] {
 }
 // Restored/explicit cursor ranges can fall inside a UTF-16 surrogate
 // pair. Destructive operations must never leave half of a scalar behind.
-pub(crate) fn split_scalar(t: &[u16], p: usize) -> bool {
+fn split_scalar(t: &[u16], p: usize) -> bool {
     p > 0 && p < t.len()
         && (0xd800..=0xdbff).contains(&t[p - 1])
         && (0xdc00..=0xdfff).contains(&t[p])
@@ -42,6 +42,52 @@ fn scalar_safe_erase(t: &[u16], [anchor, pos]: [usize; 2]) -> [usize; 2] {
     let hi = b + usize::from(split_scalar(t, b));
     if anchor <= pos { [lo, hi] } else { [hi, lo] }
 }
+/// Shared replacement/wrap/duplicate scalar policy. Preserve a selection's
+/// direction; an interior caret snaps after the scalar without deletion.
+pub(crate) fn scalar_edit_range(t: &[u16], [anchor, pos]: [usize; 2]) -> [usize; 2] {
+    if anchor == pos {
+        let p = pos + usize::from(split_scalar(t, pos));
+        [p, p]
+    } else {
+        scalar_safe_erase(t, [anchor, pos])
+    }
+}
+
+/// Validate every bound first, then normalize in admission order in place.
+/// The caller never observes partially normalized ranges on invalid input.
+fn normalize_scalar_ranges(t: &[u16], ranges: &mut [[i32; 2]]) -> bool {
+    if t.len() > i32::MAX as usize ||
+        ranges.iter().flatten().any(|&p| p < 0 || p as usize > t.len()) {
+        return false;
+    }
+    for range in ranges {
+        let [a, b] = scalar_edit_range(t, [range[0] as usize, range[1] as usize]);
+        *range = [a as i32, b as i32];
+    }
+    true
+}
+
+/// # Safety
+/// `h` must refer to a live History for this entire call. For nonzero
+/// ranges with a valid pointer shape and count, the caller owns a writable
+/// initialized array of `n` pairs; it must not alias `h` or its storage or
+/// be accessed concurrently.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn editor_scalar_ranges(
+    h: &crate::history::History,
+    ranges: *mut [i32; 2],
+    n: usize,
+) -> bool {
+    if n == 0 {
+        return true;
+    }
+    if ranges.is_null() || !ranges.is_aligned()
+        || n > isize::MAX as usize / std::mem::size_of::<[i32; 2]>() {
+        return false;
+    }
+    normalize_scalar_ranges(&h.text, unsafe { std::slice::from_raw_parts_mut(ranges, n) })
+}
+
 fn word(t: &[u16], pos: usize, left: bool) -> Option<usize> {
     let from = start(t, pos);
     let to = end(t, pos);
@@ -287,7 +333,11 @@ fn command(t: &[u16], cursors: &[[usize; 2]], op: &str) -> Option<Value> {
                         ))
                     }
                 } else {
-                    parts.push((b, String::from_utf16_lossy(&t[a..b])))
+                    let [lo, hi] = scalar_edit_range(t, [a, b]);
+                    // Split spans can normalize to the same selection.
+                    if seen.insert([lo, hi]) {
+                        parts.push((hi, String::from_utf16_lossy(&t[lo..hi])));
+                    }
                 }
             }
             "clipboard" => {
@@ -474,6 +524,52 @@ mod tests {
         assert_eq!(result["edits"], json!([[2, 4, ""], [5, 7, ""]]));
         assert_eq!(result["ranges"], json!([[3, 3], [2, 2]]));
     }
+    #[test]
+    fn shared_scalar_admission_preserves_direction_and_is_atomic() {
+        let text: Vec<_> = "a😀b".encode_utf16().collect();
+        let mut ranges = [[1, 2], [3, 2], [2, 2], [0, 1]];
+        assert!(normalize_scalar_ranges(&text, &mut ranges));
+        assert_eq!(ranges, [[1, 3], [3, 1], [3, 3], [0, 1]]);
+        let mut invalid = [[1, 2], [0, 5]];
+        assert!(!normalize_scalar_ranges(&text, &mut invalid));
+        assert_eq!(invalid, [[1, 2], [0, 5]]);
+        assert_eq!(scalar_safe_erase(&text, [2, 2]), [1, 3]);
+    }
+
+    #[test]
+    fn scalar_range_abi_rejects_invalid_shape_without_writing() {
+        let mut h = crate::history::History::new();
+        h.text = "a😀b".encode_utf16().collect();
+        let mut ranges = [[1, 2], [3, 2], [2, 2]];
+        let ptr = ranges.as_mut_ptr();
+        unsafe {
+            assert!(editor_scalar_ranges(&h, std::ptr::null_mut(), 0));
+            assert!(!editor_scalar_ranges(&h, std::ptr::null_mut(), 1));
+            assert!(!editor_scalar_ranges(&h, ptr, isize::MAX as usize));
+            let unaligned = ptr.cast::<u8>().wrapping_add(1).cast::<[i32; 2]>();
+            assert!(!editor_scalar_ranges(&h, unaligned, 1));
+            assert_eq!(ranges, [[1, 2], [3, 2], [2, 2]]);
+            assert!(editor_scalar_ranges(&h, ptr, ranges.len()));
+        }
+        assert_eq!(ranges, [[1, 3], [3, 1], [3, 3]]);
+        let mut invalid = [[1, 2], [0, 5]];
+        assert!(!unsafe { editor_scalar_ranges(&h, invalid.as_mut_ptr(), invalid.len()) });
+        assert_eq!(invalid, [[1, 2], [0, 5]]);
+    }
+
+    #[test]
+    fn duplicate_normalized_scalar_selection_never_inserts_inside_pair() {
+        let text: Vec<_> = "a😀b".encode_utf16().collect();
+        for cursors in [vec![[1, 2]], vec![[3, 2]], vec![[1, 2], [3, 2]]] {
+            assert_eq!(command(&text, &cursors, "duplicate").unwrap(),
+                       json!({"edits":[[3,3,"😀"]]}));
+        }
+        assert_eq!(command(&text, &[[0,1],[3,2]], "duplicate").unwrap(),
+                   json!({"edits":[[1,1,"a"],[3,3,"😀"]]}));
+        assert_eq!(command(&text, &[[2,2]], "duplicate").unwrap(),
+                   json!({"edits":[[4,4,"\na😀b"]]}));
+    }
+
     #[test]
     fn clipboard_linewise_identity_and_final_line() {
         let text: Vec<_> = "one\ntwo\nthree".encode_utf16().collect();

@@ -3,7 +3,7 @@ pkgname=itsmesamey.myted
 # The old unnamespaced package owns the same executable paths.
 conflicts=('myted')
 pkgver=0.1.0
-pkgrel=44
+pkgrel=45
 pkgdesc='Compact native text editor with branching history and large-file support'
 arch=('x86_64')
 url='https://github.com/ItsMeSamey/myted'
@@ -17,8 +17,8 @@ optdepends=('curl: download optional syntax grammars'
             'noto-fonts: default editor font'
             'noto-fonts-emoji: emoji rendering')
 # Build from the checked-out source tree containing this PKGBUILD.
-_ui_commit=c953c67eadd1c7a2ba2f36531f01dce51071d8a1
-_ui_sha256=7351741bbeecd3a5f5a4f5787d374f9cb1250f7e9ecfccb747dcb12e4c0c785d
+_ui_commit=08eb12404aed55163e2a701fbfcaa4fa16d588fa
+_ui_sha256=0907d295960a4eb8cddf88dc63bb2ccb4dbb81138e9d448f193659680cf95de2
 _ui_archive="smallthingz-ui-$_ui_commit.tar.gz"
 noextract=("$_ui_archive")
 makedepends+=(python)

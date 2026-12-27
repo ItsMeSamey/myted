@@ -86,13 +86,7 @@ fn normalized_edits(source: &[u16], cursors: &[[i32; 2]]) -> Option<Vec<Edit>> {
         if hi > source.len() {
             return None;
         }
-        let (start, end) = if lo == hi {
-            let caret = lo + usize::from(crate::commands::split_scalar(source, lo));
-            (caret, caret)
-        } else {
-            (lo - usize::from(crate::commands::split_scalar(source, lo)),
-             hi + usize::from(crate::commands::split_scalar(source, hi)))
-        };
+        let [start, end] = crate::commands::scalar_edit_range(source, [lo, hi]);
         Some(Edit {
             start: start.try_into().ok()?,
             end: end.try_into().ok()?,
