@@ -438,6 +438,10 @@ fn command(t: &[u16], cursors: &[[usize; 2]], op: &str) -> Option<Value> {
                 }
             }
             "duplicate" => {
+                // Preserve each admitted cursor's direction and scalar-safe
+                // endpoints independently of the deduplicated insertion payload.
+                let range=scalar_edit_range(t,[anchor,pos]);
+                ranges.push(range);
                 if a == b {
                     let q = end(t, b);
                     if seen.insert([q, q]) {
@@ -447,7 +451,7 @@ fn command(t: &[u16], cursors: &[[usize; 2]], op: &str) -> Option<Value> {
                         ))
                     }
                 } else {
-                    let [lo, hi] = scalar_edit_range(t, [a, b]);
+                    let [lo, hi] = [range[0].min(range[1]),range[0].max(range[1])];
                     // Split spans can normalize to the same selection.
                     if seen.insert([lo, hi]) {
                         parts.push((hi, String::from_utf16_lossy(&t[lo..hi])));
@@ -523,8 +527,25 @@ fn command(t: &[u16], cursors: &[[usize; 2]], op: &str) -> Option<Value> {
     }
     parts.sort_by_key(|p| p.0);
     if op == "duplicate" {
+        // QTextDocument may emit one contiguous replacement for a group of
+        // disjoint insertions. Compute cursor adjustment from each actual
+        // insertion instead: endpoints at the insertion move forward, just
+        // as cursor_adjust does for an individual insertion. Preserve order.
+        let mut shifts=Vec::with_capacity(parts.len());
+        let mut shift=0usize;
+        for (pos,text) in &parts {
+            shift=shift.checked_add(text.encode_utf16().count())?;
+            shifts.push((*pos,shift));
+        }
+        if t.len().checked_add(shift)? >= i32::MAX as usize { return None; }
+        for p in ranges.iter_mut().flatten() {
+            let n=shifts.partition_point(|&(at,_)|at<=*p);
+            if n>0 { *p=p.checked_add(shifts[n-1].1)?; }
+        }
+        seen.clear();
+        ranges.retain(|range|seen.insert(*range));
         let edits: Vec<_> = parts.into_iter().map(|(pos, s)| (pos, pos, s)).collect();
-        return Some(json!({"edits":edits}));
+        return Some(json!({"edits":edits,"ranges":ranges}));
     }
     let text = parts
         .into_iter()
@@ -703,16 +724,49 @@ mod tests {
     #[test]
     fn duplicate_normalized_scalar_selection_never_inserts_inside_pair() {
         let text: Vec<_> = "a😀b".encode_utf16().collect();
-        for cursors in [vec![[1, 2]], vec![[3, 2]], vec![[1, 2], [3, 2]]] {
+        for (cursors,ranges) in [
+            (vec![[1,2]],json!([[1,5]])),
+            (vec![[3,2]],json!([[5,1]])),
+            (vec![[1,2],[3,2]],json!([[1,5],[5,1]])),
+        ] {
             assert_eq!(command(&text, &cursors, "duplicate").unwrap(),
-                       json!({"edits":[[3,3,"😀"]]}));
+                       json!({"edits":[[3,3,"😀"]],"ranges":ranges}));
         }
         assert_eq!(command(&text, &[[0,1],[3,2]], "duplicate").unwrap(),
-                   json!({"edits":[[1,1,"a"],[3,3,"😀"]]}));
+                   json!({"edits":[[1,1,"a"],[3,3,"😀"]],"ranges":[[0,2],[6,2]]}));
         assert_eq!(command(&text, &[[2,2]], "duplicate").unwrap(),
-                   json!({"edits":[[4,4,"\na😀b"]]}));
+                   json!({"edits":[[4,4,"\na😀b"]],"ranges":[[3,3]]}));
     }
 
+    #[test]
+    fn duplicate_ranges_match_independent_reverse_insertions() {
+        for (source,cursors,expected_edits,expected_ranges) in [
+            ("ab cd",vec![[0,2],[5,3]],json!([[2,2,"ab"],[5,5,"cd"]]),json!([[0,4],[9,5]])),
+            ("ab cd",vec![[5,3],[0,2]],json!([[2,2,"ab"],[5,5,"cd"]]),json!([[9,5],[0,4]])),
+            ("a\nb",vec![[2,2],[0,0]],json!([[1,1,"\na"],[3,3,"\nb"]]),json!([[4,4],[0,0]])),
+            ("a😀b",vec![[1,3],[1,2]],json!([[3,3,"😀"]]),json!([[1,5]])),
+            ("abc",vec![[0,2],[1,3]],json!([[2,2,"ab"],[3,3,"bc"]]),json!([[0,4],[1,7]])),
+            ("abc",vec![[0,3],[1,3]],json!([[3,3,"abc"],[3,3,"bc"]]),json!([[0,8],[1,8]])),
+            ("a😀b",vec![[2,2],[3,3]],json!([[4,4,"\na😀b"]]),json!([[3,3]])),
+        ] {
+            let text:Vec<_>=source.encode_utf16().collect();
+            let result=command(&text,&cursors,"duplicate").unwrap();
+            assert_eq!(result["edits"],expected_edits);
+            assert_eq!(result["ranges"],expected_ranges);
+            // Independent reference: apply the existing per-insertion cursor
+            // affinity in reverse edit order, not a cumulative shift table.
+            let mut oracle:Vec<_>=cursors.iter().map(|&r|scalar_edit_range(&text,r)).collect();
+            for edit in result["edits"].as_array().unwrap().iter().rev() {
+                let at=edit[0].as_u64().unwrap() as usize;
+                let len=edit[2].as_str().unwrap().encode_utf16().count();
+                for p in oracle.iter_mut().flatten() {
+                    if *p>=at {*p+=len;}
+                }
+            }
+            let mut unique=BTreeSet::new();oracle.retain(|r|unique.insert(*r));
+            assert_eq!(result["ranges"],json!(oracle));
+        }
+    }
     #[test]
     fn linewise_monotonic_scan_preserves_legacy_ranges_and_targets() {
         // Independent straightforward oracle for small selections, including
