@@ -126,6 +126,15 @@ fn unpack_tiny(data: &[u8]) -> Option<Vec<u16>> {
             .collect(),
     )
 }
+// The first six decoded bytes contain the declared UTF-8 payload length.
+// Inspect it without inflating or allocating the full encoded history node.
+pub(crate) fn decoded_utf8_len(encoded: &str) -> Option<usize> {
+    let mut header = [0u8; 6];
+    let n = BASE64_STANDARD.decode_slice(encoded.as_bytes().get(..8)?, &mut header).ok()?;
+    if n < 4 { return None; }
+    Some(u32::from_be_bytes(header[..4].try_into().ok()?) as usize)
+}
+
 pub(crate) fn unpack(encoded: &str) -> Option<Vec<u16>> {
     // Base64 of at most 16 raw bytes fits 24 ASCII bytes. Decode into stack
     // scratch first; no temporary heap input/output or inflater on tiny edits.
@@ -187,6 +196,8 @@ mod tests {
         let old = pack_flate(text);
         let new = pack(text);
         let expected: Vec<_> = String::from_utf16_lossy(text).encode_utf16().collect();
+        assert_eq!(decoded_utf8_len(&old), Some(String::from_utf16_lossy(text).len()));
+        assert_eq!(decoded_utf8_len(&new), Some(String::from_utf16_lossy(text).len()));
         assert_eq!(unpack(&old), Some(expected.clone()), "old-to-new {text:?}");
         assert_eq!(unpack(&new), Some(expected.clone()), "new-to-new {text:?}");
         assert_eq!(

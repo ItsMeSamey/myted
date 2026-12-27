@@ -287,7 +287,101 @@ fn line_edits(t: &[u16], cursors: &[[usize; 2]], op: &str) -> Option<Value> {
     ranges.retain(|r| seen.insert(*r));
     Some(json!({"edits":edits,"ranges":ranges}))
 }
+struct LineGroup {
+    from: usize,
+    to: usize,
+    delimiter: usize,
+    slot: usize,
+}
+struct LineGroups {
+    groups: Vec<LineGroup>,
+    targets: Vec<[usize; 2]>,
+    #[cfg(test)]
+    scanned: usize,
+}
+
+// Sort caret positions once and scan disjoint intervals monotonically.
+// Thousands of carets in one giant logical line share one boundary scan;
+// admission order is retained separately for cut primary and paste targets.
+fn line_groups(t:&[u16], cursors:&[[usize;2]]) -> Option<LineGroups> {
+    let mut sorted=Vec::with_capacity(cursors.len());
+    for (slot,&[a,b]) in cursors.iter().enumerate() {
+        if a!=b || b>t.len() {return None;}
+        sorted.push((b,slot));
+    }
+    sorted.sort_unstable();
+    let mut out=LineGroups {
+        groups:Vec::new(),targets:vec![[0,0];cursors.len()],
+        #[cfg(test)]
+        scanned:0,
+    };
+    for (pos,slot) in sorted {
+        if let Some(last)=out.groups.last_mut()
+            && pos<=last.delimiter
+        {
+            last.slot=last.slot.min(slot);
+            out.targets[slot]=[last.from,last.from];
+            continue;
+        }
+        let scanned_to=out.groups.last().map_or(0,|g|g.to);
+        let from=t[scanned_to..pos].iter().rposition(|&c|c==10)
+            .map_or(scanned_to,|i|scanned_to+i+1);
+        let delimiter=end(t,pos);
+        let to=(delimiter+1).min(t.len());
+        #[cfg(test)]
+        {out.scanned+=pos-scanned_to+to-pos;}
+        out.groups.push(LineGroup{from,to,delimiter,slot});
+        out.targets[slot]=[from,from];
+    }
+    Some(out)
+}
+
+fn linewise(t:&[u16],cursors:&[[usize;2]],limit:Option<usize>)->Option<Value> {
+    let mut groups=line_groups(t,cursors)?.groups;
+    let mut text=String::new();
+    for g in &groups {
+        for c in char::decode_utf16(t[g.from..g.to].iter().copied()) {
+            let ch=match c {
+                Ok(c)=>c,
+                Err(_) if limit.is_none()=>char::REPLACEMENT_CHARACTER,
+                Err(_)=>return None,
+            };
+            if limit.is_some_and(|n|text.len().saturating_add(ch.len_utf8())>n) {return None;}
+            text.push(ch);
+        }
+        if g.delimiter==t.len() {
+            if limit.is_some_and(|n|text.len()>=n) {return None;}
+            text.push('\n');
+        }
+    }
+    // A contiguous suffix includes the preceding separator, exactly as
+    // the ordinary whole-line cut always has. Retain first admitted owner.
+    if groups.last().is_some_and(|g|g.delimiter==t.len()) {
+        let mut first=groups.len()-1;
+        while first>0 && groups[first-1].to==groups[first].from {first-=1;}
+        let slot=groups[first..].iter().map(|g|g.slot).min()?;
+        let from=groups[first].from.saturating_sub(1);
+        groups.truncate(first);
+        groups.push(LineGroup{from,to:t.len(),delimiter:t.len(),slot});
+    }
+    groups.sort_unstable_by_key(|g|g.slot);
+    let ranges:Vec<_>=groups.into_iter().map(|g|[g.from,g.to]).collect();
+    Some(json!({"ranges":ranges,"text":text,"linewise":true}))
+}
+
+pub(crate) fn linewise_clipboard(t:&[u16],cursors:&[[usize;2]],limit:usize)->Option<Value> {
+    if cursors.is_empty() {return None;}
+    linewise(t,cursors,Some(limit))
+}
+
+pub(crate) fn linewise_targets(t:&[u16],cursors:&[[usize;2]])->Option<Vec<[usize;2]>> {
+    Some(line_groups(t,cursors)?.targets)
+}
+
 fn command(t: &[u16], cursors: &[[usize; 2]], op: &str) -> Option<Value> {
+    if op=="clipboard" && cursors.iter().all(|[a,b]|a==b) {
+        return linewise(t,cursors,None);
+    }
     if matches!(
         op,
         "moveUp" | "moveDown" | "deleteLine" | "indent" | "unindent"
@@ -300,8 +394,6 @@ fn command(t: &[u16], cursors: &[[usize; 2]], op: &str) -> Option<Value> {
     let mut ranges = vec![];
     let mut parts = vec![];
     let mut seen = BTreeSet::new();
-    let mut suffix = None;
-    let lines = op == "clipboard" && cursors.iter().all(|[a, b]| a == b);
     for &[anchor, pos] in cursors {
         let (a, b) = (anchor.min(pos), anchor.max(pos));
         if b > t.len() {
@@ -363,21 +455,7 @@ fn command(t: &[u16], cursors: &[[usize; 2]], op: &str) -> Option<Value> {
                 }
             }
             "clipboard" => {
-                if lines {
-                    let [from, to] = line(t, a, b);
-                    if !seen.insert([from, to]) {
-                        continue;
-                    }
-                    let mut part = String::from_utf16_lossy(&t[from..to]);
-                    if end(t, b) == t.len() {
-                        part.push('\n');
-                        suffix = Some(from);
-                    }
-                    parts.push((a, part));
-                    ranges.push([from, to]);
-                } else if a != b {
-                    ranges.push(scalar_safe_erase(t, [a, b]));
-                }
+                if a != b { ranges.push(scalar_safe_erase(t, [a, b])); }
             }
             "backspace" | "delete" => {
                 if a != b {
@@ -426,26 +504,7 @@ fn command(t: &[u16], cursors: &[[usize; 2]], op: &str) -> Option<Value> {
             _ => return None,
         }
     }
-    // Like deleteLine, take the separator before the whole selected suffix.
-    if let Some(mut lo) = suffix {
-        for &[from, to] in seen.range(..[lo, lo]).rev() {
-            if to != lo {
-                break;
-            }
-            lo = from;
-        }
-        let mut target = Some([lo.saturating_sub(1), t.len()]);
-        ranges.retain_mut(|r| {
-            if r[0] < lo {
-                true
-            } else if let Some(span) = target.take() {
-                *r = span;
-                true
-            } else {
-                false
-            }
-        });
-    } else if op == "clipboard" && !lines {
+    if op == "clipboard" {
         // Copy each expanded span once. Keep touching selections distinct
         // and retain the first admitted cursor of each group for cut.
         let mut ordered: Vec<_> = ranges.iter().copied().zip(0..).collect();
@@ -471,10 +530,10 @@ fn command(t: &[u16], cursors: &[[usize; 2]], op: &str) -> Option<Value> {
         .into_iter()
         .map(|p| p.1)
         .collect::<Vec<_>>()
-        .join(if lines { "" } else { "\n" });
+        .join("\n");
     let mut result = json!({"ranges":ranges,"text":text});
     if op == "clipboard" {
-        result["linewise"] = json!(lines);
+        result["linewise"] = json!(false);
     }
     Some(result)
 }
@@ -652,6 +711,52 @@ mod tests {
                    json!({"edits":[[1,1,"a"],[3,3,"😀"]]}));
         assert_eq!(command(&text, &[[2,2]], "duplicate").unwrap(),
                    json!({"edits":[[4,4,"\na😀b"]]}));
+    }
+
+    #[test]
+    fn linewise_monotonic_scan_preserves_legacy_ranges_and_targets() {
+        // Independent straightforward oracle for small selections, including
+        // reversed admission order, duplicates and selected EOF suffixes.
+        fn oracle(t:&[u16], cursors:&[[usize;2]])->Value {
+            let mut seen=BTreeSet::new();let mut ranges=Vec::new();let mut parts=Vec::new();let mut suffix=None;
+            for &[p,_] in cursors {
+                let r=line(t,p,p);
+                if !seen.insert(r) {continue;}
+                let mut part=String::from_utf16_lossy(&t[r[0]..r[1]]);
+                if end(t,p)==t.len() {part.push('\n');suffix=Some(r[0]);}
+                parts.push((p,part));ranges.push(r);
+            }
+            if let Some(mut lo)=suffix {
+                for &[from,to] in seen.range(..[lo,lo]).rev() {
+                    if to!=lo {break;}lo=from;
+                }
+                let mut target=Some([lo.saturating_sub(1),t.len()]);
+                ranges.retain_mut(|r| {
+                    if r[0]<lo {true}
+                    else if let Some(span)=target.take(){*r=span;true}
+                    else {false}
+                });
+            }
+            parts.sort_by_key(|p|p.0);
+            let text=parts.into_iter().map(|p|p.1).collect::<Vec<_>>().join("");
+            json!({"ranges":ranges,"text":text,"linewise":true})
+        }
+        for t in [vec![],vec![10],vec![97,10,98],vec![97,10,10,98,10],vec![0xd800,10,0xdc00]] {
+            for a in 0..=t.len() {for b in 0..=t.len() {for c in 0..=t.len() {
+                let cursors=[[a,a],[b,b],[c,c]];
+                assert_eq!(linewise(&t,&cursors,None).unwrap(),oracle(&t,&cursors));
+                assert_eq!(linewise_targets(&t,&cursors).unwrap(),cursors.iter().map(|&[p,_]|{
+                    let q=start(&t,p);[q,q]
+                }).collect::<Vec<_>>());
+            }}}
+        }
+        let t=vec![97;1024*1024];
+        let cursors:Vec<_>=(0..10000).rev().map(|p|[p*10,p*10]).collect();
+        let groups=line_groups(&t,&cursors).unwrap();
+        assert_eq!(groups.groups.len(),1);assert_eq!(groups.scanned,t.len());
+        assert_eq!(groups.targets,vec![[0,0];cursors.len()]);
+        assert!(linewise_clipboard(&t,&cursors,t.len()).is_none());
+        assert_eq!(linewise_clipboard(&t,&cursors,t.len()+1).unwrap()["ranges"],json!([[0,t.len()]]));
     }
 
     #[test]

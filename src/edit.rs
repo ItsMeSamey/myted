@@ -69,7 +69,7 @@ fn assemble(source: &[u16], edits: &[Edit], value: &[u16]) -> Option<Vec<u16>> {
 
 /// Owned edit plan. The view can safely apply it even if Qt emits synchronous
 /// document signals that update the history while the plan is being consumed.
-struct Batch {
+pub(crate) struct Batch {
     edits: Vec<Edit>,
     data: Vec<u16>,
     replace_document: bool,
@@ -95,8 +95,7 @@ fn normalized_edits(source: &[u16], cursors: &[[i32; 2]]) -> Option<Vec<Edit>> {
     }).collect()
 }
 
-fn prepare(source: &[u16], cursors: &[[i32; 2]], value: &[u16], paste: bool, linewise: bool) -> Option<Batch> {
-    let mut edits = normalized_edits(source, cursors)?;
+fn normalize_value(value: &[u16]) -> Option<Vec<u16>> {
     let mut data = Vec::with_capacity(value.len());
     for (i, &unit) in value.iter().enumerate() {
         match unit {
@@ -109,6 +108,35 @@ fn prepare(source: &[u16], cursors: &[[i32; 2]], value: &[u16], paste: bool, lin
             _ => data.push(unit),
         }
     }
+    Some(data)
+}
+
+/// Preflight the exact existing linewise paste distribution without
+/// assembling a potentially huge combined insertion. Includes every
+/// destination and the backing newline representation.
+pub(crate) fn linewise_paste_fits(
+    source: &[u16], targets: &[[usize; 2]], value: &[u16], newline: &str, limit: usize,
+) -> Option<()> {
+    let cursors = targets.iter().map(|&[a,b]| {
+        Some([i32::try_from(a).ok()?, i32::try_from(b).ok()?])
+    }).collect::<Option<Vec<_>>>()?;
+    let mut edits = normalized_edits(source, &cursors)?;
+    let data = normalize_value(value)?;
+    let n = plan(&mut edits, source.len().try_into().ok()?, &data, cursors.len() > 1, true)?;
+    let mut bytes = crate::encoding::utf8_len_utf16(source, newline);
+    if bytes > limit { return None; }
+    for e in &edits[..n] {
+        if e.start != e.end { return None; }
+        let part = data.get(e.offset as usize..(e.offset + e.len) as usize)?;
+        bytes = bytes.checked_add(crate::encoding::utf8_len_utf16(part, newline))?;
+        if bytes > limit { return None; }
+    }
+    Some(())
+}
+
+pub(crate) fn prepare(source: &[u16], cursors: &[[i32; 2]], value: &[u16], paste: bool, linewise: bool) -> Option<Batch> {
+    let mut edits = normalized_edits(source, cursors)?;
+    let mut data = normalize_value(value)?;
     let n = plan(
         &mut edits,
         source.len().try_into().ok()?,
@@ -172,7 +200,7 @@ fn prepare_newline(source: &[u16], cursors: &[[i32; 2]]) -> Option<Batch> {
 }
 
 #[repr(C)]
-struct PlanView {
+pub(crate) struct PlanView {
     edits: *const Edit,
     count: usize,
     text: *const u16,
@@ -213,15 +241,20 @@ unsafe extern "C" fn edit_prepare_newline(
     };
     expose(batch, out)
 }
+impl Batch {
+    pub(crate) fn view(&self) -> PlanView {
+    PlanView {
+        edits: self.edits.as_ptr(),
+        count: self.edits.len(),
+        text: self.data.as_ptr(),
+        len: self.data.len(),
+        replace_document: self.replace_document,
+        combined: self.combined,
+    }
+    }
+}
 fn expose(batch: Batch, out: &mut PlanView) -> *mut Batch {
-    *out = PlanView {
-        edits: batch.edits.as_ptr(),
-        count: batch.edits.len(),
-        text: batch.data.as_ptr(),
-        len: batch.data.len(),
-        replace_document: batch.replace_document,
-        combined: batch.combined,
-    };
+    *out=batch.view();
     Box::into_raw(Box::new(batch))
 }
 #[unsafe(no_mangle)]
@@ -232,6 +265,22 @@ unsafe extern "C" fn edit_free(p: *mut Batch) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn mapped_linewise_paste_budget_matches_dedup_distribution_and_newline() {
+        let source: Vec<_> = "a\nb".encode_utf16().collect();
+        let two: Vec<_> = "X\nY\n".encode_utf16().collect();
+        let one: Vec<_> = "X\n".encode_utf16().collect();
+        // Existing CRLF frame is four bytes; two distributed lines add six.
+        assert!(linewise_paste_fits(&source,&[[0,0],[2,2]],&two,"CRLF",10).is_some());
+        assert!(linewise_paste_fits(&source,&[[0,0],[2,2]],&two,"CRLF",9).is_none());
+        // Duplicate destination shares one insertion; a single line is
+        // repeated for two distinct destinations.
+        assert!(linewise_paste_fits(&source,&[[0,0],[0,0]],&two,"CRLF",10).is_some());
+        assert!(linewise_paste_fits(&source,&[[0,0],[2,2]],&one,"CRLF",10).is_some());
+        assert!(linewise_paste_fits(&source,&[[0,0],[2,2]],&one,"CRLF",9).is_none());
+        assert!(linewise_paste_fits(&source,&[[0,0]],&[0xd800,10],"LF",128).is_none());
+    }
+
     fn span(start: i32, end: i32) -> Edit {
         Edit {
             start,

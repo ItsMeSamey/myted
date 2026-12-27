@@ -103,6 +103,193 @@ pub(crate) fn page(path: &Path, offset: u64) -> io::Result<(u64, u64, Vec<u8>, F
     }
     Ok((start + a as u64, size, bytes[a..b].to_vec(), stamp))
 }
+// The current visual page can begin/end inside a logical line. Resolve only
+// the requested missing context from its exact absolute backing-file span.
+// Never infer logical EOF from a page boundary, nor read a whole large file.
+pub(crate) const MAX_LINEWISE_FRAME_BYTES: usize = 8 * 1024 * 1024;
+const LINE_SCAN_CHUNK: usize = 64 * 1024;
+
+pub(crate) struct LineContext {
+    pub(crate) start: u64,
+    pub(crate) end: u64,
+    pub(crate) prefix: Vec<u8>,
+    pub(crate) suffix: Vec<u8>,
+}
+
+fn line_limit() -> io::Error {
+    io::Error::other("Logical line exceeds the safe mapped clipboard size")
+}
+fn changed() -> io::Error {
+    io::Error::other("File changed on disk")
+}
+
+fn verify_file(path: &Path, file: &File, expected: FileStamp) -> io::Result<()> {
+    if FileStamp::from(&file.metadata()?) != expected
+        || FileStamp::from(&path.metadata()?) != expected
+    {
+        return Err(changed());
+    }
+    Ok(())
+}
+
+fn boundary_error() -> io::Error {
+    io::Error::other("Mapped frame boundary splits a UTF-8 scalar or CRLF separator")
+}
+fn byte_at(file: &File, at: u64, size: u64) -> io::Result<Option<u8>> {
+    use std::os::unix::fs::FileExt;
+    if at >= size { return Ok(None); }
+    let mut byte=[0];
+    file.read_exact_at(&mut byte,at)?;
+    Ok(Some(byte[0]))
+}
+fn previous_byte(file:&File,at:u64,size:u64)->io::Result<Option<u8>> {
+    if at==0 {Ok(None)} else {byte_at(file,at-1,size)}
+}
+fn check_boundary(file:&File,at:u64,size:u64)->io::Result<()> {
+    if at>size { return Err(io::ErrorKind::InvalidInput.into()); }
+    if at>0 && at<size {
+        let before=previous_byte(file,at,size)?;
+        let after=byte_at(file,at,size)?;
+        if after.is_some_and(|b| b&0xc0==0x80)
+            || (before==Some(b'\r') && after==Some(b'\n'))
+        {
+            return Err(boundary_error());
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn adjacent_line_styles(
+    path:&Path, expected:FileStamp, span:std::ops::Range<u64>,
+)->io::Result<(Option<&'static str>,Option<&'static str>)> {
+    let (file,meta)=crate::document::open_regular(path)?;
+    if FileStamp::from(&meta)!=expected {return Err(changed());}
+    if span.start>span.end {return Err(io::ErrorKind::InvalidInput.into());}
+    check_boundary(&file,span.start,expected.len)?;
+    check_boundary(&file,span.end,expected.len)?;
+    let left=match previous_byte(&file,span.start,expected.len)? {
+        Some(b'\r')=>Some("CR"),
+        Some(b'\n')=>Some(if span.start>=2 && byte_at(&file,span.start-2,expected.len)?==Some(b'\r') {"CRLF"} else {"LF"}),
+        _=>None,
+    };
+    let right=match byte_at(&file,span.end,expected.len)? {
+        Some(b'\r')=>Some(if byte_at(&file,span.end+1,expected.len)?==Some(b'\n') {"CRLF"} else {"CR"}),
+        Some(b'\n')=>Some("LF"),
+        _=>None,
+    };
+    verify_file(path,&file,expected)?;
+    Ok((left,right))
+}
+
+// Include the previous complete separator, not the previous line. If the
+// selected logical suffix reaches true EOF, Cut may need to remove this
+// separator too. CRLF is one separator even across scan-chunk boundaries.
+fn line_prefix_start(file: &File, at: u64, limit: u64) -> io::Result<u64> {
+    use std::os::unix::fs::FileExt;
+    let floor = at.saturating_sub(limit);
+    let mut pos = at;
+    let mut buf = vec![0; LINE_SCAN_CHUNK.min(limit as usize)];
+    while pos > floor {
+        let start = pos.saturating_sub(buf.len() as u64).max(floor);
+        let n = (pos - start) as usize;
+        file.read_exact_at(&mut buf[..n], start)?;
+        if let Some(i) = memchr::memrchr2(b'\r', b'\n', &buf[..n]) {
+            let mut sep = start + i as u64;
+            if buf[i] == b'\n' && sep != 0 {
+                let prev = if i != 0 { buf[i - 1] } else {
+                    let mut byte = [0];
+                    file.read_exact_at(&mut byte, sep - 1)?;
+                    byte[0]
+                };
+                if prev == b'\r' { sep -= 1; }
+            }
+            if sep < floor { return Err(line_limit()); }
+            return Ok(sep);
+        }
+        pos = start;
+    }
+    if floor == 0 { Ok(0) } else { Err(line_limit()) }
+}
+
+fn line_suffix_end(file: &File, at: u64, size: u64, limit: u64) -> io::Result<u64> {
+    use std::os::unix::fs::FileExt;
+    let ceiling = at.saturating_add(limit).min(size);
+    let mut pos = at;
+    let mut buf = vec![0; LINE_SCAN_CHUNK.min(limit as usize)];
+    while pos < ceiling {
+        let n = (ceiling - pos).min(buf.len() as u64) as usize;
+        file.read_exact_at(&mut buf[..n], pos)?;
+        if let Some(i) = memchr::memchr2(b'\r', b'\n', &buf[..n]) {
+            let mut end = pos + i as u64 + 1;
+            if buf[i] == b'\r' && end < size {
+                let next = if i + 1 < n { buf[i + 1] } else {
+                    let mut byte = [0];
+                    file.read_exact_at(&mut byte, end)?;
+                    byte[0]
+                };
+                if next == b'\n' { end += 1; }
+            }
+            if end > ceiling { return Err(line_limit()); }
+            return Ok(end);
+        }
+        pos += n as u64;
+    }
+    if ceiling == size { Ok(size) } else { Err(line_limit()) }
+}
+
+pub(crate) fn line_context(
+    path: &Path, expected: FileStamp, span: std::ops::Range<u64>,
+    left: bool, right: bool, limit: usize,
+) -> io::Result<LineContext> {
+    use std::os::unix::fs::FileExt;
+    if span.start > span.end || span.end > expected.len
+        || limit > MAX_LINEWISE_FRAME_BYTES
+    {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let (file, meta) = crate::document::open_regular(path)?;
+    if FileStamp::from(&meta) != expected { return Err(changed()); }
+    check_boundary(&file,span.start,expected.len)?;
+    check_boundary(&file,span.end,expected.len)?;
+    let start = if left {
+        line_prefix_start(&file, span.start, limit as u64)?
+    } else { span.start };
+    let remain = (limit as u64).checked_sub(span.start - start).ok_or_else(line_limit)?;
+    let end = if right {
+        line_suffix_end(&file, span.end, expected.len, remain)?
+    } else { span.end };
+    let mut prefix = vec![0; (span.start - start) as usize];
+    let mut suffix = vec![0; (end - span.end) as usize];
+    file.read_exact_at(&mut prefix, start)?;
+    file.read_exact_at(&mut suffix, span.end)?;
+    verify_file(path, &file, expected)?;
+    Ok(LineContext { start, end, prefix, suffix })
+}
+
+// Reopening an expanded frame must use its exact saved byte range; a new
+// fixed-size visual page could silently omit the owned logical-line context.
+pub(crate) fn exact_frame(
+    path: &Path, offset: u64, len: usize, expected: Option<FileStamp>,
+) -> io::Result<(u64, u64, Vec<u8>, FileStamp)> {
+    use std::os::unix::fs::FileExt;
+    if len > MAX_LINEWISE_FRAME_BYTES + PAGE + 6 {
+        return Err(line_limit());
+    }
+    let (file, meta) = crate::document::open_regular(path)?;
+    let stamp = FileStamp::from(&meta);
+    if expected.is_some_and(|e| e != stamp)
+        || offset.checked_add(len as u64).is_none_or(|end| end > stamp.len)
+    {
+        return Err(changed());
+    }
+    check_boundary(&file,offset,stamp.len)?;
+    check_boundary(&file,offset+len as u64,stamp.len)?;
+    let mut bytes = vec![0; len];
+    file.read_exact_at(&mut bytes, offset)?;
+    verify_file(path, &file, stamp)?;
+    Ok((offset, stamp.len, bytes, stamp))
+}
+
 // Bounded buffered reads avoid SIGBUS when another process truncates a mapped file.
 pub fn search(
     path: &Path,
@@ -161,6 +348,45 @@ pub fn search(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn line_context_keeps_crlf_across_scan_chunks_and_budget_boundary() {
+        use std::os::unix::fs::FileExt;
+        let file=tempfile::NamedTempFile::new().unwrap();
+        let f=file.as_file();
+        let at=(LINE_SCAN_CHUNK+8) as u64;
+        let end=at+10;
+        let size=end+LINE_SCAN_CHUNK as u64+16;
+        f.set_len(size).unwrap();
+        f.write_all_at(b"\r\n",at-LINE_SCAN_CHUNK as u64-1).unwrap();
+        f.write_all_at(b"\r\n",end+LINE_SCAN_CHUNK as u64-1).unwrap();
+        let stamp=FileStamp::from(&f.metadata().unwrap());
+        assert!(line_context(file.path(),stamp,at..end,true,false,LINE_SCAN_CHUNK).is_err());
+        assert!(line_context(file.path(),stamp,at..end,false,true,LINE_SCAN_CHUNK).is_err());
+        let both=line_context(file.path(),stamp,at..end,true,true,2*(LINE_SCAN_CHUNK+1)).unwrap();
+        assert_eq!(both.start,at-LINE_SCAN_CHUNK as u64-1);
+        assert_eq!(both.end,end+LINE_SCAN_CHUNK as u64+1);
+        assert_eq!(&both.prefix[..2],b"\r\n");
+        assert_eq!(&both.suffix[both.suffix.len()-2..],b"\r\n");
+    }
+
+    #[test]
+    fn exact_frame_rejects_scalar_and_crlf_seams() {
+        let dir=tempfile::tempdir().unwrap();let path=dir.path().join("seams");
+        std::fs::write(&path,"a\r\n😀z").unwrap();
+        assert!(exact_frame(&path,2,1,None).is_err());
+        assert!(exact_frame(&path,0,2,None).is_err());
+        assert!(exact_frame(&path,4,1,None).is_err());
+        assert!(exact_frame(&path,3,2,None).is_err());
+        assert!(exact_frame(&path,3,4,None).is_ok());
+        let stamp=FileStamp::from(&path.metadata().unwrap());
+        let path2=dir.path().join("delete");
+        std::fs::write(&path2,b"\rx\n").unwrap();
+        let stamp2=FileStamp::from(&path2.metadata().unwrap());
+        assert!(replace_page(&path2,stamp2,1,b"x",b"").is_err());
+        assert_eq!(std::fs::read(&path2).unwrap(),b"\rx\n");
+        let _=stamp;
+    }
+
     #[test]
     fn split_crlf_and_utf8() {
         let mut file = tempfile::NamedTempFile::new().unwrap();
@@ -244,6 +470,21 @@ pub(crate) fn replace_page(
     source.read_exact(&mut check)?;
     if check != original {
         return Err(changed());
+    }
+    check_boundary(&source,offset,size)?;
+    check_boundary(&source,end,size)?;
+    if std::str::from_utf8(replacement).is_err() { return Err(boundary_error()); }
+    let before=previous_byte(&source,offset,size)?;
+    let after=byte_at(&source,end,size)?;
+    let first=replacement.first().copied().or(after);
+    let last=replacement.last().copied().or(before);
+    // Two independently represented separators must not silently fuse
+    // across a page splice. This can only happen with a mixed adjacent
+    // newline convention; refuse before creating/writing a temporary file.
+    if (before==Some(b'\r') && first==Some(b'\n'))
+        || (last==Some(b'\r') && after==Some(b'\n'))
+    {
+        return Err(io::Error::other("Mapped save would merge mixed line separators across a page boundary"));
     }
     let parent = path.parent().ok_or_else(changed)?;
     let mut tmp = tempfile::NamedTempFile::new_in(parent)?;

@@ -253,13 +253,139 @@ pub(crate) struct History {
     #[serde(skip)]
     retained_lossless: bool,
 }
+pub(crate) struct HistoryReframe {
+    shift: i32,
+    text: Vec<u16>,
+    replacements: Vec<(usize, String)>,
+}
 impl History {
+    /// Snapshot only the data needed by a linewise worker. Bound the
+    /// event-thread copy before cloning; expensive unpack/repack is deferred.
+    pub(crate) fn linewise_snapshot(&self, full:bool, limit:usize)->Option<Self> {
+        let mut bytes=self.text.len().checked_mul(2)?;
+        if bytes>limit {return None;}
+        if full {
+            for node in &self.nodes {
+                bytes=bytes.checked_add(std::mem::size_of::<Revision>())?
+                    .checked_add(node.text.len())?.checked_add(node.time.len())?
+                    .checked_add(node.cursors.len().checked_mul(8)?)?;
+                if bytes>limit {return None;}
+            }
+        }
+        Some(Self {
+            checkpoint:0,changed:Default::default(),
+            nodes:if full {self.nodes.clone()} else {vec![]},
+            current:self.current,saved:self.saved,text:self.text.clone(),
+            retained_lossless:self.retained_lossless,
+        })
+    }
+
+    /// Add unchanged backing-file context to the whole revision graph.
+    /// This is a reframe, not an edit: current/saved/parent/preferred IDs
+    /// and branch structure remain identical. Every former snapshot/delta
+    /// now reconstructs inside the same larger absolute file span.
+    ///
+    /// Preflight all checked coordinate shifts and repacked snapshots
+    /// before touching live history. Bound both decode/repack work and
+    /// temporary packed payload. No partially reframed history on error.
+    pub(crate) fn prepare_reframe(
+        &self, prefix: &[u16], suffix: &[u16], work_limit: usize, packed_limit: usize,
+    ) -> Option<HistoryReframe> {
+        if prefix.is_empty() && suffix.is_empty() { return None; }
+        if !self.retained_lossless
+            || char::decode_utf16(prefix.iter().copied()).any(|c| c.is_err())
+            || char::decode_utf16(suffix.iter().copied()).any(|c| c.is_err())
+        {
+            return None;
+        }
+        let extra = prefix.len().checked_add(suffix.len())?;
+        let shift: i32 = prefix.len().try_into().ok()?;
+        let live_len = self.text.len().checked_add(extra)?;
+        if live_len >= i32::MAX as usize { return None; }
+        let context_work = extra.checked_mul(3)?; // worst-case UTF-8 bytes per UTF-16 unit
+        let mut work = live_len.checked_mul(3)?;
+        if work > work_limit { return None; }
+        let mut packed = 0usize;
+        let mut replacements = Vec::new();
+        // Historical branches can be longer than the current live text.
+        // A UTF-8 byte count bounds the UTF-16 size of a valid delta, so
+        // preflight every reconstructed size without inflating all deltas.
+        let mut sizes = Vec::<usize>::new();
+        for (i, node) in self.nodes.iter().enumerate() {
+            work = work.checked_add(32usize.checked_add(node.cursors.len().checked_mul(8)?)?)?;
+            if work > work_limit { return None; }
+            if node.cursors.iter().flatten().any(|&p| p < 0 || p.checked_add(shift).is_none())
+                || (node.offset >= 0 && node.offset.checked_add(shift).is_none())
+            {
+                return None;
+            }
+            let declared = crate::history_codec::decoded_utf8_len(&node.text)?;
+            let size = if node.offset < 0 {
+                // Account for input inflation and its output re-encoding;
+                // refuse before unpacking a snapshot over the work budget.
+                work = work.checked_add(declared.checked_mul(2)?)?.checked_add(context_work)?;
+                if work > work_limit || node.text.len() > packed_limit { return None; }
+                let old = unpack(&node.text)?;
+                let n = old.len().checked_add(extra)?;
+                if n >= i32::MAX as usize { return None; }
+                let mut text = Vec::with_capacity(n);
+                text.extend_from_slice(prefix);
+                text.extend_from_slice(&old);
+                text.extend_from_slice(suffix);
+                let value = pack(&text);
+                packed = packed.checked_add(value.len())?;
+                if packed > packed_limit { return None; }
+                replacements.push((i, value));
+                n
+            } else {
+                sizes.get(usize::try_from(node.parent).ok()?)?
+                    .checked_sub(node.removed)?.checked_add(declared)?
+            };
+            if size >= i32::MAX as usize { return None; }
+            sizes.push(size);
+        }
+        let mut text = Vec::with_capacity(live_len);
+        text.extend_from_slice(prefix);
+        text.extend_from_slice(&self.text);
+        text.extend_from_slice(suffix);
+        Some(HistoryReframe { shift, text, replacements })
+    }
+
+    // A caller prepares and applies under one exclusive history ownership
+    // interval. No fallible decoding, repacking or coordinate arithmetic here.
+    pub(crate) fn apply_reframe(&mut self, plan: HistoryReframe) {
+        let HistoryReframe { shift, text, replacements } = plan;
+        for node in &mut self.nodes {
+            if node.offset >= 0 { node.offset += shift; }
+            for p in node.cursors.iter_mut().flatten() { *p += shift; }
+            // Replay budgets depend on relative delta offsets/payload sizes,
+            // which are unchanged under a uniform shift.
+        }
+        for (i, value) in replacements { self.nodes[i].text = value; }
+        self.text = text;
+        // The compact cumulative patch schema cannot update an existing
+        // node's text/offset. Force the workspace's full atomic checkpoint.
+        self.checkpoint = 0;
+        self.changed.clear();
+    }
+
+    #[cfg(test)]
+    fn reframe(&mut self, prefix: &[u16], suffix: &[u16], work: usize, packed: usize) -> Option<()> {
+        let plan = self.prepare_reframe(prefix, suffix, work, packed)?;
+        self.apply_reframe(plan);
+        Some(())
+    }
+
     pub fn len(&self) -> usize {
         self.nodes.len()
     }
     #[cfg(test)]
     pub(crate) fn record_fixture(&mut self,data:&[u16],pos:i32,removed:usize,total:usize)->bool {
         self.record(data,pos,removed,total,String::new(),vec![])
+    }
+    #[cfg(test)]
+    pub(crate) fn jump_fixture(&mut self, target: i32) -> bool {
+        self.jump(target, vec![], None).is_some()
     }
     pub(crate) fn new() -> Self {
         Self {
@@ -785,6 +911,46 @@ impl History {
 mod branch_tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn reframe_preserves_branches_coordinates_and_atomic_refusal() {
+        let mut h = History::new();
+        let root: Vec<_> = "a😀b".encode_utf16().collect();
+        assert!(h.record(&root,-1,0,root.len(),String::new(),vec![[1,3]]));
+        assert!(h.record(&[88],3,0,root.len()+1,String::new(),vec![[4,4]]));
+        assert!(h.jump(-2,vec![[4,4]],None).is_some());
+        assert!(h.record(&[89],0,0,root.len()+1,String::new(),vec![[1,1]]));
+        h.checkpoint();
+        let old = h.clone();
+        let before = serde_json::to_value(&h).unwrap();
+        let prefix: Vec<_> = "\n🌟".encode_utf16().collect();
+        let suffix: Vec<_> = "z\n".encode_utf16().collect();
+        assert!(h.reframe(&prefix,&suffix,1,1024).is_none());
+        assert_eq!(serde_json::to_value(&h).unwrap(),before);
+        assert_eq!(h.text, old.text);
+        assert_eq!(h.checkpoint, old.checkpoint);
+        assert!(h.reframe(&prefix,&suffix,65536,1).is_none());
+        assert_eq!(serde_json::to_value(&h).unwrap(),before);
+        assert!(h.reframe(&prefix,&suffix,65536,65536).is_some());
+        assert_eq!(h.graph_state(),old.graph_state());
+        assert_eq!(h.checkpoint,0);
+        for i in 0..h.nodes.len() {
+            let expected = [&prefix[..], &old.reconstruct(i).unwrap(), &suffix[..]].concat();
+            assert_eq!(h.reconstruct(i).unwrap(),expected);
+            let a=&h.nodes[i];let b=&old.nodes[i];
+            assert_eq!((a.parent,a.preferred),(b.parent,b.preferred));
+            assert_eq!(a.cursors,b.cursors.iter().map(|r| {
+                [r[0]+prefix.len() as i32,r[1]+prefix.len() as i32]
+            }).collect::<Vec<_>>());
+            assert_eq!(a.offset,if b.offset<0 {b.offset} else {b.offset+prefix.len() as i32});
+        }
+        assert!(h.jump(-2,vec![],None).is_some());
+        assert_eq!(h.text,[&prefix[..],&root[..],&suffix[..]].concat());
+        assert!(h.jump(-3,vec![],None).is_some());
+        assert_eq!(h.text,[&prefix[..],&old.text[..],&suffix[..]].concat());
+        let loaded=History::validated(&serde_json::to_string(&h).unwrap()).unwrap();
+        assert_eq!(loaded.text,h.text);
+    }
+
     fn sequential(h: &History, mut i: usize) -> Option<Vec<u16>> {
         let mut chain = Vec::new();
         while h.nodes.get(i)?.offset >= 0 {
