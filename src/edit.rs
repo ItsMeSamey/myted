@@ -374,6 +374,28 @@ mod tests {
     }
 
     #[test]
+    fn deletion_plan_retains_raw_utf16_outside_requested_spans() {
+        // Simulate the actual empty-insertion batch used by Delete and
+        // Backspace. A history-restored malformed unit outside the plan
+        // must remain byte-for-byte intact, not become U+FFFD.
+        let source = [0xd800,65,0xd83d,0xde00,101,0x301,0xdc00];
+        for (ranges, expected) in [
+            (vec![[7,6]], vec![0xd800,65,0xd83d,0xde00,101,0x301]),
+            (vec![[0,1],[7,6]], vec![65,0xd83d,0xde00,101,0x301]),
+        ] {
+            let batch = prepare(&source, &ranges, &[], false, false).unwrap();
+            assert!(!batch.combined && !batch.replace_document);
+            assert!(batch.data.is_empty());
+            let mut raw = source.to_vec();
+            for edit in batch.edits.iter().rev() {
+                assert_eq!(edit.len,0);
+                raw.drain(edit.start as usize..edit.end as usize);
+            }
+            assert_eq!(raw,expected);
+        }
+    }
+
+    #[test]
     fn malformed_inserted_utf16_is_rejected_atomically() {
         let source: Vec<_> = "a😀b".encode_utf16().collect();
         for value in [vec![0xd83d], vec![0xde00], vec![0xd83d, b'X' as u16],

@@ -97,7 +97,10 @@ fn word(t: &[u16], pos: usize, left: bool) -> Option<usize> {
     if !left && to == pos {
         return Some((pos + 1).min(t.len()));
     }
-    let line = String::from_utf16(&t[from..to]).ok()?;
+    // Segment a lossy view of retained text: each isolated surrogate is
+    // represented by one U+FFFD (one UTF-16 unit), while valid pairs keep
+    // their two-unit width. Offsets still refer to the original raw text.
+    let line = String::from_utf16_lossy(&t[from..to]);
     let mut at = from;
     let mut previous = from;
     for part in line.split_word_bounds() {
@@ -387,7 +390,10 @@ fn command(t: &[u16], cursors: &[[usize; 2]], op: &str) -> Option<Value> {
                 } else if !back && a == to {
                     [a, (a + 1).min(t.len())]
                 } else {
-                    let text = String::from_utf16(&t[from..to]).ok()?;
+                    // An old history snapshot can contain isolated
+                    // surrogates. Use the same offset-preserving view as
+                    // word(), so a malformed line does not veto deletion.
+                    let text = String::from_utf16_lossy(&t[from..to]);
                     let mut at = from;
                     let mut range = [a, a];
                     for g in text.graphemes(true) {
@@ -641,6 +647,64 @@ mod tests {
         let t:Vec<_>="e\u{301}x".encode_utf16().collect();
         assert_eq!(command(&t,&[[1,2]],"delete").unwrap()["ranges"],json!([[1,2]]));
     }
+    #[test]
+    fn deletion_repairs_retained_isolated_surrogates_without_rewriting_other_units() {
+        // One isolated high and low surrogate, one valid surrogate pair,
+        // and a valid combining grapheme. The segmentation view must not
+        // write any U+FFFD into the source or change neighboring offsets.
+        let text = [0xd800, 65, 0xd83d, 0xde00, 101, 0x301, 0xdc00];
+        for (op, caret, expected) in [
+            ("delete", 0, [0,1]), ("backspace", 1, [1,0]),
+            ("delete", 1, [1,2]), ("delete", 2, [2,4]),
+            ("backspace", 4, [4,2]), ("delete", 4, [4,6]),
+            ("backspace", 6, [6,4]), ("delete", 6, [6,7]),
+            ("backspace", 7, [7,6]),
+            ("eraseRight", 0, [0,1]), ("eraseLeft", 1, [1,0]),
+        ] {
+            assert_eq!(command(&text, &[[caret,caret]], op).unwrap()["ranges"],
+                       json!([expected]), "{op} at {caret}");
+        }
+
+        let plan = command(&text, &[[0,0],[7,7]], "backspace").unwrap();
+        // Beginning-of-document Backspace remains a no-op. Applying only
+        // the raw planned nonempty spans removes the lone low surrogate,
+        // retaining the other malformed unit and all valid text unchanged.
+        assert_eq!(plan["ranges"],json!([[0,0],[7,6]]));
+        let mut result = text.to_vec();
+        result.drain(6..7);
+        assert_eq!(result, [0xd800,65,0xd83d,0xde00,101,0x301]);
+
+        // A malformed line must not cancel a valid deletion elsewhere.
+        let lines = [0xd800, 120, 10, 97, 98];
+        let plan = command(&lines, &[[0,0],[3,3]], "delete").unwrap();
+        assert_eq!(plan["ranges"],json!([[0,1],[3,4]]));
+        let mut result = lines.to_vec();
+        for range in plan["ranges"].as_array().unwrap().iter().rev() {
+            let lo = range[0].as_u64().unwrap() as usize;
+            let hi = range[1].as_u64().unwrap() as usize;
+            result.drain(lo..hi);
+        }
+        assert_eq!(result, [120,10,98]);
+    }
+
+    #[test]
+    fn lossy_segmentation_preserves_utf16_offsets_for_every_isolated_surrogate() {
+        // All isolated surrogate units map to exactly one UTF-16 unit,
+        // including when adjacent to valid paired/grapheme sequences.
+        for unit in 0xd800..=0xdfff {
+            let raw = [65,unit,66,0xd83d,0xde00,101,0x301];
+            let view = String::from_utf16_lossy(&raw);
+            assert_eq!(view.encode_utf16().count(),raw.len());
+            assert_eq!(view.encode_utf16().collect::<Vec<_>>(),
+                       [65,0xfffd,66,0xd83d,0xde00,101,0x301]);
+        }
+        // Consecutive malformed units remain independent replacements,
+        // while an adjacent legitimate pair is never rewritten.
+        assert_eq!(String::from_utf16_lossy(&[0xdc00,0xd800,0xd83d,0xde00])
+                       .encode_utf16().collect::<Vec<_>>(),
+                   [0xfffd,0xfffd,0xd83d,0xde00]);
+    }
+
     #[test]
     fn graphemes() {
         for g in ["e\u{301}", "👩🏽‍💻", "🇦🇺"] {
