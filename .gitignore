@@ -6,3 +6,5 @@
 
 /smallthingz-stage-*.py
 /build/smallthingz-verified/
+
+/smallthingz-native-test-env-*.py

@@ -49,6 +49,26 @@ cd myted
 
 The installer registers the desktop entry and icon under the user data directory. Add `~/.local/bin` to your PATH to run `myted` from a terminal.
 
+For the standalone development script `tests/check.sh`, provide the
+independently pinned shared runtime helper and bubblewrap (`bwrap`).
+The helper applies only to the scroll-end runtime fixture, not Cargo or
+the other tests. The package source list already includes it, or fetch
+the immutable helper once and verify it:
+
+```sh
+test_pin=$(python3 -I -B scripts/run_native_test_env.py --pin) || exit 1
+test_commit=${test_pin% *}
+test_sha=${test_pin#* }
+test_helper="smallthingz-native-test-env-$test_sha.py"
+curl -fLsS "https://raw.githubusercontent.com/SmallThingz/ui/$test_commit/scripts/native_test_env.py" -o "$test_helper"
+printf '%s  %s\n' "$test_sha" "$test_helper" | sha256sum -c -
+```
+
+For offline tests, retain that file or set SMALLTHINGZ_UI_TEST_HELPER to
+its existing path. The scroll-end runner uses a private no-bus offscreen
+namespace and a bounded timeout; the shared helper supplies the runtime
+environment inside it.
+
 ### Syntax highlighting
 
 Install optional syntax definitions and parsers separately. The Rust grammar installer uses curl and tar, verifies pinned SHA-256 checksums and builds native parsers with the system C compiler.

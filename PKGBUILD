@@ -23,11 +23,15 @@ _ui_helper_sha256=93556d3a89a62181fccd0538689b7476e2ce450c859044e4d68773caae5af2
 _ui_selection_sha256=928d74f438f6fa5d30a5d74bc6749492a0ee3c1a8b5d3e1de7223dc5f421e008
 _ui_archive="smallthingz-ui-$_ui_commit.tar.gz"
 _ui_helper="smallthingz-stage-$_ui_helper_sha256.py"
-noextract=("$_ui_archive" "$_ui_helper")
+_ui_test_commit=ec5d50325444e23d9eb52d34c9ccfaafd7ac7aff
+_ui_test_helper_sha256=fd59f8dd41bef8663a5374bb7d9f16d8f3169a7678e420b4d28442bdc065e509
+_ui_test_helper="smallthingz-native-test-env-$_ui_test_helper_sha256.py"
+noextract=("$_ui_archive" "$_ui_helper" "$_ui_test_helper")
 makedepends+=(python)
 source+=("$_ui_archive::https://codeload.github.com/SmallThingz/ui/tar.gz/$_ui_commit"
-         "$_ui_helper::https://raw.githubusercontent.com/SmallThingz/ui/$_ui_commit/scripts/stage_ui.py")
-sha256sums+=("$_ui_sha256" "$_ui_helper_sha256")
+         "$_ui_helper::https://raw.githubusercontent.com/SmallThingz/ui/$_ui_commit/scripts/stage_ui.py"
+         "$_ui_test_helper::https://raw.githubusercontent.com/SmallThingz/ui/$_ui_test_commit/scripts/native_test_env.py")
+sha256sums+=("$_ui_sha256" "$_ui_helper_sha256" "$_ui_test_helper_sha256")
 
 prepare() {
     cd "$startdir"
@@ -36,6 +40,8 @@ prepare() {
     [[ $pin == "$_ui_commit $_ui_sha256" ]] || { echo "ui.lock differs from PKGBUILD" >&2; return 1; }
     pin=$(python3 -I -B scripts/stage_ui.py --stage-pin) || return 1
     [[ $pin == "$_ui_helper_sha256 $_ui_selection_sha256" ]] || { echo "ui.stage.lock differs from PKGBUILD" >&2; return 1; }
+    pin=$(python3 -I -B scripts/run_native_test_env.py --pin) || return 1
+    [[ $pin == "$_ui_test_commit $_ui_test_helper_sha256" ]] || { echo "ui.test.lock differs from PKGBUILD" >&2; return 1; }
     cargo fetch --locked --target x86_64-unknown-linux-gnu
 }
 
