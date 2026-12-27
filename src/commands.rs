@@ -31,7 +31,7 @@ fn select_line(t: &[u16], a: usize, b: usize) -> [usize; 2] {
 }
 // Restored/explicit cursor ranges can fall inside a UTF-16 surrogate
 // pair. Destructive operations must never leave half of a scalar behind.
-fn split_scalar(t: &[u16], p: usize) -> bool {
+pub(crate) fn split_scalar(t: &[u16], p: usize) -> bool {
     p > 0 && p < t.len()
         && (0xd800..=0xdbff).contains(&t[p - 1])
         && (0xdc00..=0xdfff).contains(&t[p])

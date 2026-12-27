@@ -75,18 +75,41 @@ struct Batch {
     replace_document: bool,
     combined: bool,
 }
-fn prepare(source: &[u16], cursors: &[[i32; 2]], value: &[u16], paste: bool, linewise: bool) -> Option<Batch> {
-    let mut edits: Vec<_> = cursors
-        .iter()
-        .map(|&[a, b]| Edit {
-            start: a.min(b),
-            end: a.max(b),
+/// Restored or explicit Qt cursor offsets can bisect a UTF-16 scalar.
+/// Expand a non-empty replacement to include the entire scalar; a caret
+/// inside a scalar snaps after it without erasing any text. The common
+/// planner then coalesces any overlaps introduced by normalization.
+fn normalized_edits(source: &[u16], cursors: &[[i32; 2]]) -> Option<Vec<Edit>> {
+    cursors.iter().map(|&[a, b]| {
+        let lo = usize::try_from(a.min(b)).ok()?;
+        let hi = usize::try_from(a.max(b)).ok()?;
+        if hi > source.len() {
+            return None;
+        }
+        let (start, end) = if lo == hi {
+            let caret = lo + usize::from(crate::commands::split_scalar(source, lo));
+            (caret, caret)
+        } else {
+            (lo - usize::from(crate::commands::split_scalar(source, lo)),
+             hi + usize::from(crate::commands::split_scalar(source, hi)))
+        };
+        Some(Edit {
+            start: start.try_into().ok()?,
+            end: end.try_into().ok()?,
             ..Default::default()
         })
-        .collect();
+    }).collect()
+}
+
+fn prepare(source: &[u16], cursors: &[[i32; 2]], value: &[u16], paste: bool, linewise: bool) -> Option<Batch> {
+    let mut edits = normalized_edits(source, cursors)?;
     let mut data = Vec::with_capacity(value.len());
     for (i, &unit) in value.iter().enumerate() {
         match unit {
+            // An explicit clipboard/IME payload can contain a lone surrogate;
+            // reject the whole operation rather than introducing invalid text.
+            0xd800..=0xdbff if !value.get(i + 1).is_some_and(|next| (0xdc00..=0xdfff).contains(next)) => return None,
+            0xdc00..=0xdfff if i == 0 || !(0xd800..=0xdbff).contains(&value[i - 1]) => return None,
             10 if i > 0 && value[i - 1] == 13 => continue,
             13 | 0x2028 | 0x2029 => data.push(10),
             _ => data.push(unit),
@@ -121,9 +144,7 @@ fn prepare(source: &[u16], cursors: &[[i32; 2]], value: &[u16], paste: bool, lin
 /// Use the same normalized, sorted, overlap-merged cursor spans as normal
 /// insertion. Each surviving span gets its own bounded insertion and caret.
 fn prepare_newline(source: &[u16], cursors: &[[i32; 2]]) -> Option<Batch> {
-    let mut edits: Vec<_> = cursors.iter().map(|&[a,b]| Edit {
-        start: a.min(b), end: a.max(b), ..Default::default()
-    }).collect();
+    let mut edits = normalized_edits(source, cursors)?;
     let n = plan(&mut edits, source.len().try_into().ok()?, &[10], false, false)?;
     edits.truncate(n);
     let first = edits.first()?.start as usize;
@@ -314,6 +335,62 @@ mod tests {
         assert_eq!(smart.edits.iter().map(|e| e.caret).collect::<Vec<_>>(),
                    plain.edits.iter().map(|e| e.caret).collect::<Vec<_>>());
     }
+    // Mimic the non-combined Qt application of the actual returned ranges.
+    fn apply_small(source: &[u16], batch: &Batch) -> String {
+        assert!(!batch.combined && !batch.replace_document);
+        let mut document = source.to_vec();
+        for e in batch.edits.iter().rev() {
+            document.splice(e.start as usize..e.end as usize,
+                            batch.data[e.offset as usize..(e.offset + e.len) as usize].iter().copied());
+        }
+        String::from_utf16(&document).unwrap()
+    }
+
+    #[test]
+    fn insertion_and_paste_never_split_restored_scalar_ranges() {
+        let source: Vec<_> = "a😀b".encode_utf16().collect();
+        let value = [b'X' as u16];
+        for (cursor, expected, caret) in [
+            ([1, 2], "aXb", 2),
+            ([3, 2], "aXb", 2),
+            ([2, 2], "a😀Xb", 4),
+        ] {
+            for paste in [false, true] {
+                let batch = prepare(&source, &[cursor], &value, paste, false).unwrap();
+                assert_eq!(apply_small(&source, &batch), expected);
+                assert_eq!(batch.edits[0].caret, caret);
+            }
+        }
+        let batch = prepare(&source, &[[3, 2], [1, 2], [4, 4]], &value, false, false).unwrap();
+        assert_eq!(apply_small(&source, &batch), "aXbX");
+        assert_eq!(batch.edits.len(), 2);
+        assert_eq!((batch.edits[0].start, batch.edits[0].end, batch.edits[0].primary), (1, 3, 1));
+        assert_eq!((batch.edits[0].caret, batch.edits[1].caret), (2, 4));
+    }
+
+    #[test]
+    fn smart_newline_never_splits_a_restored_scalar() {
+        let source: Vec<_> = "a😀b".encode_utf16().collect();
+        let batch = prepare_newline(&source, &[[2, 2]]).unwrap();
+        assert_eq!(apply_small(&source, &batch), "a😀\nb");
+        assert_eq!(batch.edits[0].caret, 4);
+        let batch = prepare_newline(&source, &[[3, 2]]).unwrap();
+        assert_eq!(apply_small(&source, &batch), "a\nb");
+        assert_eq!(batch.edits[0].caret, 2);
+    }
+
+    #[test]
+    fn malformed_inserted_utf16_is_rejected_atomically() {
+        let source: Vec<_> = "a😀b".encode_utf16().collect();
+        for value in [vec![0xd83d], vec![0xde00], vec![0xd83d, b'X' as u16],
+                      vec![b'X' as u16, 0xde00]] {
+            assert!(prepare(&source, &[[1, 3]], &value, true, false).is_none());
+        }
+        let value: Vec<_> = "😀\r\n日".encode_utf16().collect();
+        let batch = prepare(&source, &[[1, 3]], &value, true, false).unwrap();
+        assert_eq!(apply_small(&source, &batch), "a😀\n日b");
+    }
+
     #[test]
     fn invalid_edits_are_rejected() {
         for mut e in [span(-1, 2), span(1, 0), span(0, 3)] {
