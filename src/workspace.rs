@@ -187,6 +187,15 @@ impl Workspace {
         overwrite: bool,
     ) -> io::Result<Value> {
         let path = canonical(requested)?;
+        let original = &self.tabs.get(i).ok_or(io::ErrorKind::InvalidInput)?.path;
+        // A normal Save owns the path established at open time. A new
+        // symlink at that path (or in its parent) must not turn it into a
+        // Save As, which would bypass the original content baseline.
+        if !original.is_empty() && requested == original.as_str() && path.as_str() != original.as_str() {
+            return Err(io::Error::other(
+                "The original file path now points elsewhere. Use Save As to choose a destination.",
+            ));
+        }
         if self
             .tabs
             .iter()
@@ -740,6 +749,63 @@ mod tests {
         w.save_file(0, copy.to_str().unwrap(), &view, false, false)
             .unwrap();
         assert_eq!(fs::read_to_string(copy).unwrap(), "on disk");
+    }
+
+    #[test]
+    fn ordinary_save_never_becomes_save_as_after_path_retargeting() {
+        use std::{fs, os::unix::fs::symlink};
+        for parent_redirected in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let original_dir = dir.path().join("original");
+            let other_dir = dir.path().join("other");
+            fs::create_dir(&original_dir).unwrap();
+            fs::create_dir(&other_dir).unwrap();
+            let path = original_dir.join("draft.txt");
+            let other = other_dir.join("draft.txt");
+            fs::write(&path, "original bytes").unwrap();
+            fs::write(&other, "unrelated bytes").unwrap();
+            let mut w = Workspace::default();
+            let opened = w.open(path.to_str().unwrap()).unwrap();
+            w.register(serde_json::from_value(opened).unwrap());
+            let stored = w.tabs[0].path.clone();
+            w.structural_change = false;
+
+            let retained = if parent_redirected {
+                let moved = dir.path().join("old-original");
+                fs::rename(&original_dir, &moved).unwrap();
+                symlink(&other_dir, &original_dir).unwrap();
+                moved.join("draft.txt")
+            } else {
+                let moved = original_dir.join("old-draft.txt");
+                fs::rename(&path, &moved).unwrap();
+                symlink(&other, &path).unwrap();
+                moved
+            };
+            let mut history = History::new();
+            history.text = "original bytes".encode_utf16().collect();
+            let pager = Pager::default();
+            let mut view = Live { history: &mut history, pager: &pager, syntax: "", dirty: false };
+            for (dirty, overwrite) in [(false, false), (true, false), (true, true)] {
+                view.dirty = dirty;
+                if dirty {
+                    view.history.text = "edited bytes".encode_utf16().collect();
+                }
+                let error = w.save_file(0, &stored, &view, false, overwrite).unwrap_err();
+                assert!(error.to_string().contains("points elsewhere"));
+                assert_eq!(w.tabs[0].path, stored);
+                assert!(!w.structural_change);
+                assert_eq!(fs::read(&other).unwrap(), b"unrelated bytes");
+                assert_eq!(fs::read(&retained).unwrap(), b"original bytes");
+                assert!(if parent_redirected { original_dir.is_symlink() } else { path.is_symlink() });
+            }
+
+            // Explicitly choosing a distinct destination still works.
+            let new_path = dir.path().join("save-as.txt");
+            w.save_file(0, new_path.to_str().unwrap(), &view, false, false).unwrap();
+            assert_eq!(fs::read(&new_path).unwrap(), b"edited bytes");
+            assert_eq!(w.tabs[0].path, canonical(new_path.to_str().unwrap()).unwrap());
+            assert_eq!(fs::read(&other).unwrap(), b"unrelated bytes");
+        }
     }
 
     #[test]
