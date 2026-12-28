@@ -3,15 +3,10 @@ use serde_json::{Value, json};
 use std::{collections::BTreeSet, ffi::c_char};
 use unicode_segmentation::UnicodeSegmentation;
 
-fn start(t: &[u16], p: usize) -> usize {
-    t[..p].iter().rposition(|&v| v == 10).map_or(0, |i| i + 1)
-}
-fn end(t: &[u16], p: usize) -> usize {
-    t[p..]
-        .iter()
-        .position(|&v| v == 10)
-        .map_or(t.len(), |i| p + i)
-}
+#[path = "command_boundaries.rs"]
+mod command_boundaries;
+use command_boundaries::{end, erase_targets, start, word_targets};
+
 fn line(t: &[u16], a: usize, b: usize) -> [usize; 2] {
     let last = if b > a && t[b - 1] == 10 {
         b
@@ -88,35 +83,6 @@ unsafe extern "C" fn editor_scalar_ranges(
     normalize_scalar_ranges(&h.text, unsafe { std::slice::from_raw_parts_mut(ranges, n) })
 }
 
-fn word(t: &[u16], pos: usize, left: bool) -> Option<usize> {
-    let from = start(t, pos);
-    let to = end(t, pos);
-    if left && from == pos {
-        return Some(pos.saturating_sub(1));
-    }
-    if !left && to == pos {
-        return Some((pos + 1).min(t.len()));
-    }
-    // Segment a lossy view of retained text: each isolated surrogate is
-    // represented by one U+FFFD (one UTF-16 unit), while valid pairs keep
-    // their two-unit width. Offsets still refer to the original raw text.
-    let line = String::from_utf16_lossy(&t[from..to]);
-    let mut at = from;
-    let mut previous = from;
-    for part in line.split_word_bounds() {
-        if !part.trim().is_empty() {
-            if left && at >= pos {
-                break;
-            }
-            if !left && at > pos {
-                return Some(at);
-            }
-            previous = at;
-        }
-        at += part.encode_utf16().count();
-    }
-    Some(if left { previous } else { to })
-}
 fn add_next(t: &[u16], cursors: &[[usize; 2]]) -> Option<Value> {
     // A restored raw selection can bisect a UTF-16 scalar. Match the
     // entire scalar, not a surrogate that also occurs in unrelated emoji.
@@ -391,6 +357,28 @@ fn command(t: &[u16], cursors: &[[usize; 2]], op: &str) -> Option<Value> {
     if op == "next" {
         return add_next(t, cursors);
     }
+    if matches!(op, "wordLeft" | "wordRight" | "extendLeft" | "extendRight" | "eraseLeft" | "eraseRight") {
+        let erase = op.starts_with("erase");
+        let targets = word_targets(t, cursors, op.ends_with("Left"), erase)?;
+        let mut ranges = Vec::with_capacity(cursors.len());
+        let mut seen = BTreeSet::new();
+        for (&[anchor, pos], target) in cursors.iter().zip(targets) {
+            let (a, b) = (anchor.min(pos), anchor.max(pos));
+            let range = if erase && a != b { [a, b] } else {
+                [if op.starts_with("word") { target } else { anchor }, target]
+            };
+            let range = if erase { scalar_safe_erase(t, range) } else { range };
+            if seen.insert(range) { ranges.push(range); }
+        }
+        return Some(json!({"ranges":ranges,"text":""}));
+    }
+    if matches!(op, "backspace" | "delete") {
+        let mut ranges = erase_targets(t, cursors, op == "backspace")?;
+        for (&[a, b], range) in cursors.iter().zip(&mut ranges) {
+            if a != b { *range = scalar_safe_erase(t, [a.min(b), a.max(b)]); }
+        }
+        return Some(json!({"ranges":ranges,"text":""}));
+    }
     let mut ranges = vec![];
     let mut parts = vec![];
     let mut seen = BTreeSet::new();
@@ -400,26 +388,6 @@ fn command(t: &[u16], cursors: &[[usize; 2]], op: &str) -> Option<Value> {
             return None;
         }
         match op {
-            "wordLeft" | "wordRight" | "extendLeft" | "extendRight" | "eraseLeft"
-            | "eraseRight" => {
-                let range = if op.starts_with("erase") && a != b {
-                    [a, b]
-                } else {
-                    let target = word(t, pos, op.ends_with("Left"))?;
-                    [
-                        if op.starts_with("word") {
-                            target
-                        } else {
-                            anchor
-                        },
-                        target,
-                    ]
-                };
-                let range = if op.starts_with("erase") { scalar_safe_erase(t, range) } else { range };
-                if seen.insert(range) {
-                    ranges.push(range)
-                }
-            }
             "line" => {
                 let range = select_line(t, a, b);
                 if seen.insert(range) { ranges.push(range); }
@@ -460,50 +428,6 @@ fn command(t: &[u16], cursors: &[[usize; 2]], op: &str) -> Option<Value> {
             }
             "clipboard" => {
                 if a != b { ranges.push(scalar_safe_erase(t, [a, b])); }
-            }
-            "backspace" | "delete" => {
-                if a != b {
-                    ranges.push(scalar_safe_erase(t, [a, b]));
-                    continue;
-                }
-                let back = op == "backspace";
-                // ASCII interior is always a grapheme boundary.
-                let index = if back { a.saturating_sub(1) } else { a };
-                if (!back || a != 0)
-                    && t.get(index).is_some_and(|&v| v < 128)
-                    && (index == 0 || t[index - 1] < 128)
-                    && t.get(index + 1).is_none_or(|&v| v < 128)
-                {
-                    ranges.push([index, index + 1]);
-                    continue;
-                }
-                let from = start(t, a);
-                let to = end(t, a);
-                let range = if back && a == from {
-                    [a, a.saturating_sub(1)]
-                } else if !back && a == to {
-                    [a, (a + 1).min(t.len())]
-                } else {
-                    // An old history snapshot can contain isolated
-                    // surrogates. Use the same offset-preserving view as
-                    // word(), so a malformed line does not veto deletion.
-                    let text = String::from_utf16_lossy(&t[from..to]);
-                    let mut at = from;
-                    let mut range = [a, a];
-                    for g in text.graphemes(true) {
-                        let next = at + g.encode_utf16().count();
-                        if (back && next >= a) || (!back && next > a) {
-                            range = if at < a && a < next {
-                                // A caret inside a grapheme erases it whole.
-                                if back { [next, at] } else { [at, next] }
-                            } else { [a, if back { at } else { next }] };
-                            break;
-                        }
-                        at = next;
-                    }
-                    range
-                };
-                ranges.push(range)
             }
             _ => return None,
         }
@@ -830,6 +754,24 @@ mod tests {
         assert_eq!(selected["linewise"], json!(false));
         assert_eq!(selected["text"], json!("tw"));
         assert_eq!(selected["ranges"], json!([[4,6]]));
+    }
+    #[test]
+    fn batched_boundaries_keep_command_order_and_ranges() {
+        let text:Vec<_>="a😀 b\nc".encode_utf16().collect();
+        let cursors=[[4,4],[2,2],[4,4],[1,2],[7,7]];
+        assert_eq!(command(&text,&cursors,"delete").unwrap(),
+            json!({"ranges":[[4,5],[1,3],[4,5],[1,3],[7,7]],"text":""}));
+        assert_eq!(command(&text,&cursors,"wordLeft").unwrap(),
+            json!({"ranges":[[1,1],[6,6]],"text":""}));
+        // Selection direction and first-admitted order survive the sorted
+        // segmentation queries; overlapping erase ranges remain available
+        // to the ordinary edit planner for its existing merge policy.
+        assert_eq!(command(&text,&cursors,"extendLeft").unwrap(),
+            json!({"ranges":[[4,1],[2,1],[1,1],[7,6]],"text":""}));
+        assert_eq!(command(&text,&cursors,"eraseLeft").unwrap(),
+            json!({"ranges":[[4,1],[3,1],[1,3],[7,6]],"text":""}));
+        assert!(command(&text,&[[8,8]],"delete").is_none());
+        assert!(command(&text,&[[8,0]],"wordRight").is_none());
     }
     #[test]
     fn destructive_ranges_preserve_utf16_and_interior_graphemes() {
