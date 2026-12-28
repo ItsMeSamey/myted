@@ -18,11 +18,19 @@ struct Tab {
     newline: String,
     baseline: String,
     // A normal tab can grow larger than the ordinary-open threshold.
-    // Bound subsequent conflict checks by its exact successful save size,
-    // without expanding the persisted session format.
-    #[serde(skip)]
+    // Bound subsequent conflict checks by its exact successful save size.
+    // Only the >ordinary-open case needs persistence across recovery; old
+    // sessions and malformed lengths retain the ordinary bounded check.
+    #[serde(default, deserialize_with = "recovered_saved_len", skip_serializing_if = "skip_saved_len")]
     saved_len: Option<u64>,
     large: bool,
+}
+
+fn recovered_saved_len<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<u64>, D::Error> {
+    Ok(Value::deserialize(input)?.as_u64().filter(|&n| document::valid_recovered_saved_len(n)))
+}
+fn skip_saved_len(n: &Option<u64>) -> bool {
+    n.is_none_or(|n| !document::valid_recovered_saved_len(n))
 }
 
 #[derive(Default)]
@@ -134,6 +142,9 @@ fn filename(path: &str) -> String {
 }
 impl Workspace {
     fn register(&mut self, mut tab: Tab) -> Value {
+        if tab.large || tab.path.is_empty() {
+            tab.saved_len = None;
+        }
         if tab.name.is_empty() {
             if tab.path.is_empty() {
                 self.serial = self.serial.max(1);
@@ -889,7 +900,66 @@ mod tests {
         // Unknown baselines (e.g. restored old metadata) remain bounded.
         let hash = w.tabs[0].baseline.clone();
         assert!(!document::matches_baseline(&copy, &hash, None));
-        assert!(serde_json::to_value(&w.tabs[0]).unwrap().get("saved_len").is_none());
+        assert_eq!(serde_json::to_value(&w.tabs[0]).unwrap()["saved_len"], w.tabs[0].saved_len.unwrap());
+        let mut old = serde_json::to_value(&w.tabs[0]).unwrap();
+        old.as_object_mut().unwrap().remove("saved_len");
+        assert_eq!(serde_json::from_value::<Tab>(old).unwrap().saved_len, None);
+    }
+
+    #[test]
+    fn recovered_large_saved_baseline_is_exact_and_bounded() {
+        use sha2::{Digest, Sha256};
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sparse.txt");
+        let len = document::LIMIT + 1;
+        // The former ordinary limit is crossed without writing a huge file
+        // to disk. A sparse regular file has the same exact hash semantics.
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(len).unwrap();
+        drop(file);
+        let mut hash = Sha256::new();
+        std::io::copy(&mut std::fs::File::open(&path).unwrap(), &mut hash).unwrap();
+        let baseline = format!("{:x}", hash.finalize());
+        let tab = Tab {
+            path: path.to_str().unwrap().to_owned(),
+            baseline: baseline.clone(),
+            saved_len: Some(len),
+            ..Tab::default()
+        };
+        let mut doc = serde_json::to_value(&tab).unwrap();
+        assert_eq!(doc["saved_len"], len);
+        doc["dirty"] = json!(true);
+        let session_path = dir.path().join("session.json");
+        Session::default().save(&session_path, json!({"documents":[doc]}), false).unwrap();
+        let root = Session::default().load(&session_path).unwrap();
+        let mut doc = root["documents"][0].clone();
+        let recovered: Tab = serde_json::from_value(doc.clone()).unwrap();
+        assert_eq!(recovered.saved_len, Some(len));
+        assert!(document::matches_baseline(&path, &baseline, recovered.saved_len));
+        assert!(!document::matches_baseline(&path, &baseline, None));
+        assert!(!document::matches_baseline(&path, "not-a-hash", recovered.saved_len));
+
+        for malformed in [json!(-1), json!(len.to_string()), json!(1.5),
+                          json!(document::LIMIT), json!(u64::MAX), Value::Null] {
+            let mut invalid = doc.clone();
+            invalid["saved_len"] = malformed;
+            assert_eq!(serde_json::from_value::<Tab>(invalid).unwrap().saved_len, None);
+        }
+        // A current file with the same size is not automatically trusted.
+        std::fs::OpenOptions::new().write(true).open(&path).unwrap().write_all(b"X").unwrap();
+        assert!(!document::matches_baseline(&path, &baseline, recovered.saved_len));
+        // An external clean refresh replaces the old hash and drops its
+        // stale size receipt. A small normal save still has no extra field.
+        std::fs::write(&path, b"fresh").unwrap();
+        doc["dirty"] = json!(false);
+        document::refresh(&mut doc);
+        assert_eq!(doc["text"], "fresh");
+        assert!(doc.get("saved_len").is_none());
+        let refreshed: Tab = serde_json::from_value(doc).unwrap();
+        assert!(document::matches_baseline(&path, &refreshed.baseline, refreshed.saved_len));
+        let small = Tab {saved_len: Some(5), ..Tab::default()};
+        assert!(serde_json::to_value(small).unwrap().get("saved_len").is_none());
     }
 
     #[test]

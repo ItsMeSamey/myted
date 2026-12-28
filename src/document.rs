@@ -8,7 +8,16 @@ use std::{
     path::Path,
 };
 
-const LIMIT: u64 = 32 * 1024 * 1024;
+pub(crate) const LIMIT: u64 = 32 * 1024 * 1024;
+// QTextDocument positions are signed int UTF-16 units. Even UTF-32 with
+// CRLF expansion needs at most eight bytes per unit plus its four-byte BOM.
+const MAX_EDITOR_SAVE_BYTES: u64 = 8 * (i32::MAX as u64 - 1) + 4;
+pub(crate) fn valid_recovered_saved_len(n: u64) -> bool {
+    (LIMIT + 1..=MAX_EDITOR_SAVE_BYTES).contains(&n)
+}
+fn valid_baseline(hash: &str) -> bool {
+    hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
 /// Validate the actual descriptor, not a separate path lookup. O_NONBLOCK
 /// lets us reject a FIFO even if nothing has opened its writer end.
 pub(crate) fn open_regular(path: &Path) -> io::Result<(File, Metadata)> {
@@ -52,6 +61,9 @@ pub fn refresh(doc: &mut Value) {
     };
     if fresh["large"] == true {
         doc["large"] = json!(true);
+        if let Some(fields) = doc.as_object_mut() {
+            fields.remove("saved_len");
+        }
         return;
     }
     if doc["baseline"] != fresh["baseline"] {
@@ -59,6 +71,9 @@ pub fn refresh(doc: &mut Value) {
             doc[key] = fresh[key].take()
         }
         doc["history"] = Value::Null;
+        if let Some(fields) = doc.as_object_mut() {
+            fields.remove("saved_len");
+        }
     }
 }
 fn fingerprint(path: &Path, saved_len: Option<u64>) -> io::Result<String> {
@@ -76,7 +91,11 @@ fn fingerprint(path: &Path, saved_len: Option<u64>) -> io::Result<String> {
 }
 
 pub(crate) fn matches_baseline(path: &Path, expected: &str, saved_len: Option<u64>) -> bool {
-    fingerprint(path, saved_len).ok().as_deref() == Some(expected)
+    // Recovery metadata cannot trigger a scan for a malformed fingerprint
+    // or a length beyond the editor's maximum representable document.
+    valid_baseline(expected)
+        && saved_len.is_none_or(|n| n <= MAX_EDITOR_SAVE_BYTES)
+        && fingerprint(path, saved_len).ok().as_deref() == Some(expected)
 }
 
 pub fn save(path: &Path, bytes: &[u8], expected: Option<(&str, Option<u64>)>) -> io::Result<Value> {

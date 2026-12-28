@@ -3,7 +3,7 @@ pkgname=itsmesamey.myted
 # The old unnamespaced package owns the same executable paths.
 conflicts=('myted')
 pkgver=0.1.0
-pkgrel=57
+pkgrel=58
 pkgdesc='Compact native text editor with branching history and large-file support'
 arch=('x86_64')
 url='https://github.com/ItsMeSamey/myted'
@@ -17,10 +17,10 @@ optdepends=('curl: download optional syntax grammars'
             'noto-fonts: default editor font'
             'noto-fonts-emoji: emoji rendering')
 # Build from the checked-out source tree containing this PKGBUILD.
-_ui_commit=dfe43d6fa3ce8e256c6fa4f16578c968df99fbe1
-_ui_sha256=c6a0a33ddac29f8d3f42950e37f4b98e2b3a43570aa768684ca0b3160c9fedba
+_ui_commit=266cec165d7e2c703785737c2c90688770ba1853
+_ui_sha256=f75cefbda2565ba918a8f0d2cb0d589faab86ce3f7d82c782eebf1636a62958b
 _ui_helper_sha256=93556d3a89a62181fccd0538689b7476e2ce450c859044e4d68773caae5af295
-_ui_selection_sha256=2f76fda0861af2697977f0f45a681e0eda1bff24d1c3f6ffc7b1366426e5e20b
+_ui_selection_sha256=1cada2b00e358646c001ddd85a05971a57b61d86aea080b931d3bec692d8a48e
 _ui_archive="smallthingz-ui-$_ui_commit.tar.gz"
 _ui_helper="smallthingz-stage-$_ui_helper_sha256.py"
 _ui_test_commit=ec5d50325444e23d9eb52d34c9ccfaafd7ac7aff
