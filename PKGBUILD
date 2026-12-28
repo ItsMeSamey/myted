@@ -3,7 +3,7 @@ pkgname=itsmesamey.myted
 # The old unnamespaced package owns the same executable paths.
 conflicts=('myted')
 pkgver=0.1.0
-pkgrel=55
+pkgrel=56
 pkgdesc='Compact native text editor with branching history and large-file support'
 arch=('x86_64')
 url='https://github.com/ItsMeSamey/myted'
@@ -17,10 +17,10 @@ optdepends=('curl: download optional syntax grammars'
             'noto-fonts: default editor font'
             'noto-fonts-emoji: emoji rendering')
 # Build from the checked-out source tree containing this PKGBUILD.
-_ui_commit=c6d8d28132745e74c3bb7f087642e858a4f1f8c1
-_ui_sha256=c3c3e60575db4418eb277a5a1dcd76fdef6dadc5b33c5ba14e08a66b8699a44a
+_ui_commit=dfe43d6fa3ce8e256c6fa4f16578c968df99fbe1
+_ui_sha256=c6a0a33ddac29f8d3f42950e37f4b98e2b3a43570aa768684ca0b3160c9fedba
 _ui_helper_sha256=93556d3a89a62181fccd0538689b7476e2ce450c859044e4d68773caae5af295
-_ui_selection_sha256=097ec570f65bec433131af26cb2955a87ebc8bfc61f27f9e2fef6366d6e76ae8
+_ui_selection_sha256=2f76fda0861af2697977f0f45a681e0eda1bff24d1c3f6ffc7b1366426e5e20b
 _ui_archive="smallthingz-ui-$_ui_commit.tar.gz"
 _ui_helper="smallthingz-stage-$_ui_helper_sha256.py"
 _ui_test_commit=ec5d50325444e23d9eb52d34c9ccfaafd7ac7aff
@@ -148,6 +148,14 @@ dest.write_bytes(data)
         DBUS_SESSION_BUS_ADDRESS="unix:path=$delete_state/no-bus" DBUS_SYSTEM_BUS_ADDRESS="unix:path=$delete_state/no-system" \
         QT_QPA_PLATFORM=offscreen MYTED_PHYSICAL_DELETE_SMOKE=1 "$cargo_target/release/myted"
     rm -rf "$delete_state"
+    local word_drag_state
+    word_drag_state=$(mktemp -d "$srcdir/word-drag.XXXXXX")
+    mkdir -m700 "$word_drag_state/runtime"
+    env -u DISPLAY -u WAYLAND_DISPLAY HOME="$word_drag_state" TMPDIR="$word_drag_state" XDG_RUNTIME_DIR="$word_drag_state/runtime" \
+        XDG_STATE_HOME="$word_drag_state/state" XDG_CONFIG_HOME="$word_drag_state/config" XDG_CACHE_HOME="$word_drag_state/cache" XDG_DATA_HOME="$word_drag_state/data" \
+        DBUS_SESSION_BUS_ADDRESS="unix:path=$word_drag_state/no-bus" DBUS_SYSTEM_BUS_ADDRESS="unix:path=$word_drag_state/no-system" \
+        QT_QPA_PLATFORM=offscreen MYTED_WORD_DRAG_SMOKE=1 "$cargo_target/release/myted" || return 1
+    rm -rf "$word_drag_state"
     rm -rf "$drop_state"
     local tab_state
     tab_state=$(mktemp -d "$srcdir/tab-life.XXXXXX")
