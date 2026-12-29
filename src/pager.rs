@@ -616,21 +616,30 @@ impl Pager {
     fn save(&mut self, path: &Path, h: &History) -> io::Result<Value> {
         let mut newline = self
             .newline
-            .ok_or_else(|| io::Error::other("Page is read-only"))?;
+            .ok_or_else(|| io::Error::other(format!("Cannot save mapped file '{}': the page is read-only (invalid UTF-8 or inconsistent line endings)", path.display())))?;
         let expected = self
             .stamp
-            .ok_or_else(|| io::Error::other("File changed on disk"))?;
+            .ok_or_else(|| io::Error::other(format!("Cannot save mapped file '{}': no verified backing-file revision", path.display())))?;
         // A separator-free visible frame has no intrinsic newline style.
         // Adopt an actually observed adjacent convention when unambiguous
         // rather than default LF fusing with an outside standalone CR.
         let mut newline_known=self.newline_known;
         if !newline_known && !self.original.iter().any(|&b| b==b'\r' || b==b'\n') {
-            if let Some(style)=adjacent_newline(path,expected,self.offset..self.end())? {
-                newline=style;newline_known=true;
-            }
+            let style=adjacent_newline(path,expected,self.offset..self.end()).map_err(|e| io::Error::new(e.kind(),format!(
+                "Cannot verify adjacent line endings of mapped file '{}': {e}",path.display()
+            )))?;
+            if let Some(style)=style { newline=style;newline_known=true; }
         }
         let bytes = encoding::encode_utf16(&h.text, "UTF-8", newline);
-        let stamp = large::replace_page(path, expected, self.offset, &self.original, &bytes)?;
+        let saved = large::replace_page(path, expected, self.offset, &self.original, &bytes)?;
+        let stamp = saved.stamp;
+        if stamp == expected && bytes == self.original {
+            // The verified no-op save does not translate or invalidate
+            // any cached page identities, including zero-history neighbors.
+            self.newline_known = newline_known || bytes.iter().any(|&b| b==b'\r'||b==b'\n');
+            self.newline = Some(newline);
+            return Ok(self.metadata());
+        }
         let end = self.end();
         let next = self.offset + bytes.len() as u64;
         let start = self.offset;
@@ -655,7 +664,9 @@ impl Pager {
         self.stamp = Some(stamp);
         self.newline = Some(newline);
         self.prune_zero_order();
-        Ok(self.metadata())
+        let mut result = self.metadata();
+        if let Some(warning) = saved.warning { result["warning"] = json!(warning); }
+        Ok(result)
     }
 }
 #[repr(C)]
@@ -1097,6 +1108,49 @@ mod tests {
     }
 
     #[test]
+    fn committed_mapped_save_adopts_owner_even_when_directory_sync_is_denied() {
+        use std::os::unix::fs::PermissionsExt;
+        if unsafe { libc::geteuid() } == 0 { return; }
+        let f=sparse_line(b"\n");
+        let (mut p,mut h)=load_history(&f.path,f.offset);
+        let old_owner=p.owner();
+        assert!(h.record_fixture(&[90],16,0,h.text.len()+1));
+        let parent=f.path.parent().unwrap();
+        std::fs::set_permissions(parent,std::fs::Permissions::from_mode(0o300)).unwrap();
+        let result=p.save(&f.path,&h);
+        std::fs::set_permissions(parent,std::fs::Permissions::from_mode(0o700)).unwrap();
+        let result=result.unwrap();
+        assert!(result["warning"].as_str().unwrap().contains("replacement is committed"));
+        assert!(result["warning"].as_str().unwrap().contains("Permission denied (os error 13)"));
+        assert!(p.owner()!=old_owner);
+        assert_eq!(p.stamp,Some(large::FileStamp::from(&std::fs::metadata(&f.path).unwrap())));
+        assert_eq!(read_at(&f.path,p.offset,p.original.len()),p.original);
+        let owner=p.owner();
+        let retry=p.save(&f.path,&h).unwrap();
+        assert!(retry.get("warning").is_none());
+        assert!(p.owner()==owner);
+    }
+
+    #[test]
+    fn dirty_history_equal_to_mapped_bytes_does_not_replace_or_reframe() {
+        let f=sparse_line(b"\r\n");
+        let (mut p,mut h)=load_history(&f.path,f.offset);
+        let original=h.text.clone();
+        let point=16;
+        assert!(h.record_fixture(&[90],point,0,original.len()+1));
+        assert!(h.record_fixture(&[],point,1,original.len()));
+        assert_eq!(h.text,original);
+        assert!(h.len()>1);
+        let owner=p.owner();
+        let snapshot=p.snapshot();
+        let graph=serde_json::to_value(&h).unwrap();
+        p.save(&f.path,&h).unwrap();
+        assert!(p.owner()==owner);
+        assert_eq!(p.snapshot(),snapshot);
+        assert_eq!(serde_json::to_value(&h).unwrap(),graph);
+    }
+
+    #[test]
     fn mapped_linewise_paste_uses_true_start_and_preserves_off_frame_tail() {
         for sep in [&b"\n"[..],&b"\r\n"[..],&b"\r"[..]] {
             let f=sparse_line(sep);
@@ -1262,6 +1316,18 @@ mod tests {
             } else {h=History::new();}
         }
         assert_eq!(p.zero_order.get(&0),Some(&ids));
+        // Manual edit/revert is still a dirty graph, but its backing
+        // frame is empty. The other zero frames and all navigation
+        // receipts must survive the byte-identical save untouched.
+        let owner_before=p.owner();
+        let state_before=p.snapshot();
+        assert!(histories[2].record_fixture(&[90],0,0,1));
+        assert!(histories[2].record_fixture(&[],0,1,0));
+        let graph_before=serde_json::to_value(&histories[2]).unwrap();
+        p.save(&path,&histories[2]).unwrap();
+        assert!(p.owner()==owner_before);
+        assert_eq!(p.snapshot(),state_before);
+        assert_eq!(serde_json::to_value(&histories[2]).unwrap(),graph_before);
         // Retain explicit ordering and distinct history identities through
         // recovery, not just the current session's navigation stack.
         let saved=p.snapshot();let mut restored=Pager::default();

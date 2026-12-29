@@ -503,16 +503,40 @@ fn copy_range(source: &mut File, target: &mut File, mut count: u64) -> io::Resul
     }
     Ok(())
 }
+pub(crate) struct PageSave {
+    pub(crate) stamp: FileStamp,
+    pub(crate) warning: Option<String>,
+}
+
+fn mapped_save_error(path: &Path, operation: &str, error: io::Error) -> io::Error {
+    io::Error::new(error.kind(), format!(
+        "Cannot {operation} mapped file '{}': {error}", path.display()
+    ))
+}
+
+fn sync_saved_parent(path: &Path, parent: &Path) -> Option<String> {
+    let (operation, error) = match File::open(parent) {
+        Err(e) => ("open", e),
+        Ok(dir) => ("sync", dir.sync_all().err()?),
+    };
+    Some(format!(
+        "Saved '{}', but cannot {operation} its containing directory '{}': {error}. The replacement is committed; crash durability could not be confirmed.",
+        path.display(), parent.display()
+    ))
+}
+
 pub(crate) fn replace_page(
     path: &Path,
     expected: FileStamp,
     offset: u64,
     original: &[u8],
     replacement: &[u8],
-) -> io::Result<FileStamp> {
+) -> io::Result<PageSave> {
     use std::io::Write;
-    let changed = || io::Error::other("File changed on disk");
-    let (mut source, baseline) = crate::document::open_regular(path)?;
+    let changed = || io::Error::other(format!("Mapped file changed on disk: '{}'", path.display()));
+    let context = |operation, error| mapped_save_error(path, operation, error);
+    let (mut source, baseline) = crate::document::open_regular(path)
+        .map_err(|e| context("open the original", e))?;
     if FileStamp::from(&baseline) != expected {
         return Err(changed());
     }
@@ -521,17 +545,25 @@ pub(crate) fn replace_page(
         .checked_add(original.len() as u64)
         .filter(|&e| e <= size)
         .ok_or_else(changed)?;
-    source.seek(SeekFrom::Start(offset))?;
+    source.seek(SeekFrom::Start(offset)).map_err(|e| context("seek to the original page in", e))?;
     let mut check = vec![0; original.len()];
-    source.read_exact(&mut check)?;
+    source.read_exact(&mut check).map_err(|e| context("read the original page in", e))?;
     if check != original {
         return Err(changed());
     }
-    check_boundary(&source,offset,size)?;
-    check_boundary(&source,end,size)?;
-    if std::str::from_utf8(replacement).is_err() { return Err(boundary_error()); }
-    let before=previous_byte(&source,offset,size)?;
-    let after=byte_at(&source,end,size)?;
+    check_boundary(&source,offset,size).map_err(|e| context("verify the beginning boundary of", e))?;
+    check_boundary(&source,end,size).map_err(|e| context("verify the ending boundary of", e))?;
+    if std::str::from_utf8(replacement).is_err() {
+        return Err(context("encode the replacement page in", boundary_error()));
+    }
+    // No changed bytes, but the exact frame and backing identity were
+    // still verified. Never copy the rest of a mapped file for this save.
+    if original == replacement {
+        verify_file(path, &source, expected).map_err(|e| context("verify the unchanged original", e))?;
+        return Ok(PageSave { stamp: expected, warning: None });
+    }
+    let before=previous_byte(&source,offset,size).map_err(|e| context("read the preceding byte of", e))?;
+    let after=byte_at(&source,end,size).map_err(|e| context("read the following byte of", e))?;
     let first=replacement.first().copied().or(after);
     let last=replacement.last().copied().or(before);
     // Two independently represented separators must not silently fuse
@@ -540,35 +572,123 @@ pub(crate) fn replace_page(
     if (before==Some(b'\r') && first==Some(b'\n'))
         || (last==Some(b'\r') && after==Some(b'\n'))
     {
-        return Err(io::Error::other("Mapped save would merge mixed line separators across a page boundary"));
+        return Err(io::Error::other(format!(
+            "Mapped save would merge mixed line separators across a page boundary in '{}'", path.display()
+        )));
     }
     let parent = path.parent().ok_or_else(changed)?;
-    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
-    source.seek(SeekFrom::Start(0))?;
-    copy_range(&mut source, tmp.as_file_mut(), offset)?;
-    tmp.write_all(replacement)?;
-    source.seek(SeekFrom::Start(end))?;
-    copy_range(&mut source, tmp.as_file_mut(), size - end)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)
+        .map_err(|e| context("create a temporary replacement for", e))?;
+    source.seek(SeekFrom::Start(0)).map_err(|e| context("seek to the beginning of", e))?;
+    copy_range(&mut source, tmp.as_file_mut(), offset)
+        .map_err(|e| context("copy the unchanged prefix of", e))?;
+    tmp.write_all(replacement).map_err(|e| context("write the replacement page of", e))?;
+    source.seek(SeekFrom::Start(end)).map_err(|e| context("seek to the unchanged suffix of", e))?;
+    copy_range(&mut source, tmp.as_file_mut(), size - end)
+        .map_err(|e| context("copy the unchanged suffix of", e))?;
     let final_len = size
         .checked_sub(original.len() as u64)
         .and_then(|n| n.checked_add(replacement.len() as u64))
         .ok_or_else(changed)?;
-    tmp.as_file().set_len(final_len)?;
-    tmp.as_file().set_permissions(baseline.permissions())?;
-    tmp.as_file().sync_all()?;
-    let current = std::fs::metadata(path)?;
+    tmp.as_file().set_len(final_len).map_err(|e| context("set the replacement size of", e))?;
+    tmp.as_file().set_permissions(baseline.permissions())
+        .map_err(|e| context("preserve the permissions of", e))?;
+    tmp.as_file().sync_all().map_err(|e| context("sync the temporary replacement for", e))?;
+    let current = std::fs::metadata(path).map_err(|e| context("recheck the original before replacing", e))?;
     if FileStamp::from(&current) != expected {
         return Err(changed());
     }
-    let saved = tmp.persist(path).map_err(|e| e.error)?;
-    File::open(parent)?.sync_all()?;
+    let saved = tmp.persist(path).map_err(|e| context("commit the replacement of", e.error))?;
+    // Rename already succeeded. A directory-sync failure is a durability
+    // warning, not an uncommitted write: the pager must adopt the new stamp.
+    let warning = sync_saved_parent(path, parent);
     // Read the inode we actually installed rather than a fresh pathname
     // lookup, which could already point at another writer's replacement.
-    Ok(FileStamp::from(&saved.metadata()?))
+    let meta = saved.metadata().map_err(|e| io::Error::new(e.kind(), format!(
+        "Replacement committed to '{}', but cannot inspect the saved inode: {e}. Reopen the file before further mapped edits.{}",
+        path.display(), warning.as_ref().map(|w| format!(" {w}")).unwrap_or_default(),
+    )))?;
+    Ok(PageSave { stamp: FileStamp::from(&meta), warning })
 }
+
 #[cfg(test)]
 mod replace_tests {
     use super::*;
+    #[test]
+    fn identical_mapped_replacement_preserves_backing_and_refuses_stale_owner() {
+        use std::os::unix::fs::FileExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mapped");
+        let file = std::fs::File::create(&path).unwrap();
+        let size = 33 * 1024 * 1024;
+        file.set_len(size).unwrap();
+        let at = PAGE as u64;
+        let content = "a😀\r\nz".as_bytes();
+        file.write_all_at(content, at).unwrap();
+        let stamp = FileStamp::from(&path.metadata().unwrap());
+        let kept = replace_page(&path, stamp, at, content, content).unwrap();
+        assert_eq!(kept.stamp, stamp); assert!(kept.warning.is_none());
+        assert_eq!(FileStamp::from(&path.metadata().unwrap()), stamp);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        assert!(replace_page(&path, stamp, at, b"wrong", b"wrong").is_err());
+        // Empty admitted frames also preserve their identity.
+        let empty = replace_page(&path, stamp, at, b"", b"").unwrap();
+        assert_eq!(empty.stamp, stamp); assert!(empty.warning.is_none());
+        file.write_all_at(b"X", 0).unwrap();
+        file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(12345)).unwrap();
+        let next = FileStamp::from(&path.metadata().unwrap());
+        assert_ne!(next, stamp);
+        assert!(replace_page(&path, stamp, at, content, content).is_err());
+        assert_eq!(FileStamp::from(&path.metadata().unwrap()), next);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        let saved = replace_page(&path, next, at, content, b"changed").unwrap();
+        assert_ne!(saved.stamp, next); assert!(saved.warning.is_none());
+        let mut got = [0; 7];
+        std::fs::File::open(&path).unwrap().read_exact_at(&mut got, at).unwrap();
+        assert_eq!(&got, b"changed");
+    }
+
+    #[test]
+    fn mapped_save_errors_distinguish_precommit_and_postcommit_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir=tempfile::tempdir().unwrap();
+        let path=dir.path().join("report.txt");
+        std::fs::write(&path,b"first").unwrap();
+        let stamp=FileStamp::from(&path.metadata().unwrap());
+        if unsafe { libc::geteuid() } == 0 {
+            // Root bypasses the Unix mode fixture, so exercise these
+            // actual permission transitions as the ordinary build user.
+            return;
+        }
+        std::fs::set_permissions(&path,std::fs::Permissions::from_mode(0)).unwrap();
+        let result=replace_page(&path,stamp,0,b"first",b"second");
+        std::fs::set_permissions(&path,std::fs::Permissions::from_mode(0o600)).unwrap();
+        let err=result.err().expect("unreadable original must fail");
+        assert_eq!(err.kind(),io::ErrorKind::PermissionDenied);
+        assert!(err.to_string().contains("open the original"));
+        assert!(err.to_string().contains(path.to_str().unwrap()));
+        assert!(err.to_string().contains("Permission denied (os error 13)"));
+        assert_eq!(std::fs::read(&path).unwrap(),b"first");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(),1);
+        let stamp=FileStamp::from(&path.metadata().unwrap());
+        // Write+execute permit the temp create/rename but not opening the
+        // directory for fsync. This is a real postcommit EACCES, not a
+        // fabricated test-hook failure.
+        std::fs::set_permissions(dir.path(),std::fs::Permissions::from_mode(0o300)).unwrap();
+        let result=replace_page(&path,stamp,0,b"first",b"second");
+        std::fs::set_permissions(dir.path(),std::fs::Permissions::from_mode(0o700)).unwrap();
+        let saved=result.unwrap();
+        assert_eq!(saved.stamp,FileStamp::from(&path.metadata().unwrap()));
+        assert_ne!(saved.stamp,stamp);
+        assert_eq!(std::fs::read(&path).unwrap(),b"second");
+        let warning=saved.warning.expect("directory sync admission must warn");
+        assert!(warning.contains("replacement is committed"));
+        assert!(warning.contains("cannot open its containing directory"));
+        assert!(warning.contains(dir.path().to_str().unwrap()));
+        assert!(warning.contains("Permission denied (os error 13)"));
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(),1);
+    }
+
     #[test]
     fn replace_and_conflict() {
         let dir = tempfile::tempdir().unwrap();

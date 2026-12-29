@@ -111,8 +111,20 @@ pub(crate) fn verify_baseline(path: &Path, expected: &str, saved_len: Option<u64
         return Ok(BaselineCheck::Changed);
     }
     let mut hash = Sha256::new();
-    let count = io::copy(&mut file.take(limit.saturating_add(1)), &mut hash)
+    let count = io::copy(&mut (&file).take(limit.saturating_add(1)), &mut hash)
         .map_err(|e| verification_error(path, "read", e))?;
+    // Do not admit an old descriptor after a pathname replacement or a
+    // concurrent in-place edit during the fingerprint read.
+    let before = crate::large::FileStamp::from(&meta);
+    let after = file.metadata().map_err(|e| verification_error(path, "stat", e))?;
+    let current = match fs::metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(BaselineCheck::Missing),
+        Err(e) => return Err(verification_error(path, "stat", e)),
+    };
+    if crate::large::FileStamp::from(&after) != before || crate::large::FileStamp::from(&current) != before {
+        return Ok(BaselineCheck::Changed);
+    }
     if count > limit || saved_len.is_some_and(|n| n != count) {
         return Ok(BaselineCheck::Changed);
     }
@@ -124,6 +136,20 @@ pub(crate) fn verify_baseline(path: &Path, expected: &str, saved_len: Option<u64
 }
 
 pub fn save(path: &Path, bytes: &[u8], expected: Option<(&str, Option<u64>)>) -> io::Result<Value> {
+    let baseline = format!("{:x}", Sha256::digest(bytes));
+    // A dirty history can return to exactly the saved bytes without
+    // returning to the saved undo node. Verify that baseline and return
+    // the normal save receipt without creating or syncing a temporary file.
+    // Do not extend this shortcut to Save As or a confirmed overwrite.
+    if let Some((hash, saved_len)) = expected
+        && baseline == hash
+    {
+        return Ok(if verify_baseline(path, hash, saved_len)? == BaselineCheck::Match {
+            json!({"baseline":baseline})
+        } else {
+            json!({"conflict":true})
+        });
+    }
     let parent = path
         .parent()
         .ok_or_else(|| io::Error::other("Missing parent directory"))?;
@@ -143,7 +169,7 @@ pub fn save(path: &Path, bytes: &[u8], expected: Option<(&str, Option<u64>)>) ->
     }
     temp.persist(path)?;
     fs::File::open(parent)?.sync_all()?;
-    Ok(json!({"baseline":format!("{:x}",Sha256::digest(bytes))}))
+    Ok(json!({"baseline":baseline}))
 }
 #[cfg(test)]
 mod tests {
@@ -201,6 +227,36 @@ mod tests {
         assert!(error.contains("Expected a regular file"));
         assert!(error.contains(path.to_str().unwrap()));
     }
+    #[test]
+    fn byte_identical_dirty_save_preserves_inode_and_timestamp() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("draft");
+        let content = "a😀\r\nz\r\n".as_bytes();
+        fs::write(&path, content).unwrap();
+        let baseline = format!("{:x}", Sha256::digest(content));
+        let before = crate::large::FileStamp::from(&path.metadata().unwrap());
+        let result = save(&path, content, Some((&baseline, Some(content.len() as u64)))).unwrap();
+        assert_eq!(result["baseline"], baseline);
+        assert_eq!(crate::large::FileStamp::from(&path.metadata().unwrap()), before);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        // A dirty return to the saved text is not an overwrite permission.
+        assert_eq!(save(&path, content, Some((&baseline, Some(1)))).unwrap()["conflict"], true);
+        fs::write(&path, b"external").unwrap();
+        let after = path.metadata().unwrap().ino();
+        assert_eq!(save(&path, content, Some((&baseline, None))).unwrap()["conflict"], true);
+        assert_eq!(path.metadata().unwrap().ino(), after);
+        assert_eq!(fs::read(&path).unwrap(), b"external");
+        fs::remove_file(&path).unwrap();
+        assert_eq!(save(&path, content, Some((&baseline, None))).unwrap()["conflict"], true);
+        assert!(!path.exists());
+        let fresh = save(&path, content, None).unwrap();
+        assert_eq!(fresh["baseline"], baseline);
+        let changed = save(&path, b"new", Some((&baseline, None))).unwrap();
+        assert_eq!(changed["baseline"], format!("{:x}", Sha256::digest(b"new")));
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+    }
+
     #[test]
     fn changed_files_are_protected() {
         let dir = tempfile::tempdir().unwrap();
