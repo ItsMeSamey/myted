@@ -175,7 +175,7 @@ package() {
     install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
     local ui
     ui=$(python3 -I -B scripts/stage_ui.py --archive "$srcdir/$_ui_archive" --helper "$srcdir/$_ui_helper") || return 1
-    install -Dm644 "$ui/native/applications/myted/resources/myted.svg" "$pkgdir/usr/share/icons/hicolor/scalable/apps/myted.svg"
+    install -Dm644 packaging/myted.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/myted.svg"
     ln -s myted.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/myted-editor.svg"
     install -Dm644 "$ui/LICENSE.txt" "$pkgdir/usr/share/licenses/$pkgname/SmallThingz-Apache-2.0.txt"
     install -Dm644 "$ui/native/applications/myted/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/MyTed-MIT.txt"
