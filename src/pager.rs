@@ -245,15 +245,15 @@ impl Pager {
             context.prefix.clear();
             context.start = owner.offset;
         }
-        let prefix = normalize_context(&context.prefix)?;
+        let mut prefix = normalize_context(&context.prefix)?;
         let suffix = normalize_context(&context.suffix)?;
         let enlarged = !prefix.is_empty() || !suffix.is_empty();
         let shift = prefix.len();
-        let cursors = cursors.into_iter()
+        let mut cursors = cursors.into_iter()
             .map(|[a,b]| Some([a.checked_add(shift)?,b.checked_add(shift)?]))
             .collect::<Option<Vec<_>>>().ok_or_else(line_limit)?;
         let mut virtual_text = Vec::new();
-        let text = if enlarged {
+        let mut text = if enlarged {
             let n = history.text.len().checked_add(prefix.len())
                 .and_then(|n| n.checked_add(suffix.len())).ok_or_else(line_limit)?;
             if n > FRAME_LIMIT || n >= i32::MAX as usize { return Err(line_limit()); }
@@ -263,7 +263,7 @@ impl Pager {
             virtual_text.extend_from_slice(&suffix);
             virtual_text.as_slice()
         } else { history.text.as_slice() };
-        let (clipboard, paste_targets) = if op == LinewiseOp::Paste {
+        let (mut clipboard, paste_targets) = if op == LinewiseOp::Paste {
             let targets = crate::commands::linewise_targets(text, &cursors)
                 .ok_or_else(invalid_context)?;
             (None, Some(targets))
@@ -272,6 +272,36 @@ impl Pager {
                 large::MAX_LINEWISE_FRAME_BYTES).ok_or_else(line_limit)?;
             (Some(clip), None)
         };
+        let mut cut_ranges: Option<Vec<[usize;2]>> = if op==LinewiseOp::Cut {
+            Some(serde_json::from_value(clipboard.as_ref().unwrap()["ranges"].clone())
+                .map_err(|_|invalid_context())?)
+        } else {None};
+        // An aligned page starts exactly after a complete separator owned
+        // by its predecessor. That separator is useful to plan a true EOF
+        // suffix cut, but ordinary complete lines do not consume it. Do
+        // not take unchanged predecessor bytes into our frame: doing so
+        // would clear navigation and discard its otherwise untouched
+        // cached undo history on save. Use the already-planned exact ranges
+        // and preserve the prefix when any cut actually consumes it.
+        if op==LinewiseOp::Cut && (context.prefix == b"\n"
+            || context.prefix == b"\r" || context.prefix == b"\r\n")
+            && cut_ranges.as_ref().is_some_and(|ranges|
+                ranges.iter().all(|&[a,b]|a.min(b)>=shift))
+        {
+            text=&text[shift..];
+            prefix.clear();
+            context.prefix.clear();
+            context.start=owner.offset;
+            for range in &mut cursors {
+                for p in range {*p-=shift;}
+            }
+            let ranges=cut_ranges.as_mut().unwrap();
+            for range in &mut *ranges {
+                for p in range {*p-=shift;}
+            }
+            clipboard.as_mut().unwrap()["ranges"]=json!(&*ranges);
+        }
+        let enlarged=!prefix.is_empty()||!suffix.is_empty();
         let expansion = if enlarged && op != LinewiseOp::Copy {
             let n = context.prefix.len().checked_add(self.original.len())
                 .and_then(|n| n.checked_add(context.suffix.len())).ok_or_else(line_limit)?;
@@ -308,10 +338,7 @@ impl Pager {
         // history/frame mutation or clipboard publication. All offsets refer
         // to the admitted (possibly extended) live text.
         let ranges=if let Some(targets)=&paste_targets {targets.clone()}
-            else if op==LinewiseOp::Cut {
-                serde_json::from_value(clipboard.as_ref().unwrap()["ranges"].clone())
-                    .map_err(|_|invalid_context())?
-            } else {vec![]};
+            else {cut_ranges.unwrap_or_default()};
         let to_i32=|ranges:&[[usize;2]]| ranges.iter()
             .map(|&[a,b]|Some([i32::try_from(a).ok()?,i32::try_from(b).ok()?]))
             .collect::<Option<Vec<_>>>().ok_or_else(line_limit);
@@ -1201,6 +1228,103 @@ mod tests {
         reopened.reopen_exact(&path,snapshot).unwrap();
         assert_eq!(reopened.original,p.original);
         assert_eq!(reopened.newline,Some("CRLF"));
+    }
+
+    #[test]
+    fn mapped_aligned_non_eof_cut_keeps_preceding_undo_frame() {
+        use std::os::unix::fs::FileExt;
+        let dir=tempfile::tempdir().unwrap();
+        for (sep,nl) in [(&b"\n"[..],"LF"),(&b"\r\n"[..],"CRLF"),(&b"\r"[..],"CR")] {
+            let path=dir.path().join(nl);
+            let file=std::fs::File::create(&path).unwrap();
+            let size=33*1024*1024u64;
+            file.set_len(size).unwrap();
+            let mut first=vec![b'a';large::PAGE-sep.len()];
+            first.extend_from_slice(sep);
+            let mut second=[&b"target"[..],sep].concat();
+            let removed=second.len();
+            second.resize(large::PAGE-sep.len(),b'b');
+            second.extend_from_slice(sep);
+            file.write_all_at(&first,0).unwrap();
+            file.write_all_at(&second,large::PAGE as u64).unwrap();
+            let (mut p,mut h)=load_history(&path,0);
+            let first_id=p.frame_id;
+            // Make a real saved predecessor revision worth retaining.
+            assert!(h.record_fixture(&[90],0,1,h.text.len()));
+            p.save(&path,&h).unwrap();
+            first[0]=b'Z';
+            assert_eq!(p.original,first);
+            let first_graph=serde_json::to_value(&h).unwrap();
+            p.load(&path,-2,&h).unwrap();
+            assert_eq!(p.offset,large::PAGE as u64);
+            assert_eq!(p.original,second);
+            assert_eq!(p.pages[&first_id].history,first_graph);
+            let mut current=History::new();
+            let units=normalize_context(&p.original).unwrap();
+            assert!(current.record_fixture(&units,-1,0,units.len()));
+            let current_id=p.frame_id;
+            let mut cut=p.plan_linewise(&path,&current,&[[1,1]],LinewiseOp::Cut,None).unwrap();
+            assert_eq!(cut.clipboard.as_ref().unwrap()["text"],"target\n");
+            // Under the former frame expansion, the cut's retained prefix
+            // moved our byte start into the preceding frame. Save then
+            // discarded that frame's graph even though its bytes survived.
+            let planned_ranges=cut.clipboard.as_ref().unwrap()["ranges"].clone();
+            let planned_cursors=cut.cursors.clone();
+            let no_expansion=cut.prefix.is_empty()&&cut.suffix.is_empty()&&cut.expansion.is_none();
+            p.commit_linewise(&path,&mut current,&mut cut).unwrap();
+            apply_clip_cut(&mut current,cut.clipboard.as_ref().unwrap());
+            p.save(&path,&current).unwrap();
+            assert_eq!(std::fs::metadata(&path).unwrap().len(),size-removed as u64);
+            assert_eq!(read_at(&path,0,large::PAGE),first);
+            let cached=p.pages.get(&first_id).expect("unchanged preceding page lost its undo frame");
+            assert_eq!(planned_ranges,json!([[0,7]]));
+            assert_eq!(planned_cursors,vec![[1,1]]);
+            assert!(no_expansion);
+            assert_eq!(p.original.as_slice(),&second[removed..]);
+            assert_eq!(cached.history,first_graph);
+            assert_eq!(cached.stamp,p.stamp);
+            let previous=p.load(&path,-1,&current).unwrap();
+            assert_eq!(p.frame_id,first_id);
+            assert_eq!(p.original,first);
+            assert_eq!(previous["history"],first_graph);
+            let next=p.load(&path,-2,&h).unwrap();
+            assert_eq!(p.frame_id,current_id);
+            assert_eq!(p.original.as_slice(),&second[removed..]);
+            assert!(next["history"].is_object());
+        }
+    }
+
+    #[test]
+    fn mapped_aligned_true_eof_cut_still_consumes_preceding_separator() {
+        use std::os::unix::fs::FileExt;
+        let dir=tempfile::tempdir().unwrap();
+        for (sep,nl) in [(&b"\n"[..],"LF"),(&b"\r\n"[..],"CRLF"),(&b"\r"[..],"CR")] {
+            let path=dir.path().join(nl);
+            let file=std::fs::File::create(&path).unwrap();
+            let size=33*1024*1024u64;
+            file.set_len(size).unwrap();
+            let start=size-6;
+            file.write_all_at(sep,start-sep.len() as u64).unwrap();
+            file.write_all_at(b"target",start).unwrap();
+            let (mut p,mut h)=load_history(&path,start);
+            assert_eq!(p.original.as_slice(),b"target");
+            let mut cut=p.plan_linewise(&path,&h,&[[1,1]],LinewiseOp::Cut,None).unwrap();
+            assert_eq!(cut.clipboard.as_ref().unwrap()["text"],"target\n");
+            assert_eq!(cut.clipboard.as_ref().unwrap()["ranges"],json!([[0,7]]));
+            assert_eq!(cut.prefix,vec![10]);
+            assert!(cut.expansion.is_some());
+            p.commit_linewise(&path,&mut h,&mut cut).unwrap();
+            apply_clip_cut(&mut h,cut.clipboard.as_ref().unwrap());
+            p.save(&path,&h).unwrap();
+            assert!(p.original.is_empty());
+            assert_eq!(p.offset,start-sep.len() as u64);
+            assert_eq!(std::fs::metadata(&path).unwrap().len(),p.offset);
+            assert!(h.jump_fixture(-2));
+            p.save(&path,&h).unwrap();
+            assert_eq!(std::fs::metadata(&path).unwrap().len(),size);
+            assert_eq!(read_at(&path,start-sep.len() as u64,sep.len()+6),
+                [sep,&b"target"[..]].concat());
+        }
     }
 
     #[test]
