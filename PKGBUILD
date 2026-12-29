@@ -11,6 +11,9 @@ license=('MIT AND Apache-2.0')
 options=('!debug' '!lto')
 depends=('qt6-base>=6.9' 'glibc' 'libgcc' 'libstdc++' 'pcre2')
 makedepends=('rust' 'gcc' 'pkgconf')
+if [[ "${MY_LOCAL_PACKAGE:-0}" == 1 && -n "${MY_LOCAL_NOTICE_DIR:-}" ]]; then
+  makedepends+=('python')
+fi
 optdepends=('curl: download optional syntax grammars'
             'tar: extract optional syntax grammars'
             'gcc: compile optional Tree-sitter grammars'
@@ -179,7 +182,9 @@ package() {
     install -Dm755 "$cargo_target/release/myted" "$pkgdir/usr/bin/myted"
     bash tests/release_fixture_separation.sh "$pkgdir/usr/bin/myted"
     install -Dm644 packaging/myted.desktop "$pkgdir/usr/share/applications/myted.desktop"
-    install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+    if [[ "${MY_LOCAL_PACKAGE:-0}" != 1 ]]; then
+        install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+    fi
     local ui
     ui=$(python3 -I -B scripts/stage_ui.py --archive "$srcdir/$_ui_archive" --helper "$srcdir/$_ui_helper") || return 1
     install -Dm644 packaging/myted.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/myted.svg"
@@ -189,4 +194,10 @@ package() {
     install -Dm644 "$ui/qt/include/smallthingz/LICENSE-myted" "$pkgdir/usr/share/licenses/$pkgname/Qt-MyTed-MIT.txt"
     install -Dm644 "$ui/qt/licenses/MyVid-MIT.txt" "$pkgdir/usr/share/licenses/$pkgname/Qt-MyVid-MIT.txt"
     bash tests/launcher_alias.sh "$pkgdir"
+    if [[ "${MY_LOCAL_PACKAGE:-0}" == 1 && -n "${MY_LOCAL_NOTICE_DIR:-}" ]]; then
+        python3 packaging/local_notice_store.py \
+            --stage-root "$pkgdir" --notice-root "$pkgdir/usr/share/licenses/$pkgname" \
+            --external "$MY_LOCAL_NOTICE_DIR" --package "$pkgname" \
+            --exclude-root "$srcdir" --exclude-root "$HOME/.tmp" --exclude-root "$PWD/.tmp" || return 1
+    fi
 }
