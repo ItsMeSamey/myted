@@ -312,6 +312,44 @@ pub unsafe extern "C" fn large_search(
     .and_then(|v| i64::try_from(v).ok())
     .unwrap_or(-1)
 }
+// Opaque owned match. The progress callback may reenter Qt, so no live
+// Pager/History pointer is borrowed during the search.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn large_search_owned(
+    path: *const c_char,
+    needle: *const u8,
+    len: usize,
+    origin: u64,
+    backwards: bool,
+    callback: extern "C" fn(*mut std::ffi::c_void, u64, u64) -> bool,
+    ctx: *mut std::ffi::c_void,
+    error: &mut *mut c_char,
+) -> *mut large::SearchHit {
+    *error = std::ptr::null_mut();
+    if len == 0 || len > large::PAGE { return std::ptr::null_mut(); }
+    if needle.is_null() {
+        *error = output("Invalid search pattern".to_owned());
+        return std::ptr::null_mut();
+    }
+    match large::search_owned(
+        std::path::Path::new(unsafe { input(path) }),
+        unsafe { std::slice::from_raw_parts(needle, len) },
+        origin,
+        backwards,
+        |a, b| callback(ctx, a, b),
+    ) {
+        Ok(Some(hit)) => Box::into_raw(Box::new(hit)),
+        Ok(None) => std::ptr::null_mut(),
+        Err(e) => {
+            *error = output(e.to_string());
+            std::ptr::null_mut()
+        }
+    }
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn large_search_hit_free(hit: *mut large::SearchHit) {
+    if !hit.is_null() { drop(unsafe { Box::from_raw(hit) }); }
+}
 mod commands;
 mod cursors;
 mod document;

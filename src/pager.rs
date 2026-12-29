@@ -452,6 +452,16 @@ impl Pager {
     }
 
     fn load(&mut self, path: &Path, request: i64, history: &History) -> io::Result<Value> {
+        self.load_verified(path, request, history, None)
+    }
+
+    fn load_search(&mut self, path: &Path, history: &History, hit: &large::SearchHit) -> io::Result<Value> {
+        self.load_verified(path, hit.request(path)?, history, Some(hit))
+    }
+
+    fn load_verified(
+        &mut self, path: &Path, request: i64, history: &History, hit: Option<&large::SearchHit>,
+    ) -> io::Result<Value> {
         let current = self.frame_ref();
         let stack_nav = match request {
             -1 => self.previous.last().copied(),
@@ -481,6 +491,7 @@ impl Pager {
         });
         let exact = hint.and_then(|f| {
             let len = f.length?;
+            if hit.is_some_and(|hit| !hit.fits(f.offset, len)) { return None; }
             let cached = self.pages.get(&f.id);
             let old_stamp = if current.is_some_and(|c| c.id == f.id) { self.stamp }
                 else { cached.and_then(|p| p.stamp) };
@@ -513,6 +524,16 @@ impl Pager {
                 (id, frame)
             }
         };
+        // Admission precedes every mutation of the pager, its navigation
+        // stacks, and cached histories. A separately opened replacement
+        // must never inherit the old search offset.
+        let selection = hit.map(|hit| {
+            let range = hit.admit(path, offset, bytes.len(), stamp)?;
+            Ok::<_, io::Error>([
+                display_units_before(&bytes, range.start, false),
+                display_units_before(&bytes, range.end, true),
+            ])
+        }).transpose()?;
         self.next_frame_id = self.next_frame_id.max(id);
         let external_change=self.stamp.is_some_and(|old| old!=stamp);
         if external_change {
@@ -560,6 +581,9 @@ impl Pager {
         if let Some(frame)=self.frame_ref(){self.register_zero(frame);}
         let mut result = self.metadata();
         result["text"] = json!(String::from_utf8_lossy(&self.original));
+        if let Some(selection) = selection {
+            result["matchRange"] = json!(selection);
+        }
         if let Some(cached) = self.pages.remove(&id)
             && style_matches
             && cached.hash == hash(&self.original)
@@ -723,6 +747,16 @@ unsafe extern "C" fn pager_run(
             .unwrap_or_else(|e| json!({"error":e.to_string()}))
             .to_string(),
     )
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn pager_run_search(
+    p: &mut Pager,
+    path: *const c_char,
+    hit: &large::SearchHit,
+    h: &History,
+) -> *mut c_char {
+    let result = p.load_search(Path::new(unsafe { input(path) }), h, hit);
+    output(result.unwrap_or_else(|e|json!({"error":e.to_string()})).to_string())
 }
 impl Pager {
     pub fn snapshot(&self) -> Value {
@@ -916,6 +950,28 @@ fn display_byte_offset(bytes: &[u8], mut units: usize) -> usize {
         }
     }
     offset
+}
+
+fn display_units_before(bytes: &[u8], mut at: usize, right: bool) -> usize {
+    // A raw LF match can begin inside a CRLF pair. The displayed paragraph
+    // separator is indivisible, so expand its endpoints instead of shifting
+    // the whole selection by a byte or treating that pair as two units.
+    if at > 0 && at < bytes.len() && bytes[at - 1] == b'\r' && bytes[at] == b'\n' {
+        at = if right { at + 1 } else { at - 1 };
+    }
+    let mut units = 0;
+    let mut cr = false;
+    for chunk in bytes[..at].utf8_chunks() {
+        for c in chunk.valid().chars() {
+            if !(cr && c == '\n') { units += c.len_utf16(); }
+            cr = c == '\r';
+        }
+        if !chunk.invalid().is_empty() {
+            units += 1;
+            cr = false;
+        }
+    }
+    units
 }
 
 #[cfg(test)]
@@ -1460,6 +1516,105 @@ mod tests {
         assert_eq!(path.metadata().unwrap().modified().unwrap(), mtime);
         assert!(fresh.save(&path, &history).is_err());
         assert_eq!(fs::read(&path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn mapped_search_receipt_rejects_replaced_path_and_preserves_pager() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("search");
+        let replacement = dir.path().join("replacement");
+        std::fs::write(&path, "before needle").unwrap();
+        std::fs::write(&replacement, "before WRONG!").unwrap();
+        let (mut pager, history) = load_history(&path, 0);
+        let before = pager.snapshot();
+        let hit = large::search_owned(&path,b"needle",0,false,|_,_|true).unwrap().unwrap();
+        assert_eq!(hit.request(&path).unwrap(),7);
+        std::fs::rename(replacement,&path).unwrap();
+        let loaded = pager.load_search(&path,&history,&hit);
+        assert!(loaded.is_err(),"old search offset admitted replacement: {loaded:?}");
+        assert_eq!(pager.snapshot(),before);
+        // Ordinary explicit navigation is still allowed to load the new
+        // backing revision. Only the stale search owner is refused.
+        assert_eq!(pager.load(&path,7,&history).unwrap()["text"],"WRONG!");
+    }
+
+    #[test]
+    fn mapped_search_receipt_ffi_refuses_stale_match() {
+        use std::{ffi::{c_void,CString},os::unix::ffi::OsStrExt};
+        extern "C" fn progress(_: *mut c_void, _:u64, _:u64)->bool { true }
+        let dir=tempfile::tempdir().unwrap();
+        let path=dir.path().join("search");
+        let replacement=dir.path().join("replacement");
+        std::fs::write(&path,"before needle").unwrap();
+        std::fs::write(&replacement,"before WRONG!").unwrap();
+        let (mut pager,history)=load_history(&path,0);
+        let before=pager.snapshot();
+        let path_c=CString::new(path.as_os_str().as_bytes()).unwrap();
+        let mut error=std::ptr::null_mut();
+        let hit=unsafe{crate::large_search_owned(path_c.as_ptr(),b"needle".as_ptr(),6,0,false,
+            progress,std::ptr::null_mut(),&mut error)};
+        assert!(error.is_null()&&!hit.is_null());
+        std::fs::rename(replacement,&path).unwrap();
+        let result=unsafe{pager_run_search(&mut pager,path_c.as_ptr(),&*hit,&history)};
+        let json_result:Value=serde_json::from_str(unsafe{input(result)}).unwrap();
+        unsafe{crate::release_string(result);crate::large_search_hit_free(hit);}
+        assert_eq!(json_result["error"],"File changed on disk");
+        assert_eq!(pager.snapshot(),before);
+    }
+
+    #[test]
+    fn mapped_search_receipt_rejects_same_inode_and_other_path() {
+        use std::os::unix::fs::FileExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("search");
+        let alias = dir.path().join("alias");
+        std::fs::write(&path, "before needle").unwrap();
+        std::fs::hard_link(&path,&alias).unwrap();
+        let (mut pager, history) = load_history(&path, 0);
+        let before = pager.snapshot();
+        let hit = large::search_owned(&path,b"needle",0,false,|_,_|true).unwrap().unwrap();
+        assert!(pager.load_search(&alias,&history,&hit).is_err());
+        assert_eq!(pager.snapshot(),before);
+        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.write_all_at(b"WRONG!",7).unwrap();
+        file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(12345)).unwrap();
+        assert!(pager.load_search(&path,&history,&hit).is_err());
+        assert_eq!(pager.snapshot(),before);
+    }
+
+    #[test]
+    fn mapped_search_receipt_loads_exact_display_range() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("search");
+        std::fs::write(&path, "before 😀needle").unwrap();
+        let (mut pager, history) = load_history(&path,0);
+        let hit=large::search_owned(&path,"😀needle".as_bytes(),0,false,|_,_|true).unwrap().unwrap();
+        let page=pager.load_search(&path,&history,&hit).unwrap();
+        assert_eq!(page["text"],"😀needle");
+        assert_eq!(page["matchRange"],json!([0,8]));
+
+        std::fs::write(&path, b"before\r\nneedle").unwrap();
+        let (mut pager,history)=load_history(&path,0);
+        let hit=large::search_owned(&path,b"\nneedle",0,false,|_,_|true).unwrap().unwrap();
+        let page=pager.load_search(&path,&history,&hit).unwrap();
+        assert_eq!(page["text"],"\r\nneedle");
+        assert_eq!(page["matchRange"],json!([0,7]));
+    }
+
+    #[test]
+    fn mapped_search_receipt_skips_short_exact_frame() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("search");
+        std::fs::write(&path,"before needle tail").unwrap();
+        let (mut pager, mut history) = load_history(&path,7);
+        // A prior edited frame may have retained a shorter owned span at
+        // this offset. The larger literal hit must not be truncated to it.
+        pager.original.truncate(4);
+        history.text.truncate(4);
+        let hit=large::search_owned(&path,b"needle",0,false,|_,_|true).unwrap().unwrap();
+        let page=pager.load_search(&path,&history,&hit).unwrap();
+        assert_eq!(page["text"],"needle tail");
+        assert_eq!(page["matchRange"],json!([0,6]));
     }
 
     #[test]

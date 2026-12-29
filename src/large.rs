@@ -296,10 +296,61 @@ pub fn search(
     needle: &[u8],
     origin: u64,
     backwards: bool,
-    mut progress: impl FnMut(u64, u64) -> bool,
+    progress: impl FnMut(u64, u64) -> bool,
 ) -> io::Result<Option<u64>> {
+    search_with_stamp(path, needle, origin, backwards, progress)
+        .map(|hit| hit.map(|(offset, _)| offset))
+}
+
+// Keep the verified file identity and byte extent attached to the result
+// until the pager admits the exact same backing revision.
+pub(crate) struct SearchHit {
+    path: std::path::PathBuf,
+    offset: u64,
+    len: usize,
+    stamp: FileStamp,
+}
+
+impl SearchHit {
+    pub(crate) fn request(&self, path: &Path) -> io::Result<i64> {
+        if self.path != path { return Err(changed()); }
+        i64::try_from(self.offset).map_err(|_| io::ErrorKind::InvalidInput.into())
+    }
+
+    pub(crate) fn fits(&self, offset: u64, len: usize) -> bool {
+        offset <= self.offset
+            && self.offset.checked_add(self.len as u64).zip(offset.checked_add(len as u64))
+                .is_some_and(|(hit_end, frame_end)| hit_end <= frame_end)
+    }
+
+    pub(crate) fn admit(
+        &self, path: &Path, offset: u64, len: usize, stamp: FileStamp,
+    ) -> io::Result<std::ops::Range<usize>> {
+        self.request(path)?;
+        if stamp != self.stamp || !self.fits(offset, len) { return Err(changed()); }
+        let start = usize::try_from(self.offset - offset).map_err(|_| changed())?;
+        Ok(start..start + self.len)
+    }
+}
+
+pub(crate) fn search_owned(
+    path: &Path, needle: &[u8], origin: u64, backwards: bool,
+    progress: impl FnMut(u64, u64) -> bool,
+) -> io::Result<Option<SearchHit>> {
+    // The consumer selects UTF-16 text, not partial malformed UTF-8 bytes.
+    if std::str::from_utf8(needle).is_err() { return Err(io::ErrorKind::InvalidInput.into()); }
+    search_with_stamp(path, needle, origin, backwards, progress).map(|hit| {
+        hit.map(|(offset, stamp)| SearchHit { path: path.to_owned(), offset, len: needle.len(), stamp })
+    })
+}
+
+fn search_with_stamp(
+    path: &Path, needle: &[u8], origin: u64, backwards: bool,
+    mut progress: impl FnMut(u64, u64) -> bool,
+) -> io::Result<Option<(u64, FileStamp)>> {
     let (mut f, meta) = crate::document::open_regular(path)?;
-    let size = meta.len();
+    let stamp = FileStamp::from(&meta);
+    let size = stamp.len;
     let origin = origin.min(size);
     if needle.is_empty() || needle.len() > PAGE {
         return Ok(None);
@@ -333,7 +384,11 @@ pub fn search(
             };
             if let Some(i) = found {
                 if start + (i as u64) < end {
-                    return Ok(Some(start + i as u64));
+                    // The progress callback can process application events,
+                    // including an external rewrite or pathname replacement.
+                    // Do not return an offset from an old file revision.
+                    verify_file(path, &f, stamp)?;
+                    return Ok(Some((start + i as u64, stamp)));
                 }
             }
             done += end - start;
@@ -343,6 +398,7 @@ pub fn search(
             at = if backwards { start } else { end };
         }
     }
+    verify_file(path, &f, stamp)?;
     Ok(None)
 }
 #[cfg(test)]
@@ -523,5 +579,116 @@ mod replace_tests {
         assert_eq!(std::fs::read(&p).unwrap(), b"abc123xyz");
         replace_page(&p, stamp, 3, b"123", b"longer").unwrap();
         assert_eq!(std::fs::read(&p).unwrap(), b"abclongerxyz");
+    }
+}
+
+#[cfg(test)]
+mod search_stability_tests {
+    use crate::large;
+    use std::{fs, io, os::unix::{fs::FileExt, fs::MetadataExt}};
+    const CHUNK: u64 = 8 * 1024 * 1024;
+    const SIZE: u64 = CHUNK + 4096;
+    const AT: u64 = CHUNK + 128;
+    const NEEDLE: &[u8] = b"myted-owned-match";
+    fn changed(e: io::Result<Option<u64>>) {
+        assert!(matches!(e, Err(ref e) if e.to_string() == "File changed on disk"), "stale search must fail: {e:?}");
+    }
+    fn file(dir: &tempfile::TempDir, name: &str, with_match: bool) -> (std::path::PathBuf, fs::File) {
+        let path=dir.path().join(name);
+        let f=fs::OpenOptions::new().create_new(true).read(true).write(true).open(&path).unwrap();
+        f.set_len(SIZE).unwrap();
+        if with_match { f.write_all_at(NEEDLE, AT).unwrap(); }
+        (path,f)
+    }
+    #[test]
+    fn reject_replaced_path_before_hit() {
+        let dir=tempfile::tempdir().unwrap();
+        let (path, old)=file(&dir,"search",true);
+        let (replacement, new)=file(&dir,"replacement",false);
+        new.write_all_at(b"WRONG-SELECTION!",AT).unwrap();
+        let mut callbacks=0;
+        let result=large::search(&path,NEEDLE,0,false,|done,total|{
+            callbacks+=1;
+            assert_eq!(total,SIZE);
+            if callbacks==1 {
+                assert_eq!(done,CHUNK);
+                fs::rename(&replacement,&path).unwrap();
+            }
+            true
+        });
+        assert!(callbacks>=1);
+        assert_ne!(old.metadata().unwrap().ino(),path.metadata().unwrap().ino());
+        let mut observed=[0;16];
+        fs::File::open(&path).unwrap().read_exact_at(&mut observed,AT).unwrap();
+        assert_eq!(&observed,b"WRONG-SELECTION!");
+        changed(result);
+    }
+    #[test]
+    fn reject_same_inode_mutation_before_hit() {
+        let dir=tempfile::tempdir().unwrap();
+        let (path,f)=file(&dir,"search",true);
+        let ino=f.metadata().unwrap().ino();
+        let mut callbacks=0;
+        let result=large::search(&path,NEEDLE,0,false,|done,total|{
+            callbacks+=1;
+            assert_eq!(total,SIZE);
+            if callbacks==1 {
+                assert_eq!(done,CHUNK);
+                // Deterministic stamp change, not dependent on clock precision.
+                f.write_all_at(b"X",0).unwrap();
+                f.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(12345)).unwrap();
+            }
+            true
+        });
+        assert!(callbacks>=1);
+        assert_eq!(path.metadata().unwrap().ino(),ino);
+        assert_eq!(path.metadata().unwrap().len(),SIZE);
+        changed(result);
+    }
+    #[test]
+    fn reject_replaced_path_before_backward_hit() {
+        let dir=tempfile::tempdir().unwrap();
+        let (path, old)=file(&dir,"search",false);
+        old.write_all_at(NEEDLE,128).unwrap();
+        let (replacement, _)=file(&dir,"replacement",false);
+        let mut callbacks=0;
+        let result=large::search(&path,NEEDLE,SIZE,true,|done,_|{
+            callbacks+=1;
+            if callbacks==1 {
+                assert_eq!(done,CHUNK);
+                fs::rename(&replacement,&path).unwrap();
+            }
+            true
+        });
+        assert!(callbacks>=1);
+        changed(result);
+    }
+    #[test]
+    fn reject_replaced_path_before_no_match() {
+        let dir=tempfile::tempdir().unwrap();
+        let (path, _)=file(&dir,"search",false);
+        let (replacement, _)=file(&dir,"replacement",false);
+        let mut callbacks=0;
+        let result=large::search(&path,NEEDLE,0,false,|done,_|{
+            callbacks+=1;
+            if callbacks==1 { assert_eq!(done,CHUNK); fs::rename(&replacement,&path).unwrap(); }
+            true
+        });
+        assert!(callbacks>=1);
+        changed(result);
+    }
+    #[test]
+    fn unchanged_forward_backward_and_cancel() {
+        let dir=tempfile::tempdir().unwrap();
+        let (path,f)=file(&dir,"search",true);
+        assert_eq!(large::search(&path,NEEDLE,0,false,|_,_|true).unwrap(),Some(AT));
+        assert_eq!(large::search(&path,NEEDLE,SIZE,true,|_,_|true).unwrap(),Some(AT));
+        let cross=CHUNK-5;
+        f.write_all_at(NEEDLE,cross).unwrap();
+        assert_eq!(large::search(&path,NEEDLE,0,false,|_,_|true).unwrap(),Some(cross));
+        assert_eq!(large::search(&path,NEEDLE,AT,true,|_,_|true).unwrap(),Some(cross));
+        f.write_all_at(&[0;NEEDLE.len()],cross).unwrap();
+        assert_eq!(large::search(&path,NEEDLE,0,false,|_,_|false).unwrap(),None);
+        assert_eq!(large::search(&path,b"missing",0,false,|_,_|true).unwrap(),None);
     }
 }
