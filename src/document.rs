@@ -76,26 +76,51 @@ pub fn refresh(doc: &mut Value) {
         }
     }
 }
-fn fingerprint(path: &Path, saved_len: Option<u64>) -> io::Result<String> {
-    let (file, meta) = open_regular(path)?;
-    let limit = saved_len.unwrap_or(LIMIT);
-    if meta.len() > limit || saved_len.is_some_and(|n| n != meta.len()) {
-        return Err(io::Error::other("File size differs from baseline"));
-    }
-    let mut hash = Sha256::new();
-    let count = io::copy(&mut file.take(limit.saturating_add(1)), &mut hash)?;
-    if count > limit || saved_len.is_some_and(|n| n != count) {
-        return Err(io::Error::other("File size differs from baseline"));
-    }
-    Ok(format!("{:x}", hash.finalize()))
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BaselineCheck {
+    Match,
+    Changed,
+    Missing,
 }
 
-pub(crate) fn matches_baseline(path: &Path, expected: &str, saved_len: Option<u64>) -> bool {
-    // Recovery metadata cannot trigger a scan for a malformed fingerprint
-    // or a length beyond the editor's maximum representable document.
-    valid_baseline(expected)
-        && saved_len.is_none_or(|n| n <= MAX_EDITOR_SAVE_BYTES)
-        && fingerprint(path, saved_len).ok().as_deref() == Some(expected)
+fn verification_error(path: &Path, operation: &str, error: io::Error) -> io::Error {
+    io::Error::new(error.kind(), format!(
+        "Cannot {operation} '{}' to verify the saved contents: {error}. Restore access or use Save As to choose a different file.",
+        path.display(),
+    ))
+}
+
+pub(crate) fn verify_baseline(path: &Path, expected: &str, saved_len: Option<u64>) -> io::Result<BaselineCheck> {
+    // An invalid recovery receipt is not evidence that the on-disk file
+    // changed. Never scan it or offer a blind overwrite based on it.
+    if !valid_baseline(expected) || saved_len.is_some_and(|n| n > MAX_EDITOR_SAVE_BYTES) {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, format!(
+            "Cannot verify saved contents of '{}'. Saved content fingerprint or size is missing or invalid. Use Save As to choose a different file.",
+            path.display(),
+        )));
+    }
+    let (file, meta) = match open_regular(path) {
+        Ok(result) => result,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(BaselineCheck::Missing),
+        Err(e) => return Err(verification_error(path, "open", e)),
+    };
+    // Retain the existing bounded size-mismatch policy. It must not be
+    // confused with a failure to open or read the real file descriptor.
+    let limit = saved_len.unwrap_or(LIMIT);
+    if meta.len() > limit || saved_len.is_some_and(|n| n != meta.len()) {
+        return Ok(BaselineCheck::Changed);
+    }
+    let mut hash = Sha256::new();
+    let count = io::copy(&mut file.take(limit.saturating_add(1)), &mut hash)
+        .map_err(|e| verification_error(path, "read", e))?;
+    if count > limit || saved_len.is_some_and(|n| n != count) {
+        return Ok(BaselineCheck::Changed);
+    }
+    Ok(if format!("{:x}", hash.finalize()) == expected {
+        BaselineCheck::Match
+    } else {
+        BaselineCheck::Changed
+    })
 }
 
 pub fn save(path: &Path, bytes: &[u8], expected: Option<(&str, Option<u64>)>) -> io::Result<Value> {
@@ -112,7 +137,7 @@ pub fn save(path: &Path, bytes: &[u8], expected: Option<(&str, Option<u64>)>) ->
     }
     temp.as_file().sync_all()?;
     if let Some((hash, saved_len)) = expected
-        && !matches_baseline(path, hash, saved_len)
+        && verify_baseline(path, hash, saved_len)? != BaselineCheck::Match
     {
         return Ok(json!({"conflict":true}));
     }
@@ -135,7 +160,7 @@ mod tests {
         std::thread::spawn(move || {
             let rejected = [
                 read(&fifo).is_err(),
-                fingerprint(&fifo, None).is_err(),
+                verify_baseline(&fifo, &"0".repeat(64), None).is_err(),
                 crate::large::page(&fifo, 0).is_err(),
                 crate::large::search(&fifo, b"needle", 0, false, |_, _| true).is_err(),
                 crate::large::replace_page(&fifo, (&fifo.metadata().unwrap()).into(), 0, b"", b"x").is_err(),
@@ -148,6 +173,34 @@ mod tests {
         );
     }
 
+    #[test]
+    fn baseline_outcomes_do_not_treat_verification_errors_as_changes() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("draft");
+        let original = b"initial";
+        fs::write(&path, original).unwrap();
+        let baseline = format!("{:x}", Sha256::digest(original));
+        let inode = path.metadata().unwrap().ino();
+        assert_eq!(verify_baseline(&path, &baseline, None).unwrap(), BaselineCheck::Match);
+        assert_eq!(verify_baseline(&path, &baseline, Some(1)).unwrap(), BaselineCheck::Changed);
+        assert_eq!(verify_baseline(&path, &"0".repeat(64), None).unwrap(), BaselineCheck::Changed);
+        let error = verify_baseline(&path, "invalid", None).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("Saved content fingerprint or size"));
+        assert!(save(&path, b"mine", Some(("invalid", None))).is_err());
+        assert_eq!(fs::read(&path).unwrap(), original);
+        assert_eq!(path.metadata().unwrap().ino(), inode);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        fs::remove_file(&path).unwrap();
+        assert_eq!(verify_baseline(&path, &baseline, None).unwrap(), BaselineCheck::Missing);
+        assert_eq!(save(&path, b"mine", Some((&baseline, None))).unwrap()["conflict"], true);
+        assert!(!path.exists());
+        fs::create_dir(&path).unwrap();
+        let error = verify_baseline(&path, &baseline, None).unwrap_err().to_string();
+        assert!(error.contains("Expected a regular file"));
+        assert!(error.contains(path.to_str().unwrap()));
+    }
     #[test]
     fn changed_files_are_protected() {
         let dir = tempfile::tempdir().unwrap();

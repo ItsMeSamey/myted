@@ -9,8 +9,11 @@ cleanup() { if [ -n "$pid" ]; then kill "$pid" 2>/dev/null || :; wait "$pid" 2>/
 trap cleanup EXIT
 export TMPDIR="$XDG_STATE_HOME"
 cargo test --offline --locked
-cargo build --release --offline --locked
-bin=target/release/myted
+cargo build --release --offline --locked --no-default-features --bin myted
+cargo rustc --release --offline --locked --no-default-features --features qa-fixtures --bin myted-qa -- -Cdebug-assertions=yes
+product=${CARGO_TARGET_DIR:-target}/release/myted
+bin=${CARGO_TARGET_DIR:-target}/release/myted-qa
+bash tests/release_fixture_separation.sh "$product" "$bin"
 MYTED_SMOKE=1 "$bin"
 MYTED_SEARCH_SMOKE=1 "$bin"
 MYTED_SYNTAX_SMOKE=1 "$bin"
@@ -49,9 +52,9 @@ for i in $(seq 1 100); do [ -s "$XDG_STATE_HOME/recovery/myted/session.patch" ] 
 kill -KILL "$pid"; wait "$pid" 2>/dev/null || :; pid=
 XDG_STATE_HOME="$XDG_STATE_HOME/recovery" MYTED_RECOVERY_CHECK=1 "$bin"
 printf 'IPC fixture\n' > "$XDG_STATE_HOME/file.txt"
-"$bin" & pid=$!
+"$product" & pid=$!
 for i in $(seq 1 100); do [ -S "$XDG_STATE_HOME/myted/instance.sock" ] && break; sleep .1; done
-"$bin" "$XDG_STATE_HOME/file.txt"
+"$product" "$XDG_STATE_HOME/file.txt"
 for i in $(seq 1 100); do grep -q 'IPC fixture' "$XDG_STATE_HOME/myted/session.json" 2>/dev/null && break; sleep .1; done
 grep -q 'IPC fixture' "$XDG_STATE_HOME/myted/session.json"
 echo 'All integration checks passed'

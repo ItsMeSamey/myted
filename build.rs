@@ -93,6 +93,9 @@ fn main() {
     for module in ["QtCore", "QtGui", "QtWidgets", "QtConcurrent"] {
         build.include(format!("{headers}/{module}"));
     }
+    if std::env::var_os("CARGO_FEATURE_QA_FIXTURES").is_some() {
+        build.define("MYTED_QA_FIXTURES", None);
+    }
     build.compile("myted_ui");
     println!(
         "cargo:rustc-link-search=native={}",

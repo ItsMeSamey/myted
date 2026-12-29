@@ -1,8 +1,9 @@
 #!/bin/bash
 set -euo pipefail
-if (( $# != 3 )); then echo 'Usage: run-focused-qt.sh exact-myted private-etc-dir empty-owned-workdir' >&2; exit 2; fi
+if (( $# != 3 )); then echo 'Usage: run-focused-qt.sh exact-myted-qa private-etc-dir empty-owned-workdir' >&2; exit 2; fi
 app=$(realpath "$1"); etc=$(realpath "$2"); work=$(realpath "$3")
 test -x "$app"
+grep -aFq 'MYTED_SEARCH_OWNERSHIP_SMOKE' "$app"
 for f in passwd group nsswitch.conf machine-id; do test -f "$etc/$f"; done
 [[ -d "$work" && "$(stat -c %u "$work")" == "$(id -u)" && "$(stat -c %a "$work")" == 700 && -z "$(ls -A "$work")" ]]
 sha256sum "$app" > "$work/actual-app.sha256"

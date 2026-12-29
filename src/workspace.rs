@@ -226,7 +226,7 @@ impl Workspace {
             // Preserve external-change checks, but avoid encoding, replacing
             // the inode, forcing fsync, or checkpointing an unchanged buffer.
             return Ok(
-                if document::matches_baseline(Path::new(&path), &t.baseline, t.saved_len) {
+                if document::verify_baseline(Path::new(&path), &t.baseline, t.saved_len)? == document::BaselineCheck::Match {
                     json!({"unchanged": true})
                 } else {
                     json!({"conflict": true})
@@ -763,6 +763,31 @@ mod tests {
     }
 
     #[test]
+    fn clean_save_reports_an_unverifiable_current_file() {
+        use std::fs;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("draft.txt");
+        fs::write(&path, "on disk").unwrap();
+        let path = path.to_str().unwrap();
+        let mut w = Workspace::default();
+        let opened = w.open(path).unwrap();
+        w.register(serde_json::from_value(opened).unwrap());
+        w.structural_change = false;
+        let mut history = History::new();
+        history.text = "on disk".encode_utf16().collect();
+        let pager = Pager::default();
+        let view = Live { history: &mut history, pager: &pager, syntax: "", dirty: false };
+        fs::remove_file(path).unwrap();
+        assert_eq!(w.save_file(0, path, &view, false, false).unwrap()["conflict"], true);
+        fs::create_dir(path).unwrap();
+        let error = w.save_file(0, path, &view, false, false).unwrap_err().to_string();
+        assert!(error.contains("Expected a regular file"));
+        assert!(error.contains(path));
+        assert!(Path::new(path).is_dir());
+        assert!(!w.structural_change);
+    }
+
+    #[test]
     fn ordinary_save_never_becomes_save_as_after_path_retargeting() {
         use std::{fs, os::unix::fs::symlink};
         for parent_redirected in [false, true] {
@@ -899,7 +924,7 @@ mod tests {
         assert_eq!(w.save_file(0, copy_str, &view, false, false).unwrap()["unchanged"], true);
         // Unknown baselines (e.g. restored old metadata) remain bounded.
         let hash = w.tabs[0].baseline.clone();
-        assert!(!document::matches_baseline(&copy, &hash, None));
+        assert_eq!(document::verify_baseline(&copy, &hash, None).unwrap(), document::BaselineCheck::Changed);
         assert_eq!(serde_json::to_value(&w.tabs[0]).unwrap()["saved_len"], w.tabs[0].saved_len.unwrap());
         let mut old = serde_json::to_value(&w.tabs[0]).unwrap();
         old.as_object_mut().unwrap().remove("saved_len");
@@ -936,9 +961,9 @@ mod tests {
         let mut doc = root["documents"][0].clone();
         let recovered: Tab = serde_json::from_value(doc.clone()).unwrap();
         assert_eq!(recovered.saved_len, Some(len));
-        assert!(document::matches_baseline(&path, &baseline, recovered.saved_len));
-        assert!(!document::matches_baseline(&path, &baseline, None));
-        assert!(!document::matches_baseline(&path, "not-a-hash", recovered.saved_len));
+        assert_eq!(document::verify_baseline(&path, &baseline, recovered.saved_len).unwrap(), document::BaselineCheck::Match);
+        assert_eq!(document::verify_baseline(&path, &baseline, None).unwrap(), document::BaselineCheck::Changed);
+        assert!(document::verify_baseline(&path, "not-a-hash", recovered.saved_len).is_err());
 
         for malformed in [json!(-1), json!(len.to_string()), json!(1.5),
                           json!(document::LIMIT), json!(u64::MAX), Value::Null] {
@@ -948,7 +973,7 @@ mod tests {
         }
         // A current file with the same size is not automatically trusted.
         std::fs::OpenOptions::new().write(true).open(&path).unwrap().write_all(b"X").unwrap();
-        assert!(!document::matches_baseline(&path, &baseline, recovered.saved_len));
+        assert_eq!(document::verify_baseline(&path, &baseline, recovered.saved_len).unwrap(), document::BaselineCheck::Changed);
         // An external clean refresh replaces the old hash and drops its
         // stale size receipt. A small normal save still has no extra field.
         std::fs::write(&path, b"fresh").unwrap();
@@ -957,7 +982,7 @@ mod tests {
         assert_eq!(doc["text"], "fresh");
         assert!(doc.get("saved_len").is_none());
         let refreshed: Tab = serde_json::from_value(doc).unwrap();
-        assert!(document::matches_baseline(&path, &refreshed.baseline, refreshed.saved_len));
+        assert_eq!(document::verify_baseline(&path, &refreshed.baseline, refreshed.saved_len).unwrap(), document::BaselineCheck::Match);
         let small = Tab {saved_len: Some(5), ..Tab::default()};
         assert!(serde_json::to_value(small).unwrap().get("saved_len").is_none());
     }

@@ -1,3 +1,6 @@
+#[cfg(all(feature = "qa-fixtures", not(debug_assertions), not(test)))]
+compile_error!("MyTed QA fixtures require a debug-assertions build");
+
 use std::{
     ffi::{CStr, CString, c_char},
     path::PathBuf,

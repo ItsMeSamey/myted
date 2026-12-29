@@ -115,7 +115,13 @@ sh tests/check.sh
 sh tests/grammars.sh
 ```
 
-The integration suite runs Qt offscreen with isolated session state. The grammar test needs network access. Rust owns the workspace, sessions, file I/O, text buffers, history, editing plans, search, highlighting and single-instance transport. In SmallThingz/ui under `native/applications/myted`, the desktop window lives in `src/ui.cpp`. The editor and highlighter widgets are in `src/editor.hpp` and `src/highlight.hpp`. Their Rust interface is declared in `src/qt_bridge.hpp`. The offscreen widget checks in `tests/qt_checks.hpp` run against the same binary you install.
+The integration suite runs Qt offscreen with isolated session state. The grammar test needs network access. Rust owns the workspace, sessions, file I/O, text buffers, history, editing plans, search, highlighting and single-instance transport. In SmallThingz/ui under `native/applications/myted`, the desktop window lives in `src/ui.cpp`. The editor and highlighter widgets are in `src/editor.hpp` and `src/highlight.hpp`. Their Rust interface is declared in `src/qt_bridge.hpp`. The installed release has no synthetic widget fixture dispatch, fixture-only environment switches or history-graph measurement counters. The offscreen widget checks in `tests/qt_checks.hpp` run in a separate, never-installed QA executable using the same editor implementation and optimized dependencies:
+
+```sh
+cargo rustc --release --locked --no-default-features --features qa-fixtures --bin myted-qa -- -Cdebug-assertions=yes
+```
+
+The explicit fixture feature is rejected in a non-test binary without debug assertions. The package checks both distinct artifacts, then installs only ordinary `myted`. Native black-box product tests still use ordinary `myted`.
 
 ## License
 

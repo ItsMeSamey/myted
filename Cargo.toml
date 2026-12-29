@@ -27,6 +27,18 @@ rustix = { version = "1.1.7", features = ["event"] }
 [build-dependencies]
 cc = "1"
 
+[features]
+qa-fixtures = []
+
+# Separate, uninstalled fixture executable. Its dependencies reuse release
+# artifacts; the fixture crate itself is built with debug assertions enabled.
+[[bin]]
+name = "myted-qa"
+path = "src/qa.rs"
+required-features = ["qa-fixtures"]
+test = false
+bench = false
+
 [profile.release]
 opt-level = 3
 strip = true

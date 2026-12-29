@@ -28,7 +28,8 @@ if [ -z "${SMALLTHINGZ_UI_HELPER:-}" ]; then
         "https://raw.githubusercontent.com/SmallThingz/ui/$_ui_commit/scripts/stage_ui.py"
 fi
 ui=$(python3 -I -B scripts/stage_ui.py) || exit 1
-cargo build --release --locked
+cargo build --release --locked --no-default-features --bin myted
+bash tests/release_fixture_separation.sh target/release/myted
 bin_dir="${MYTED_BIN_DIR:-$HOME/.local/bin}"
 data_dir="${XDG_DATA_HOME:-$HOME/.local/share}"
 install -d "$bin_dir" "$data_dir/applications" "$data_dir/icons/hicolor/scalable/apps"

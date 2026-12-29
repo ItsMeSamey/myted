@@ -1,7 +1,8 @@
 #!/bin/sh
 # Run only the already-built synthetic scroll-end fixture, privately.
 set -eu
-bin=$(realpath -- "${1:?provide built MyTed executable}")
+bin=$(realpath -- "${1:?provide built MyTed QA executable}")
+grep -aFq 'MYTED_SCROLL_END_SMOKE' "$bin"
 cd "$(dirname "$0")/.."
 pin=$(python3 -I -B scripts/run_native_test_env.py --pin)
 digest=${pin#* }

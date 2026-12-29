@@ -3,7 +3,7 @@ pkgname=itsmesamey.myted
 # The old unnamespaced package owns the same executable paths.
 conflicts=('myted')
 pkgver=0.1.0
-pkgrel=61
+pkgrel=62
 pkgdesc='Compact native text editor with branching history and large-file support'
 arch=('x86_64')
 url='https://github.com/ItsMeSamey/myted'
@@ -17,10 +17,10 @@ optdepends=('curl: download optional syntax grammars'
             'noto-fonts: default editor font'
             'noto-fonts-emoji: emoji rendering')
 # Build from the checked-out source tree containing this PKGBUILD.
-_ui_commit=4a3ad3fa135c3eedc7f9ce560e194127f011d816
-_ui_sha256=071e93d566dc6b607424f12cf2b3f2eeaac930972d96a512010fe206d344ca54
+_ui_commit=98b6dfa989d4f10a6ee937e9ea5b1b4530caad78
+_ui_sha256=23e1ecbca946910681a54047c9ad7adebb268b2126cbbdea5cccb50d1476eb22
 _ui_helper_sha256=93556d3a89a62181fccd0538689b7476e2ce450c859044e4d68773caae5af295
-_ui_selection_sha256=b3606b25fbc01ecb32dcdbcdb2040f3adc23f280f842adf138d32f6e1bc141bb
+_ui_selection_sha256=8678735f3cebb0f3702c6be7eb55e255632d6b2af042181fa1b03840531e4a8d
 _ui_archive="smallthingz-ui-$_ui_commit.tar.gz"
 _ui_helper="smallthingz-stage-$_ui_helper_sha256.py"
 _ui_test_commit=ec5d50325444e23d9eb52d34c9ccfaafd7ac7aff
@@ -50,7 +50,7 @@ build() {
     export SMALLTHINGZ_UI_ARCHIVE="$srcdir/$_ui_archive"
     export SMALLTHINGZ_UI_HELPER="$srcdir/$_ui_helper"
     # Reuse an explicitly chosen Cargo target in build, check and package.
-    CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$srcdir/target}" cargo build --release --frozen
+    CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$srcdir/target}" cargo build --release --frozen --no-default-features --bin myted
 }
 
 check() {
@@ -71,9 +71,15 @@ check() {
         QT_QPA_PLATFORM=offscreen QT_STYLE_OVERRIDE=Fusion QT_SCALE_FACTOR="$density" "$srcdir/desktop-ui-initializer-test" || return 1
     done
     CARGO_TARGET_DIR="$cargo_target" cargo test --frozen
+    # The ordinary release binary must never contain fixture hooks. Build
+    # only the distinct QA target with debug assertions, reusing release
+    # dependency artifacts; never install that target.
+    CARGO_TARGET_DIR="$cargo_target" cargo rustc --release --frozen --no-default-features --features qa-fixtures --bin myted-qa -- -Cdebug-assertions=yes
+    local qa="$cargo_target/release/myted-qa"
+    bash tests/release_fixture_separation.sh "$cargo_target/release/myted" "$qa"
     local state
     state=$(mktemp -d "$srcdir/test.XXXXXX")
-    QT_QPA_PLATFORM=offscreen XDG_STATE_HOME="$state" MYTED_SMOKE=1 "$cargo_target/release/myted"
+    QT_QPA_PLATFORM=offscreen XDG_STATE_HOME="$state" MYTED_SMOKE=1 "$qa"
     # The live Rust fixture requires comment colors, absent in the basic lexer.
     # Use the locked dependency's data without relying on personal grammars.
     local syntax_home="$state/syntax-data"
@@ -90,11 +96,11 @@ dest = Path(sys.argv[1]) / "myted/grammars/syntax.packdump"
 dest.parent.mkdir(parents=True, exist_ok=True)
 dest.write_bytes(data)
 ' "$syntax_home" || return 1
-    env -u MYTED_LIVE_HIGHLIGHT_BASELINE QT_QPA_PLATFORM=offscreen XDG_STATE_HOME="$state" XDG_DATA_HOME="$syntax_home" MYTED_LIVE_HIGHLIGHT_SMOKE=1 "$cargo_target/release/myted"
+    env -u MYTED_LIVE_HIGHLIGHT_BASELINE QT_QPA_PLATFORM=offscreen XDG_STATE_HOME="$state" XDG_DATA_HOME="$syntax_home" MYTED_LIVE_HIGHLIGHT_SMOKE=1 "$qa"
     local metadata_state
     metadata_state=$(mktemp -d "$srcdir/metadata.XXXXXX")
-    QT_QPA_PLATFORM=offscreen XDG_STATE_HOME="$metadata_state" MYTED_METADATA_SMOKE=1 "$cargo_target/release/myted"
-    QT_QPA_PLATFORM=offscreen XDG_STATE_HOME="$metadata_state" MYTED_LITERAL_PERF=1 "$cargo_target/release/myted"
+    QT_QPA_PLATFORM=offscreen XDG_STATE_HOME="$metadata_state" MYTED_METADATA_SMOKE=1 "$qa"
+    QT_QPA_PLATFORM=offscreen XDG_STATE_HOME="$metadata_state" MYTED_LITERAL_PERF=1 "$qa"
     rm -rf "$metadata_state"
     local save_all_state
     save_all_state=$(mktemp -d "$srcdir/save-all.XXXXXX")
@@ -102,51 +108,51 @@ dest.write_bytes(data)
     env -u DISPLAY -u WAYLAND_DISPLAY HOME="$save_all_state" TMPDIR="$save_all_state" XDG_RUNTIME_DIR="$save_all_state/runtime" \
         XDG_STATE_HOME="$save_all_state/state" XDG_CONFIG_HOME="$save_all_state/config" XDG_CACHE_HOME="$save_all_state/cache" XDG_DATA_HOME="$save_all_state/data" \
         DBUS_SESSION_BUS_ADDRESS="unix:path=$save_all_state/no-bus" DBUS_SYSTEM_BUS_ADDRESS="unix:path=$save_all_state/no-system" \
-        QT_QPA_PLATFORM=offscreen MYTED_SAVE_ALL_SMOKE=1 "$cargo_target/release/myted" || return 1
+        QT_QPA_PLATFORM=offscreen MYTED_SAVE_ALL_SMOKE=1 "$qa" || return 1
     rm -rf "$save_all_state"
-    QT_QPA_PLATFORM=offscreen XDG_STATE_HOME="$state" MYTED_HISTORY_SMOKE=1 "$cargo_target/release/myted"
-    QT_QPA_PLATFORM=offscreen XDG_STATE_HOME="$state" MYTED_ROOT_SEED_SMOKE=1 "$cargo_target/release/myted"
-    QT_QPA_PLATFORM=offscreen XDG_STATE_HOME="$state" MYTED_UNDO_SPLICE_VISUAL=1 "$cargo_target/release/myted"
+    QT_QPA_PLATFORM=offscreen XDG_STATE_HOME="$state" MYTED_HISTORY_SMOKE=1 "$qa"
+    QT_QPA_PLATFORM=offscreen XDG_STATE_HOME="$state" MYTED_ROOT_SEED_SMOKE=1 "$qa"
+    QT_QPA_PLATFORM=offscreen XDG_STATE_HOME="$state" MYTED_UNDO_SPLICE_VISUAL=1 "$qa"
     local recovery_state
     recovery_state=$(mktemp -d "$srcdir/recovery-write.XXXXXX")
-    QT_QPA_PLATFORM=offscreen XDG_STATE_HOME="$recovery_state" XDG_DATA_HOME="$recovery_state/data" TMPDIR="$recovery_state" MYTED_RECOVERY_WRITE_PERF=1 MYTED_RECOVERY_WRITE_SMALL=1 "$cargo_target/release/myted"
+    QT_QPA_PLATFORM=offscreen XDG_STATE_HOME="$recovery_state" XDG_DATA_HOME="$recovery_state/data" TMPDIR="$recovery_state" MYTED_RECOVERY_WRITE_PERF=1 MYTED_RECOVERY_WRITE_SMALL=1 "$qa"
     rm -rf "$recovery_state"
-    QT_QPA_PLATFORM=offscreen XDG_STATE_HOME="$state" MYTED_HISTORY_PERF_SMOKE=1 "$cargo_target/release/myted"
-    QT_QPA_PLATFORM=offscreen XDG_STATE_HOME="$state" MYTED_GRAPH_TOPOLOGY_PERF=1 "$cargo_target/release/myted"
-    QT_QPA_PLATFORM=offscreen XDG_STATE_HOME="$state" MYTED_PIXEL_SCROLL_SMOKE=1 "$cargo_target/release/myted"
-    QT_QPA_PLATFORM=offscreen XDG_STATE_HOME="$state" MYTED_PAGED_SHIFT_WHEEL_SMOKE=1 "$cargo_target/release/myted"
-    QT_QPA_PLATFORM=offscreen XDG_STATE_HOME="$state" MYTED_MULTICURSOR_PROJECTION_SMOKE=1 "$cargo_target/release/myted"
-    QT_QPA_PLATFORM=offscreen XDG_STATE_HOME="$state" MYTED_LAUNCHER_ASSET_SMOKE="$ui/native/applications/myted/resources/myted.svg" "$cargo_target/release/myted"
-    QT_QPA_PLATFORM=offscreen QT_STYLE_OVERRIDE=breeze XDG_STATE_HOME="$state" MYTED_THEME_VISIBILITY_SMOKE=1 "$cargo_target/release/myted"
-    QT_QPA_PLATFORM=offscreen QT_STYLE_OVERRIDE=breeze XDG_STATE_HOME="$state" MYTED_MENU_NAVIGATION_SMOKE=1 "$cargo_target/release/myted"
-    QT_QPA_PLATFORM=offscreen XDG_STATE_HOME="$state" MYTED_SECONDARY_DIALOG_SMOKE=1 "$cargo_target/release/myted"
-    QT_QPA_PLATFORM=offscreen XDG_STATE_HOME="$state" MYTED_LONG_LINE_HIGHLIGHT_SMOKE=1 "$cargo_target/release/myted"
+    QT_QPA_PLATFORM=offscreen XDG_STATE_HOME="$state" MYTED_HISTORY_PERF_SMOKE=1 "$qa"
+    QT_QPA_PLATFORM=offscreen XDG_STATE_HOME="$state" MYTED_GRAPH_TOPOLOGY_PERF=1 "$qa"
+    QT_QPA_PLATFORM=offscreen XDG_STATE_HOME="$state" MYTED_PIXEL_SCROLL_SMOKE=1 "$qa"
+    QT_QPA_PLATFORM=offscreen XDG_STATE_HOME="$state" MYTED_PAGED_SHIFT_WHEEL_SMOKE=1 "$qa"
+    QT_QPA_PLATFORM=offscreen XDG_STATE_HOME="$state" MYTED_MULTICURSOR_PROJECTION_SMOKE=1 "$qa"
+    QT_QPA_PLATFORM=offscreen XDG_STATE_HOME="$state" MYTED_LAUNCHER_ASSET_SMOKE="$ui/native/applications/myted/resources/myted.svg" "$qa"
+    QT_QPA_PLATFORM=offscreen QT_STYLE_OVERRIDE=breeze XDG_STATE_HOME="$state" MYTED_THEME_VISIBILITY_SMOKE=1 "$qa"
+    QT_QPA_PLATFORM=offscreen QT_STYLE_OVERRIDE=breeze XDG_STATE_HOME="$state" MYTED_MENU_NAVIGATION_SMOKE=1 "$qa"
+    QT_QPA_PLATFORM=offscreen XDG_STATE_HOME="$state" MYTED_SECONDARY_DIALOG_SMOKE=1 "$qa"
+    QT_QPA_PLATFORM=offscreen XDG_STATE_HOME="$state" MYTED_LONG_LINE_HIGHLIGHT_SMOKE=1 "$qa"
     local scale
     for scale in 1 1.25 2; do
-        QT_QPA_PLATFORM=offscreen QT_STYLE_OVERRIDE=breeze QT_SCALE_FACTOR="$scale" XDG_STATE_HOME="$state" MYTED_SLIM_STYLE_SMOKE=1 "$cargo_target/release/myted"
+        QT_QPA_PLATFORM=offscreen QT_STYLE_OVERRIDE=breeze QT_SCALE_FACTOR="$scale" XDG_STATE_HOME="$state" MYTED_SLIM_STYLE_SMOKE=1 "$qa"
         local layout_state
         layout_state=$(mktemp -d "$srcdir/layout-edge.XXXXXX")
-        QT_QPA_PLATFORM=offscreen QT_STYLE_OVERRIDE=breeze QT_SCALE_FACTOR="$scale" XDG_STATE_HOME="$layout_state" MYTED_LAYOUT_EDGE_SMOKE=1 "$cargo_target/release/myted"
+        QT_QPA_PLATFORM=offscreen QT_STYLE_OVERRIDE=breeze QT_SCALE_FACTOR="$scale" XDG_STATE_HOME="$layout_state" MYTED_LAYOUT_EDGE_SMOKE=1 "$qa"
         rm -rf "$layout_state"
     done
-    QT_QPA_PLATFORM=offscreen XDG_STATE_HOME="$state" MYTED_SEARCH_COUNT_COALESCING=1 "$cargo_target/release/myted"
-    QT_QPA_PLATFORM=offscreen XDG_STATE_HOME="$state" MYTED_SCROLL_END_SMOKE=1 "$cargo_target/release/myted"
-    QT_QPA_PLATFORM=offscreen XDG_STATE_HOME="$state" MYTED_SCROLL_LINES=30000 MYTED_SCROLL_SMOKE=1 "$cargo_target/release/myted"
-    QT_QPA_PLATFORM=offscreen XDG_STATE_HOME="$state" TMPDIR="$state" MYTED_FILE_SMOKE=1 "$cargo_target/release/myted"
+    QT_QPA_PLATFORM=offscreen XDG_STATE_HOME="$state" MYTED_SEARCH_COUNT_COALESCING=1 "$qa"
+    QT_QPA_PLATFORM=offscreen XDG_STATE_HOME="$state" MYTED_SCROLL_END_SMOKE=1 "$qa"
+    QT_QPA_PLATFORM=offscreen XDG_STATE_HOME="$state" MYTED_SCROLL_LINES=30000 MYTED_SCROLL_SMOKE=1 "$qa"
+    QT_QPA_PLATFORM=offscreen XDG_STATE_HOME="$state" TMPDIR="$state" MYTED_FILE_SMOKE=1 "$qa"
     local drop_state
     drop_state=$(mktemp -d "$srcdir/file-drop.XXXXXX")
     mkdir -m700 "$drop_state/runtime"
     env -u DISPLAY -u WAYLAND_DISPLAY HOME="$drop_state" TMPDIR="$drop_state" XDG_RUNTIME_DIR="$drop_state/runtime" XDG_STATE_HOME="$drop_state/state" \
         XDG_CONFIG_HOME="$drop_state/config" XDG_CACHE_HOME="$drop_state/cache" XDG_DATA_HOME="$drop_state/data" \
         DBUS_SESSION_BUS_ADDRESS="unix:path=$drop_state/no-bus" DBUS_SYSTEM_BUS_ADDRESS="unix:path=$drop_state/no-system" \
-        QT_QPA_PLATFORM=offscreen MYTED_FILE_DROP_COPY_SMOKE=1 "$cargo_target/release/myted"
+        QT_QPA_PLATFORM=offscreen MYTED_FILE_DROP_COPY_SMOKE=1 "$qa"
     local delete_state
     delete_state=$(mktemp -d "$srcdir/physical-delete.XXXXXX")
     mkdir -m700 "$delete_state/runtime"
     env -u DISPLAY -u WAYLAND_DISPLAY HOME="$delete_state" TMPDIR="$delete_state" XDG_RUNTIME_DIR="$delete_state/runtime" XDG_STATE_HOME="$delete_state/state" \
         XDG_CONFIG_HOME="$delete_state/config" XDG_CACHE_HOME="$delete_state/cache" XDG_DATA_HOME="$delete_state/data" \
         DBUS_SESSION_BUS_ADDRESS="unix:path=$delete_state/no-bus" DBUS_SYSTEM_BUS_ADDRESS="unix:path=$delete_state/no-system" \
-        QT_QPA_PLATFORM=offscreen MYTED_PHYSICAL_DELETE_SMOKE=1 "$cargo_target/release/myted"
+        QT_QPA_PLATFORM=offscreen MYTED_PHYSICAL_DELETE_SMOKE=1 "$qa"
     rm -rf "$delete_state"
     local word_drag_state
     word_drag_state=$(mktemp -d "$srcdir/word-drag.XXXXXX")
@@ -154,7 +160,7 @@ dest.write_bytes(data)
     env -u DISPLAY -u WAYLAND_DISPLAY HOME="$word_drag_state" TMPDIR="$word_drag_state" XDG_RUNTIME_DIR="$word_drag_state/runtime" \
         XDG_STATE_HOME="$word_drag_state/state" XDG_CONFIG_HOME="$word_drag_state/config" XDG_CACHE_HOME="$word_drag_state/cache" XDG_DATA_HOME="$word_drag_state/data" \
         DBUS_SESSION_BUS_ADDRESS="unix:path=$word_drag_state/no-bus" DBUS_SYSTEM_BUS_ADDRESS="unix:path=$word_drag_state/no-system" \
-        QT_QPA_PLATFORM=offscreen MYTED_WORD_DRAG_SMOKE=1 "$cargo_target/release/myted" || return 1
+        QT_QPA_PLATFORM=offscreen MYTED_WORD_DRAG_SMOKE=1 "$qa" || return 1
     rm -rf "$word_drag_state"
     rm -rf "$drop_state"
     local tab_state
@@ -163,7 +169,7 @@ dest.write_bytes(data)
     env -u DISPLAY -u WAYLAND_DISPLAY HOME="$tab_state" TMPDIR="$tab_state" XDG_RUNTIME_DIR="$tab_state/runtime" XDG_STATE_HOME="$tab_state/state" \
         XDG_CONFIG_HOME="$tab_state/config" XDG_CACHE_HOME="$tab_state/cache" XDG_DATA_HOME="$tab_state/data" \
         DBUS_SESSION_BUS_ADDRESS="unix:path=$tab_state/no-bus" DBUS_SYSTEM_BUS_ADDRESS="unix:path=$tab_state/no-system" \
-        QT_QPA_PLATFORM=offscreen MYTED_TAB_LIFETIME_SMOKE=1 "$cargo_target/release/myted"
+        QT_QPA_PLATFORM=offscreen MYTED_TAB_LIFETIME_SMOKE=1 "$qa"
     rm -rf "$tab_state" "$state"
 }
 
@@ -171,6 +177,7 @@ package() {
     cd "$startdir"
     local cargo_target="${CARGO_TARGET_DIR:-$srcdir/target}"
     install -Dm755 "$cargo_target/release/myted" "$pkgdir/usr/bin/myted"
+    bash tests/release_fixture_separation.sh "$pkgdir/usr/bin/myted"
     install -Dm644 packaging/myted.desktop "$pkgdir/usr/share/applications/myted.desktop"
     install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
     local ui

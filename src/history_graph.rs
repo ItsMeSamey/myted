@@ -26,7 +26,6 @@ pub struct GraphView {
     saved: i32,
     lanes: i32,
     flags: u32,
-    imported: u64,
 }
 
 #[repr(C)]
@@ -55,6 +54,7 @@ pub struct GraphModel {
     current: i32,
     saved: i32,
     lanes: i32,
+    #[cfg(any(test, feature = "qa-fixtures"))]
     imported: u64,
 }
 impl GraphModel {
@@ -66,6 +66,7 @@ impl GraphModel {
             current: -1,
             saved: -1,
             lanes: 0,
+            #[cfg(any(test, feature = "qa-fixtures"))]
             imported: 0,
         }
     }
@@ -96,7 +97,6 @@ impl GraphModel {
             saved: self.saved,
             lanes: self.lanes,
             flags,
-            imported: self.imported,
         }
     }
 
@@ -181,7 +181,10 @@ impl GraphModel {
                 has_child: 0,
                 padding: [0; 3],
             });
-            self.imported = self.imported.saturating_add(1);
+            #[cfg(any(test, feature = "qa-fixtures"))]
+            {
+                self.imported = self.imported.saturating_add(1);
+            }
         }
         if self.rows.len() != count {
             self.reset(true);
@@ -318,6 +321,11 @@ extern "C" fn history_graph_clear(model: &mut GraphModel) -> GraphView {
     model.reset(true);
     model.view(RESET | CHANGED)
 }
+#[cfg(feature = "qa-fixtures")]
+#[unsafe(no_mangle)]
+extern "C" fn history_graph_qa_imported(model: &GraphModel) -> u64 {
+    model.imported
+}
 #[unsafe(no_mangle)]
 extern "C" fn history_graph_visit(
     model: &GraphModel,
@@ -351,6 +359,10 @@ mod tests {
     #[test]
     fn incremental_lanes_labels_and_reset_match_full_graph() {
         assert_eq!(std::mem::size_of::<GraphRow>(), 20);
+        assert_eq!(
+            std::mem::size_of::<GraphView>(),
+            2 * std::mem::size_of::<usize>() + 4 * std::mem::size_of::<i32>()
+        );
         let parents = [-1, 0, 0, 1, 2, 1, 4];
         let mut incremental = GraphModel::new();
         for count in 1..=parents.len() {
@@ -371,11 +383,11 @@ mod tests {
         let old = full.imported;
         let view = full.sync_rows(parents.len(), 6, 1, false, rows(&parents));
         assert_eq!(view.flags, 0);
-        assert_eq!(view.imported, old);
+        assert_eq!(full.imported, old);
         let view = full.sync_rows(2, 1, 0, true, rows(&[-1, 0]));
         assert_eq!(view.flags & RESET, RESET);
         assert_eq!(view.count, 2);
-        assert_eq!(view.imported, old + 2);
+        assert_eq!(full.imported, old + 2);
         full.reset(true);
         let view = full.view(RESET);
         assert!(view.rows.is_null());
