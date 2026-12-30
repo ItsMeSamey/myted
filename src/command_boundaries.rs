@@ -2,14 +2,35 @@
 //! The lossy Unicode view has the same UTF-16 width as the retained text.
 use unicode_segmentation::UnicodeSegmentation;
 
+// Test-only exact work accounting: an iterator examines each unit
+// up to and including the matching LF, or reaches the slice's end.
+// Per-thread accounting keeps unrelated parallel tests independent.
+#[cfg(test)]
+std::thread_local! {
+    static LINE_BOUNDARY_SCANS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+#[cfg(test)]
+fn record_boundary_scan(units: usize) {
+    LINE_BOUNDARY_SCANS.with(|c| {
+        let (calls, inspected) = c.get();
+        c.set((calls + 1, inspected + units));
+    });
+}
+
 pub(super) fn start(t: &[u16], p: usize) -> usize {
-    t[..p].iter().rposition(|&v| v == 10).map_or(0, |i| i + 1)
+    let from = t[..p].iter().rposition(|&v| v == 10).map_or(0, |i| i + 1);
+    #[cfg(test)]
+    record_boundary_scan(p - from + usize::from(from > 0));
+    from
 }
 pub(super) fn end(t: &[u16], p: usize) -> usize {
-    t[p..]
+    let to = t[p..]
         .iter()
         .position(|&v| v == 10)
-        .map_or(t.len(), |i| p + i)
+        .map_or(t.len(), |i| p + i);
+    #[cfg(test)]
+    record_boundary_scan(to - p + usize::from(to < t.len()));
+    to
 }
 
 // Keep admission order in the output slot, but sort query positions once.
@@ -30,6 +51,62 @@ fn line_queries(
         visit(from, to, &queries[i..i + n]);
         i += n;
     }
+}
+
+// Logical line edits (indent/unindent, move and delete) need only
+// the start of each selected span's first line and the end of its last
+// line. Batch the two directions independently: a start-only query must
+// not scan a giant unrequested suffix, or an end-only query its prefix.
+// The result is in admission order and the caller keeps selection direction.
+pub(super) fn line_edit_blocks(t: &[u16], cursors: &[[usize; 2]]) -> Option<Vec<(usize, usize)>> {
+    if cursors.iter().any(|&[a, b]| a.max(b) > t.len()) {
+        return None;
+    }
+    let exact_end = |a: usize, b: usize| {
+        let hi = a.max(b);
+        // A nonempty selection ending just after LF owns the preceding
+        // line. The boundary is already known; do not scan it at all.
+        (a != b && t[hi - 1] == 10).then(|| hi - 1)
+    };
+    // Keep the ordinary single-cursor command allocation/profile.
+    if let &[[a, b]] = cursors {
+        return Some(vec![(start(t, a.min(b)), exact_end(a, b).unwrap_or_else(|| end(t, a.max(b))))]);
+    }
+    let mut starts = Vec::with_capacity(cursors.len());
+    let mut ends = Vec::with_capacity(cursors.len());
+    let mut blocks = vec![(0, 0); cursors.len()];
+    for (slot, &[a, b]) in cursors.iter().enumerate() {
+        starts.push((a.min(b), slot));
+        if let Some(hi) = exact_end(a, b) {
+            blocks[slot].1 = hi;
+        } else {
+            ends.push((a.max(b), slot));
+        }
+    }
+    // The last start query in a logical line discovers its boundary once.
+    // All earlier queries up to that boundary are covered by the same scan.
+    starts.sort_unstable();
+    let mut n = starts.len();
+    while n > 0 {
+        let from = start(t, starts[n - 1].0);
+        let first = starts[..n].partition_point(|&(pos, _)| pos < from);
+        for &(_, slot) in &starts[first..n] {
+            blocks[slot].0 = from;
+        }
+        n = first;
+    }
+    // Dually, the first end query covers subsequent positions up to LF/EOF.
+    ends.sort_unstable();
+    let mut i = 0;
+    while i < ends.len() {
+        let to = end(t, ends[i].0);
+        let n = ends[i..].partition_point(|&(pos, _)| pos <= to);
+        for &(_, slot) in &ends[i..i + n] {
+            blocks[slot].1 = to;
+        }
+        i += n;
+    }
+    Some(blocks)
 }
 
 pub(super) fn word_targets(
@@ -176,6 +253,77 @@ pub(super) fn erase_targets(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn line_edit_blocks_match_old_boundaries_for_all_ranges() {
+        // Empty lines, trailing LF, Unicode pairs and malformed retained
+        // code units must not change the raw UTF-16 line-boundary policy.
+        for t in [vec![], vec![10], vec![10, 10], vec![32, 0xd800, 10, 0xdc00, 10, 10, 0xd83d, 0xde00, 10, 9]] {
+            let mut ranges = vec![];
+            for a in 0..=t.len() {
+                for b in 0..=t.len() {
+                    ranges.push([a, b]);
+                }
+            }
+            ranges.reverse();
+            ranges.extend_from_within(..);
+            let oracle = |&[a, b]: &[usize; 2]| {
+                let last = a.max(b);
+                let hi = if a != b && t[last - 1] == 10 { last - 1 } else { end(&t, last) };
+                (start(&t, a.min(b)), hi)
+            };
+            let expected: Vec<_> = ranges.iter().map(oracle).collect();
+            assert_eq!(line_edit_blocks(&t, &ranges), Some(expected));
+            for r in &ranges {
+                assert_eq!(line_edit_blocks(&t, &[*r]), Some(vec![oracle(r)]));
+            }
+            assert_eq!(line_edit_blocks(&t, &[]), Some(vec![]));
+            assert_eq!(line_edit_blocks(&t, &[[0, 0], [0, t.len() + 1]]), None);
+        }
+    }
+
+    #[test]
+    fn line_edit_blocks_share_large_line_and_do_not_scan_unrelated_gap() {
+        let n = 262_144;
+        let t = vec![97; n];
+        let cursors: Vec<_> = (0..256).rev().map(|i| [i * 997, i * 997]).collect();
+        let count = || LINE_BOUNDARY_SCANS.with(|c| c.replace((0, 0)));
+        count();
+        let old: Vec<_> = cursors.iter().map(|&[a, b]| (start(&t, a.min(b)), end(&t, a.max(b)))).collect();
+        let before = count();
+        let blocks = line_edit_blocks(&t, &cursors).unwrap();
+        let after = count();
+        assert_eq!(old, vec![(0, n); 256]);
+        assert_eq!(blocks, old);
+        assert_eq!(before, (512, 256 * n));
+        assert_eq!(after, (2, n + 255 * 997));
+        eprintln!("LINE_EDIT_BOUNDARY_WORK calls {} -> {}, inspected UTF-16 units {} -> {}",
+                  before.0, after.0, before.1, after.1);
+
+        let mut t = vec![97, 10];
+        t.resize(n, 98);
+        t.extend_from_slice(&[10, 99]);
+        let blocks = line_edit_blocks(&t, &[[n + 1, n + 1], [0, 0]]).unwrap();
+        assert_eq!(blocks, vec![(n + 1, n + 2), (0, 1)]);
+        // Only the first/last logical line and their LF sentinels are
+        // inspected. The giant unvisited interval is not scanned.
+        assert_eq!(count(), (4, 4));
+
+        // A spanning selection's first line may have an enormous suffix
+        // and its last line a huge prefix, neither of which is requested.
+        // Two identical ranges make this enter the multi-cursor path.
+        let mut t = vec![97; n];
+        t.push(10);
+        t.resize(2 * n + 1, 98);
+        let full = [[0, t.len()], [t.len(), 0]];
+        let blocks = line_edit_blocks(&t, &full).unwrap();
+        assert_eq!(blocks, vec![(0, t.len()); 2]);
+        assert_eq!(count(), (2, 0));
+        let trailing_lf = [[0, n + 1], [n + 1, 0]];
+        let blocks = line_edit_blocks(&t, &trailing_lf).unwrap();
+        assert_eq!(blocks, vec![(0, n); 2]);
+        assert_eq!(count(), (1, 0)); // known LF boundary, no end scan
+    }
+
     // Exact former per-caret implementations, kept as differential oracles.
     fn old_word(t: &[u16], pos: usize, left: bool) -> usize {
         let from = start(t, pos);

@@ -5,7 +5,7 @@ use unicode_segmentation::UnicodeSegmentation;
 
 #[path = "command_boundaries.rs"]
 mod command_boundaries;
-use command_boundaries::{end, erase_targets, start, word_targets};
+use command_boundaries::{end, erase_targets, line_edit_blocks, start, word_targets};
 
 fn line(t: &[u16], a: usize, b: usize) -> [usize; 2] {
     let last = if b > a && t[b - 1] == 10 {
@@ -146,20 +146,7 @@ fn add_next(t: &[u16], cursors: &[[usize; 2]]) -> Option<Value> {
 // Coalesce adjacent selected lines before swapping blocks. A selection ending
 // at column zero belongs to the preceding line, just like Ctrl+L.
 fn line_edits(t: &[u16], cursors: &[[usize; 2]], op: &str) -> Option<Value> {
-    let mut blocks = Vec::with_capacity(cursors.len());
-    for &[a, b] in cursors {
-        if a.max(b) > t.len() {
-            return None;
-        }
-        let lo = start(t, a.min(b));
-        let last = a.max(b);
-        let hi = if a != b && t[last - 1] == 10 {
-            last - 1
-        } else {
-            end(t, last)
-        };
-        blocks.push((lo, hi));
-    }
+    let blocks = line_edit_blocks(t, cursors)?;
     let mut order: Vec<_> = (0..blocks.len()).collect();
     order.sort_unstable_by_key(|&i| blocks[i]);
     let mut groups = Vec::<(usize, usize, Vec<usize>)>::new();
@@ -612,6 +599,21 @@ mod tests {
         assert_eq!(result["edits"], json!([[2, 4, ""], [5, 7, ""]]));
         assert_eq!(result["ranges"], json!([[3, 3], [2, 2]]));
     }
+    #[test]
+    fn many_line_edits_on_one_giant_line_keep_single_edit_and_cursor_order() {
+        let mut t = vec![97; 262_144];
+        t[..4].fill(32);
+        let cursors: Vec<_> = (0..256).rev().map(|i| [8 + i * 997, 8 + i * 997]).collect();
+        let result = command(&t, &cursors, "indent").unwrap();
+        assert_eq!(result["edits"], json!([[0, 0, "\t"]]));
+        let expected: Vec<_> = cursors.iter().map(|&[a, b]| [a + 1, b + 1]).collect();
+        assert_eq!(result["ranges"], json!(expected));
+        let result = command(&t, &cursors, "unindent").unwrap();
+        assert_eq!(result["edits"], json!([[0, 4, ""]]));
+        let expected: Vec<_> = cursors.iter().map(|&[a, b]| [a - 4, b - 4]).collect();
+        assert_eq!(result["ranges"], json!(expected));
+    }
+
     #[test]
     fn shared_scalar_admission_preserves_direction_and_is_atomic() {
         let text: Vec<_> = "a😀b".encode_utf16().collect();
