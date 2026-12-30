@@ -55,16 +55,28 @@ fn plan(edits: &mut [Edit], limit: i32, value: &[u16], paste: bool, linewise: bo
     (i64::from(limit) + delta < i64::from(i32::MAX)).then_some(n)
 }
 
-fn assemble(source: &[u16], edits: &[Edit], value: &[u16]) -> Option<Vec<u16>> {
-    let first = edits.first()?.start;
-    let mut out = Vec::with_capacity((edits.last()?.caret - first).try_into().ok()?);
+fn assemble(source: &[u16], edits: &[Edit], value: &[u16], origin: i32) -> Option<Vec<u16>> {
+    // The supplied source is either the combined edit region or the whole
+    // document. Its untouched prefix and suffix belong to the same output
+    // allocation. Smart Return carets can be inside their insertion, so
+    // size by actual removed/inserted lengths rather than the last caret.
+    let capacity = edits.iter().try_fold(source.len(), |len, e| {
+        len.checked_sub(usize::try_from(e.end.checked_sub(e.start)?).ok()?)?
+            .checked_add(usize::try_from(e.len).ok()?)
+    })?;
+    let mut out = Vec::with_capacity(capacity);
     let mut at = 0;
     for e in edits {
-        out.extend_from_slice(source.get(at..(e.start - first) as usize)?);
-        out.extend_from_slice(value.get(e.offset as usize..(e.offset + e.len) as usize)?);
-        at = (e.end - first) as usize;
+        let start = usize::try_from(e.start.checked_sub(origin)?).ok()?;
+        let end = usize::try_from(e.end.checked_sub(origin)?).ok()?;
+        let offset = usize::try_from(e.offset).ok()?;
+        let limit = usize::try_from(e.offset.checked_add(e.len)?).ok()?;
+        out.extend_from_slice(source.get(at..start)?);
+        out.extend_from_slice(value.get(offset..limit)?);
+        at = end;
     }
-    (at == source.len()).then_some(out)
+    out.extend_from_slice(source.get(at..)?);
+    (out.len() == capacity).then_some(out)
 }
 
 /// Owned edit plan. The view can safely apply it even if Qt emits synchronous
@@ -150,10 +162,11 @@ pub(crate) fn prepare(source: &[u16], cursors: &[[i32; 2]], value: &[u16], paste
     let combined = n >= 32;
     let replace_document = n > 128 && last - first > 262144;
     if combined {
-        data = assemble(&source[first..last], &edits, &data)?;
-        if replace_document {
-            data = [&source[..first], &data[..], &source[last..]].concat();
-        }
+        data = if replace_document {
+            assemble(source, &edits, &data, 0)?
+        } else {
+            assemble(&source[first..last], &edits, &data, first.try_into().ok()?)?
+        };
     }
     Some(Batch {
         edits,
@@ -191,10 +204,11 @@ fn prepare_newline(source: &[u16], cursors: &[[i32; 2]]) -> Option<Batch> {
         return prepare(source, cursors, &[10], false, false);
     }
     if combined {
-        data = assemble(&source[first..last], &edits, &data)?;
-        if replace_document {
-            data = [&source[..first], &data[..], &source[last..]].concat();
-        }
+        data = if replace_document {
+            assemble(source, &edits, &data, 0)?
+        } else {
+            assemble(&source[first..last], &edits, &data, first.try_into().ok()?)?
+        };
     }
     Some(Batch { edits, data, replace_document, combined })
 }
@@ -294,7 +308,7 @@ mod tests {
         assert_eq!(plan(&mut edits, 7, &[0], false, false), Some(2));
         assert_eq!(edits[0].primary, 1);
         assert_eq!(edits[1].caret, 3);
-        assert_eq!(assemble(&[42; 6], &edits[..2], &[0]), Some(vec![0, 0]));
+        assert_eq!(assemble(&[42; 6], &edits[..2], &[0], edits[0].start), Some(vec![0, 0]));
     }
     #[test]
     fn distributed_paste() {
@@ -303,7 +317,7 @@ mod tests {
         assert_eq!(plan(&mut edits, 3, &value, true, false), Some(2));
         assert_eq!(edits[1].primary, 1);
         assert_eq!(edits[1].caret, 4);
-        let result = assemble(&[97, 10, 98], &edits, &value).unwrap();
+        let result = assemble(&[97, 10, 98], &edits, &value, edits[0].start).unwrap();
         assert_eq!(String::from_utf16(&result).unwrap(), "😀\n日");
     }
     #[test]
@@ -326,7 +340,7 @@ mod tests {
         assert_eq!(batch.edits[1].offset, 3);
         assert_eq!(batch.edits[1].len, 2);
         assert_eq!(batch.edits[1].primary, 1);
-        let result=assemble(&source[..4], &batch.edits, &batch.data).unwrap();
+        let result=assemble(&source[..4], &batch.edits, &batch.data, batch.edits[0].start).unwrap();
         assert_eq!(String::from_utf16(&result).unwrap(), "😀\nabc\n日\n");
         // Two cursors on one logical block merge; paste all copied lines once.
         let same = prepare(&source, &[[0, 0], [0, 0]], &value, true, true).unwrap();
@@ -442,6 +456,71 @@ mod tests {
             }
             assert_eq!(raw,expected);
         }
+    }
+
+    #[test]
+    fn combined_replacement_owns_exact_one_region_or_full_document() {
+        // Real editor thresholds (32 combined, >128 and >262144 whole).
+        // Preserve malformed units outside spans and supplementary scalar
+        // pairs. Keep prefix and suffix distinct from the replacement.
+        let mut source = vec![65u16; 300_010];
+        source[0] = 0xd800;
+        source[1] = 0x301;
+        source[300_009] = 0xdc00;
+        source[20] = 0xd83d;
+        source[21] = 0xde00;
+        let value = [0xd83d, 0xde03, 10];
+        for (count, distance, combined, full) in [
+            (1, 0, false, false), (31, 262145, false, false),
+            (32, 262145, true, false), (128, 262145, true, false),
+            (129, 262144, true, false), (129, 262145, true, true),
+        ] {
+            let cursors: Vec<_> = (0..count).rev().map(|i| {
+                let p = 20 + i * distance / (count - 1).max(1);
+                [p, p]
+            }).collect();
+            let batch = prepare(&source, &cursors, &value, false, false).unwrap();
+            assert_eq!((batch.combined, batch.replace_document), (combined, full));
+            let mut expected = source.clone();
+            for e in batch.edits.iter().rev() {
+                expected.splice(e.start as usize..e.end as usize, value);
+            }
+            if combined {
+                let first = batch.edits[0].start as usize;
+                let last = batch.edits.last().unwrap().end as usize;
+                assert_eq!(batch.data, if full { expected.clone() }
+                    else { expected[first..expected.len() - (source.len() - last)].to_vec() });
+                assert_eq!(batch.data.capacity(), batch.data.len());
+            } else {
+                assert_eq!(batch.data, value);
+            }
+            for (i, e) in batch.edits.iter().enumerate() {
+                assert_eq!(e.caret, e.end + (i as i32 + 1) * value.len() as i32);
+            }
+            assert_eq!(batch.edits.last().unwrap().primary, 1);
+        }
+        // Smart Return's final caret lies inside its paired insertion;
+        // output length therefore must not use the last caret as its size.
+        let mut lines: Vec<_> = "()
+".repeat(100_000).encode_utf16().collect();
+        lines[0] = 0xd800;
+        lines[299_999] = 0xdc00;
+        let cursors: Vec<_> = (0..129).rev().map(|i| {
+            let p = 4 + i * 699 * 3;
+            [p, p]
+        }).collect();
+        let batch = prepare_newline(&lines, &cursors).unwrap();
+        assert!(batch.combined && batch.replace_document);
+        let mut expected = lines.clone();
+        for e in batch.edits.iter().rev() {
+            expected.splice(e.start as usize..e.end as usize, [10, 9, 10]);
+        }
+        assert_eq!(batch.data, expected);
+        assert_eq!(batch.data.capacity(), batch.data.len());
+        for (i, e) in batch.edits.iter().enumerate() {
+            assert_eq!(e.caret, e.start + i as i32 * 3 + 2);
+        }
+        assert_eq!(batch.edits.last().unwrap().primary, 1);
     }
 
     #[test]
