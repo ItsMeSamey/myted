@@ -2,7 +2,7 @@
 //! policy. Qt lends the live editor state only for the duration of each call.
 use crate::preferences::Preferences;
 use crate::{
-    document, encoding, history::{History,PatchTier}, input, output, pager::Pager, session::Session,
+    document, encoding, history::{History,PatchTier}, input, output, pager::Pager, session::{PatchStamp, Session},
     session_path,
 };
 use serde::{Deserialize, Serialize};
@@ -53,6 +53,7 @@ struct WriteResult {
     generation:String,
     kind:WriteKind,
     bytes:u64,
+    patch_stamp:Option<PatchStamp>,
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 enum PatchPlan { Legacy, Extended{limit:u64} }
@@ -262,6 +263,7 @@ impl Workspace {
         };
         if let Ok(Ok(result)) = writer.join() {
             self.session.generation = result.generation;
+            self.session.patch_stamp = result.patch_stamp;
             match result.kind {
                 WriteKind::Full=>self.note_base(result.bytes),
                 WriteKind::ExtendedPatch=>self.extended_written=self.extended_written.saturating_add(result.bytes),
@@ -269,6 +271,7 @@ impl Workspace {
             }
             true
         } else {
+            self.session.patch_stamp = None;
             self.structural_change = true;
             false
         }
@@ -304,6 +307,7 @@ impl Workspace {
         let path = path.to_owned();
         let mut session = Session {
             generation: self.session.generation.clone(),
+            patch_stamp: self.session.patch_stamp,
             ..Default::default()
         };
         if let Some(plan)=self.patch_plan(&settings,views) {
@@ -319,8 +323,8 @@ impl Workspace {
                 PatchPlan::Extended{limit}=>(Some(limit),WriteKind::ExtendedPatch),
             };
             self.writer = Some(std::thread::Builder::new().spawn(move || {
-                let bytes=session.save_patch(&path,settings,limit)?;
-                Ok(WriteResult{generation:session.generation,kind,bytes})
+                let receipt=session.save_patch(&path,settings,limit)?;
+                Ok(WriteResult{generation:session.generation,kind,bytes:receipt.written,patch_stamp:session.patch_stamp})
             })?);
         } else {
             // Only owned Rust data crosses threads. Convert UTF-16 and build
@@ -357,7 +361,7 @@ impl Workspace {
                         .collect(),
                 );
                 let bytes=session.save(&path,settings,false)?;
-                Ok(WriteResult{generation:session.generation,kind:WriteKind::Full,bytes})
+                Ok(WriteResult{generation:session.generation,kind:WriteKind::Full,bytes,patch_stamp:session.patch_stamp})
             })?);
             for v in views {
                 v.history.checkpoint()
@@ -1147,10 +1151,23 @@ mod tests {
         let patch_bytes=fs::metadata(&patch).unwrap().len();
         assert_eq!(w.extended_written,patch_bytes);
         assert_eq!(fs::metadata(&path).unwrap().ino(),first.ino());
-        // Even metadata-only replacements consume their real committed bytes.
+        // Identical cumulative recovery writes must not consume durability
+        // budget, replace the inode or update its mtime.
+        let unchanged=fs::metadata(&patch).unwrap();
         w.autosave(&path,settings.clone(),&mut views).unwrap();
         assert!(w.finish_write());
+        let checked=fs::metadata(&patch).unwrap();
+        assert_eq!(w.extended_written,patch_bytes);
+        assert_eq!((checked.ino(),checked.mtime(),checked.mtime_nsec()),
+                   (unchanged.ino(),unchanged.mtime(),unchanged.mtime_nsec()));
+        // An actual metadata-only replacement still consumes committed bytes.
+        views[0].dirty=false;
+        w.autosave(&path,settings.clone(),&mut views).unwrap();
+        assert!(w.finish_write());
+        assert_ne!(fs::metadata(&patch).unwrap().ino(),unchanged.ino());
         assert_eq!(w.extended_written,patch_bytes+fs::metadata(&patch).unwrap().len());
+        assert_eq!(Session::default().load(&path).unwrap()["documents"][0]["dirty"],false);
+        views[0].dirty=true;
         w.extended_written=w.base_bytes-1;
         assert_eq!(w.patch_plan(&settings,&views),None);
         w.autosave(&path,settings.clone(),&mut views).unwrap();
