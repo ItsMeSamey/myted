@@ -498,17 +498,27 @@ fn query_spans(
     if cancelled() {
         return None;
     }
-    // Flatten overlapping captures into disjoint spans; the narrowest capture wins.
-    let mut events = Vec::with_capacity(ranges.len() * 2);
+    flatten_query_ranges(&ranges, cancelled)
+}
+
+// Position and ordered endpoint identity suffice. End keys occupy the
+// first N values and begin keys the next N, preserving the old tuple
+// order (position, end-before-begin, capture ordinal) exactly.
+fn flatten_query_ranges(
+    ranges: &[(usize, usize, &'static str)],
+    cancelled: &dyn Fn() -> bool,
+) -> Option<Vec<SyntaxSpan>> {
+    let n = ranges.len();
+    let mut events = Vec::with_capacity(n.checked_mul(2)?);
     for (i, &(a, b, _)) in ranges.iter().enumerate() {
-        events.push((a, true, i));
-        events.push((b, false, i));
+        events.push((a, n + i));
+        events.push((b, i));
     }
     events.sort_unstable();
     let mut active = std::collections::BTreeSet::new();
     let mut out = Vec::new();
     let mut last = 0;
-    for (ordinal, (pos, begin, i)) in events.into_iter().enumerate() {
+    for (ordinal, (pos, key)) in events.into_iter().enumerate() {
         if ordinal % 256 == 0 && cancelled() {
             return None;
         }
@@ -518,6 +528,8 @@ fn query_spans(
                 out.push(SyntaxSpan::new(last, pos - last, color));
             }
         }
+        let begin = key >= n;
+        let i = if begin { key - n } else { key };
         let (a, b, _) = ranges[i];
         if begin {
             active.insert((b - a, i));
@@ -1537,6 +1549,187 @@ mod tests {
                     Some("basic" | "syntect")
                 ));
             }
+        }
+    }
+}
+
+#[cfg(test)]
+fn flatten_query_ranges_reference(ranges:&[(usize,usize,&'static str)],cancelled:&dyn Fn()->bool)->Option<Vec<SyntaxSpan>> {
+    // Flatten overlapping captures into disjoint spans; the narrowest capture wins.
+    let mut events = Vec::with_capacity(ranges.len() * 2);
+    for (i, &(a, b, _)) in ranges.iter().enumerate() {
+        events.push((a, true, i));
+        events.push((b, false, i));
+    }
+    events.sort_unstable();
+    let mut active = std::collections::BTreeSet::new();
+    let mut out = Vec::new();
+    let mut last = 0;
+    for (ordinal, (pos, begin, i)) in events.into_iter().enumerate() {
+        if ordinal % 256 == 0 && cancelled() {
+            return None;
+        }
+        if pos > last {
+            if let Some(&(_, j)) = active.first() {
+                let (_, _, color) = ranges[j];
+                out.push(SyntaxSpan::new(last, pos - last, color));
+            }
+        }
+        let (a, b, _) = ranges[i];
+        if begin {
+            active.insert((b - a, i));
+        } else {
+            active.remove(&(b - a, i));
+        }
+        last = pos;
+    }
+    (!cancelled()).then_some(out)
+}
+
+
+#[cfg(test)]
+mod packed_query_events_tests {
+    use super::*;
+
+    #[test]
+    fn packed_event_layout_and_exhaustive_capture_order() {
+        #[cfg(target_pointer_width="64")]
+        {
+            assert_eq!(std::mem::size_of::<(usize,bool,usize)>(),24);
+            assert_eq!(std::mem::size_of::<(usize,usize)>(),16);
+        }
+        let positions:Vec<_>=(0..5).flat_map(|a|((a+1)..6).map(move|b|(a,b))).collect();
+        let colors=["#112233","#445566","#778899"];
+        assert_eq!(flatten_query_ranges(&[],&||false),flatten_query_ranges_reference(&[],&||false));
+        for &(a,b) in &positions {
+            for &(c,d) in &positions {
+                for &(e,f) in &positions {
+                    let ranges=[(a,b,colors[0]),(c,d,colors[1]),(e,f,colors[2])];
+                    let expected=flatten_query_ranges_reference(&ranges,&||false);
+                    assert_eq!(flatten_query_ranges(&ranges,&||false),expected,"{ranges:?}");
+                }
+            }
+        }
+        let duplicate=[(1,4,colors[0]),(1,4,colors[1]),(2,3,colors[2])];
+        assert_eq!(flatten_query_ranges(&duplicate,&||false),Some(vec![
+            SyntaxSpan::new(1,1,colors[0]),SyntaxSpan::new(2,1,colors[2]),SyntaxSpan::new(3,1,colors[0])
+        ]));
+    }
+
+    #[test]
+    fn packed_event_cancellation_cadence_and_large_order() {
+        use std::cell::Cell;
+        let ranges:Vec<_>=(0..10000).map(|i|(i%127,i%127+1+i%33,["#112233","#445566","#778899"][i%3])).collect();
+        for stop in [0,1,2,3,4,17,79,80,81,usize::MAX] {
+            let old_calls=Cell::new(0);let new_calls=Cell::new(0);
+            let old=flatten_query_ranges_reference(&ranges,&||{
+                let i=old_calls.get();old_calls.set(i+1);i>=stop
+            });
+            let new=flatten_query_ranges(&ranges,&||{
+                let i=new_calls.get();new_calls.set(i+1);i>=stop
+            });
+            assert_eq!(old,new,"stop={stop}");
+            assert_eq!(old_calls.get(),new_calls.get(),"stop={stop}");
+        }
+    }
+}
+
+#[cfg(test)]
+fn query_spans_reference(
+    name: &str,
+    tree: &tree_sitter::Tree,
+    text: &str,
+    offsets: &ByteOffsets,
+    dark: bool,
+    cancelled: &dyn Fn() -> bool,
+) -> Option<Vec<SyntaxSpan>> {
+    use std::ops::ControlFlow;
+    use tree_sitter::StreamingIterator;
+    let Some(query) = grammar(name).and_then(|g| g.query.as_ref()) else {
+        return Some(vec![]);
+    };
+    let mut cursor = tree_sitter::QueryCursor::new();
+    let mut progress = |_: &tree_sitter::QueryCursorState| {
+        if cancelled() {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    };
+    let mut matches = cursor.matches_with_options(
+        query,
+        tree.root_node(),
+        text.as_bytes(),
+        tree_sitter::QueryCursorOptions::new().progress_callback(&mut progress),
+    );
+    let mut ranges = Vec::new();
+    while let Some(m) = matches.next() {
+        if cancelled() {
+            return None;
+        }
+        for c in m.captures() {
+            if let Some(color) = capture_color(query.capture_names()[c.index as usize], dark) {
+                let a = offsets.get(c.node.start_byte());
+                let b = offsets.get(c.node.end_byte());
+                if b > a {
+                    ranges.push((a, b, color));
+                }
+            }
+        }
+    }
+    if cancelled() {
+        return None;
+    }
+    // Flatten overlapping captures into disjoint spans; the narrowest capture wins.
+    let mut events = Vec::with_capacity(ranges.len() * 2);
+    for (i, &(a, b, _)) in ranges.iter().enumerate() {
+        events.push((a, true, i));
+        events.push((b, false, i));
+    }
+    events.sort_unstable();
+    let mut active = std::collections::BTreeSet::new();
+    let mut out = Vec::new();
+    let mut last = 0;
+    for (ordinal, (pos, begin, i)) in events.into_iter().enumerate() {
+        if ordinal % 256 == 0 && cancelled() {
+            return None;
+        }
+        if pos > last {
+            if let Some(&(_, j)) = active.first() {
+                let (_, _, color) = ranges[j];
+                out.push(SyntaxSpan::new(last, pos - last, color));
+            }
+        }
+        let (a, b, _) = ranges[i];
+        if begin {
+            active.insert((b - a, i));
+        } else {
+            active.remove(&(b - a, i));
+        }
+        last = pos;
+    }
+    (!cancelled()).then_some(out)
+}
+#[cfg(test)]
+#[test]
+fn packed_query_events_real_grammar_parity() {
+    assert!(std::env::var_os("MYTED_TEST_GRAMMARS").is_some(),"fixture must expose real grammars");
+    for (name,text) in [
+        ("Rust", "fn main() { let x = 42; /* comment */ }"),
+        ("JSON", r#"{"key": [42, true, "text"]}"#),
+        ("Python", "def f():\n    return 42 # comment\n"),
+        ("Rust", "fn main() { let 名 = \"你好😀\"; /* comment */ }"),
+        ("JSON", r#"{"名": [42, true, "你好😀"]}"#),
+        ("Python", "def f():\n    return \"你好😀\" # comment\n"),
+    ]{
+        let lang=grammar(name).unwrap();
+        let tree=ParseCache::default().parse(name,text,&lang.language,&||false).unwrap();
+        let offsets=ByteOffsets::new(text,&||false).unwrap();
+        for dark in [false,true] {
+            let old=query_spans_reference(name,&tree,text,&offsets,dark,&||false).unwrap();
+            let new=query_spans(name,&tree,text,&offsets,dark,&||false).unwrap();
+            assert!(!old.is_empty(),"{name}");
+            assert_eq!(old,new,"{name} dark={dark}");
         }
     }
 }
