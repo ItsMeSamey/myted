@@ -20,10 +20,10 @@ optdepends=('curl: download optional syntax grammars'
             'noto-fonts: default editor font'
             'noto-fonts-emoji: emoji rendering')
 # Build from the checked-out source tree containing this PKGBUILD.
-_ui_commit=cfd88a907f5024815970b4db021d62b568797612
-_ui_sha256=45f8d0e887fcf3182d6f0389b7ac97d2fce131ce43238970515177cb34fb74e9
+_ui_commit=de97e88e4c014614562d0d60a232ecc6b64810b2
+_ui_sha256=975a7f2fd392e183c982b7b5ae3e3fe8511169076afea77acacfa6ab9c7b444b
 _ui_helper_sha256=93556d3a89a62181fccd0538689b7476e2ce450c859044e4d68773caae5af295
-_ui_selection_sha256=b0be0bc0a635c40d24efc44188242850f8889675a88830765f2c570b0b625378
+_ui_selection_sha256=81578914f398c362d02ae413017264712924a98624be08159e0ed2ea363ff2fe
 _ui_archive="smallthingz-ui-$_ui_commit.tar.gz"
 _ui_helper="smallthingz-stage-$_ui_helper_sha256.py"
 _ui_test_commit=ec5d50325444e23d9eb52d34c9ccfaafd7ac7aff
