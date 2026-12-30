@@ -365,11 +365,59 @@ impl SyntaxBatch {
         serde_json::json!({"language":self.language,"spans":spans,"engine":self.engine})
     }
 }
+// Tree-sitter positions are UTF-8 byte offsets, while the Qt consumer
+// uses UTF-16 units. ASCII is already an identity mapping, so do not
+// allocate or fill a byte-indexed lookup table for the common case.
+enum ByteOffsets {
+    Ascii,
+    Unicode(Vec<usize>),
+}
+impl ByteOffsets {
+    fn new(text: &str, cancelled: &dyn Fn() -> bool) -> Option<Self> {
+        let mut ascii = true;
+        for chunk in text.as_bytes().chunks(4096) {
+            if cancelled() {
+                return None;
+            }
+            if !chunk.is_ascii() {
+                ascii = false;
+                break;
+            }
+        }
+        if cancelled() {
+            return None;
+        }
+        if ascii {
+            return Some(Self::Ascii);
+        }
+        // Preserve the previous exact mapping, including interior byte
+        // offsets and supplementary code points. Check cancellation even
+        // while rebuilding this table for a superseded syntax job.
+        let mut offsets = vec![0; text.len() + 1];
+        let mut pos = 0;
+        for (ordinal, (i, c)) in text.char_indices().enumerate() {
+            if ordinal % 1024 == 0 && cancelled() {
+                return None;
+            }
+            offsets[i..i + c.len_utf8()].fill(pos);
+            pos += c.len_utf16();
+        }
+        offsets[text.len()] = pos;
+        (!cancelled()).then_some(Self::Unicode(offsets))
+    }
+    #[inline]
+    fn get(&self, byte: usize) -> usize {
+        match self {
+            Self::Ascii => byte,
+            Self::Unicode(offsets) => offsets[byte],
+        }
+    }
+}
 fn query_spans(
     name: &str,
     tree: &tree_sitter::Tree,
     text: &str,
-    offsets: &[usize],
+    offsets: &ByteOffsets,
     dark: bool,
     cancelled: &dyn Fn() -> bool,
 ) -> Option<Vec<SyntaxSpan>> {
@@ -399,8 +447,8 @@ fn query_spans(
         }
         for c in m.captures() {
             if let Some(color) = capture_color(query.capture_names()[c.index as usize], dark) {
-                let a = offsets[c.node.start_byte()];
-                let b = offsets[c.node.end_byte()];
+                let a = offsets.get(c.node.start_byte());
+                let b = offsets.get(c.node.end_byte());
                 if b > a {
                     ranges.push((a, b, color));
                 }
@@ -912,16 +960,7 @@ pub fn highlight_batch(
         {
             if let Some(tree) = cache.parse(name, text, &language.language, cancelled) {
                 let mut stack = vec![tree.root_node()];
-                // Convert byte offsets once, including supplementary Unicode characters.
-                let mut offsets = vec![0; text.len() + 1];
-                let mut pos = 0;
-                for (i, c) in text.char_indices() {
-                    for j in i..i + c.len_utf8() {
-                        offsets[j] = pos;
-                    }
-                    pos += c.len_utf16();
-                }
-                offsets[text.len()] = pos;
+                let offsets = ByteOffsets::new(text, cancelled)?;
                 let queried = query_spans(name, &tree, text, &offsets, dark, cancelled)?;
                 if !queried.is_empty() {
                     return result("tree-sitter", queried);
@@ -970,8 +1009,8 @@ pub fn highlight_batch(
                         ""
                     };
                     if !color.is_empty() {
-                        let a = offsets[n.start_byte()];
-                        let b = offsets[n.end_byte()];
+                        let a = offsets.get(n.start_byte());
+                        let b = offsets.get(n.end_byte());
                         spans.push(SyntaxSpan::new(a, b - a, color));
                     } else {
                         let mut cursor = n.walk();
@@ -1046,6 +1085,77 @@ pub fn highlight_batch(
 #[cfg(test)]
 mod tests {
     use super::*;
+    // The old byte-by-byte mapping is the oracle, including UTF-8
+    // interior offsets, and records actual eliminated indexed storage.
+    fn dense_reference(text: &str) -> Vec<usize> {
+        let mut offsets = vec![0; text.len() + 1];
+        let mut pos = 0;
+        for (i, c) in text.char_indices() {
+            for j in i..i + c.len_utf8() {
+                offsets[j] = pos;
+            }
+            pos += c.len_utf16();
+        }
+        offsets[text.len()] = pos;
+        offsets
+    }
+    #[test]
+    fn byte_offsets_preserve_exact_utf16_mapping_without_ascii_table() {
+        for text in ["", "let a = 123;\r\n", "é中😀e\u{301}\u{fffd}\0\n", "x😀z"] {
+            let reference = dense_reference(text);
+            let mapped = ByteOffsets::new(text, &|| false).unwrap();
+            assert_eq!(matches!(mapped, ByteOffsets::Ascii), text.is_ascii());
+            for (byte, expected) in reference.into_iter().enumerate() {
+                assert_eq!(mapped.get(byte), expected, "{text:?} byte {byte}");
+            }
+        }
+        let ascii = "a".repeat(65535);
+        let reference = dense_reference(&ascii);
+        let mapped = ByteOffsets::new(&ascii, &|| false).unwrap();
+        assert!(matches!(mapped, ByteOffsets::Ascii));
+        assert_eq!(reference.len() * std::mem::size_of::<usize>(), 65536 * std::mem::size_of::<usize>());
+        for (byte, expected) in reference.into_iter().enumerate() {
+            assert_eq!(mapped.get(byte), expected);
+        }
+    }
+    #[test]
+    fn byte_offsets_cancel_ascii_scan_and_unicode_rebuild() {
+        use std::cell::Cell;
+        let ascii = "a".repeat(65535);
+        let mixed = format!("é{ascii}");
+        for (source, threshold) in [(&ascii, 3), (&mixed, 5)] {
+            let calls = Cell::new(0);
+            assert!(ByteOffsets::new(source, &|| {
+                calls.set(calls.get() + 1);
+                calls.get() >= threshold
+            }).is_none());
+            assert_eq!(calls.get(), threshold);
+        }
+    }
+    #[test]
+    fn ascii_query_spans_equal_dense_reference() {
+        // The normal release fixture includes optional installed grammars.
+        if std::env::var_os("MYTED_TEST_GRAMMARS").is_none() {
+            return;
+        }
+        for (name, text) in [
+            ("Rust", "fn main() { let x = 42; /* comment */ }"),
+            ("JSON", r#"{"key": [42, true, "text"]}"#),
+            ("Python", "def f():\n    return 42 # comment\n"),
+        ] {
+            let lang = grammar(name).unwrap();
+            let tree = ParseCache::default().parse(name, text, &lang.language, &|| false).unwrap();
+            let optimized = ByteOffsets::new(text, &|| false).unwrap();
+            let reference = ByteOffsets::Unicode(dense_reference(text));
+            assert!(matches!(optimized, ByteOffsets::Ascii));
+            for dark in [false, true] {
+                let fast = query_spans(name, &tree, text, &optimized, dark, &|| false).unwrap();
+                let old = query_spans(name, &tree, text, &reference, dark, &|| false).unwrap();
+                assert!(!old.is_empty());
+                assert_eq!(fast, old);
+            }
+        }
+    }
     #[test]
     fn queries() {
         if std::env::var_os("MYTED_TEST_GRAMMARS").is_none() {
