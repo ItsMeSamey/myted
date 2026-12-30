@@ -370,7 +370,15 @@ impl SyntaxBatch {
 // allocate or fill a byte-indexed lookup table for the common case.
 enum ByteOffsets {
     Ascii,
-    Unicode(Vec<usize>),
+    Unicode(Vec<RankBlock>),
+    #[cfg(test)]
+    DenseReference(Vec<usize>),
+}
+// Each bit records the UTF-16 increment after that UTF-8 byte.
+struct RankBlock {
+    base: usize,
+    ends: u64,
+    supplementary: u64,
 }
 impl ByteOffsets {
     fn new(text: &str, cancelled: &dyn Fn() -> bool) -> Option<Self> {
@@ -390,26 +398,58 @@ impl ByteOffsets {
         if ascii {
             return Some(Self::Ascii);
         }
-        // Preserve the previous exact mapping, including interior byte
-        // offsets and supplementary code points. Check cancellation even
-        // while rebuilding this table for a superseded syntax job.
-        let mut offsets = vec![0; text.len() + 1];
-        let mut pos = 0;
-        for (ordinal, (i, c)) in text.char_indices().enumerate() {
-            if ordinal % 1024 == 0 && cancelled() {
+        // Record scalar endings rather than a word per byte. Interior byte
+        // offsets still map to the preceding UTF-16 boundary.
+        let bytes = text.as_bytes();
+        let mut blocks = Vec::with_capacity(bytes.len() / 64 + 1);
+        let mut base = 0;
+        for (block, chunk) in bytes.chunks(64).enumerate() {
+            if block % 16 == 0 && cancelled() {
                 return None;
             }
-            offsets[i..i + c.len_utf8()].fill(pos);
-            pos += c.len_utf16();
+            let start = block * 64;
+            let (ends, supplementary) = if chunk.is_ascii() {
+                (u64::MAX >> (64 - chunk.len()), 0)
+            } else {
+                let mut ends = 0u64;
+                let mut supplementary = 0u64;
+                for j in 0..chunk.len() {
+                    let i = start + j;
+                    // Valid UTF-8 ends a scalar iff the next byte is
+                    // absent or is not a continuation byte.
+                    if bytes.get(i + 1).is_some_and(|b| b & 0xc0 == 0x80) {
+                        continue;
+                    }
+                    let bit = 1u64 << j;
+                    ends |= bit;
+                    if i >= 3 && bytes[i - 3] >= 0xf0 {
+                        supplementary |= bit;
+                    }
+                }
+                (ends, supplementary)
+            };
+            blocks.push(RankBlock { base, ends, supplementary });
+            base += ends.count_ones() as usize + supplementary.count_ones() as usize;
         }
-        offsets[text.len()] = pos;
-        (!cancelled()).then_some(Self::Unicode(offsets))
+        // A byte offset at an exact block boundary (including EOF) needs
+        // a base of its own; short final blocks already contain EOF.
+        if bytes.len() % 64 == 0 {
+            blocks.push(RankBlock { base, ends: 0, supplementary: 0 });
+        }
+        (!cancelled()).then_some(Self::Unicode(blocks))
     }
     #[inline]
     fn get(&self, byte: usize) -> usize {
         match self {
             Self::Ascii => byte,
-            Self::Unicode(offsets) => offsets[byte],
+            Self::Unicode(blocks) => {
+                let block = &blocks[byte / 64];
+                let lower = (1u64 << (byte % 64)) - 1;
+                block.base + (block.ends & lower).count_ones() as usize
+                    + (block.supplementary & lower).count_ones() as usize
+            }
+            #[cfg(test)]
+            Self::DenseReference(offsets) => offsets[byte],
         }
     }
 }
@@ -1119,6 +1159,33 @@ mod tests {
         }
     }
     #[test]
+    fn byte_offsets_rank_masks_at_every_scalar_block_seam() {
+        let scalars = ["", "a", "é", "中", "😀", "e\u{301}", "\u{fffd}", "\0", "\r\n"];
+        for prefix in 0..130 {
+            for first in scalars {
+                for last in scalars {
+                    for suffix in [0, 1, 2, 3, 63, 64, 65, 127] {
+                        let text = format!("{}{first}{last}{}", "a".repeat(prefix), "z".repeat(suffix));
+                        let mapped = ByteOffsets::new(&text, &|| false).unwrap();
+                        if let ByteOffsets::Unicode(ref blocks) = mapped {
+                            assert_eq!(blocks.len(), text.len() / 64 + 1);
+                            assert_eq!(blocks.capacity(), blocks.len());
+                        }
+                        for (byte, expected) in dense_reference(&text).into_iter().enumerate() {
+                            assert_eq!(mapped.get(byte), expected, "{text:?} byte {byte}");
+                        }
+                    }
+                }
+            }
+        }
+        let sparse = format!("{}😀{}", "a".repeat(32765), "b".repeat(32765));
+        let ByteOffsets::Unicode(blocks) = ByteOffsets::new(&sparse, &|| false).unwrap() else {
+            panic!("expected Unicode mapping");
+        };
+        assert!(blocks.capacity() * std::mem::size_of::<RankBlock>()
+            <= (sparse.len() + 1) * std::mem::size_of::<usize>() / 20);
+    }
+    #[test]
     fn byte_offsets_cancel_ascii_scan_and_unicode_rebuild() {
         use std::cell::Cell;
         let ascii = "a".repeat(65535);
@@ -1133,7 +1200,7 @@ mod tests {
         }
     }
     #[test]
-    fn ascii_query_spans_equal_dense_reference() {
+    fn query_spans_equal_dense_reference() {
         // The normal release fixture includes optional installed grammars.
         if std::env::var_os("MYTED_TEST_GRAMMARS").is_none() {
             return;
@@ -1142,12 +1209,15 @@ mod tests {
             ("Rust", "fn main() { let x = 42; /* comment */ }"),
             ("JSON", r#"{"key": [42, true, "text"]}"#),
             ("Python", "def f():\n    return 42 # comment\n"),
+            ("Rust", "fn main() { let 名 = \"你好😀\"; /* comment */ }"),
+            ("JSON", r#"{"名": [42, true, "你好😀"]}"#),
+            ("Python", "def f():\n    return \"你好😀\" # comment\n"),
         ] {
             let lang = grammar(name).unwrap();
             let tree = ParseCache::default().parse(name, text, &lang.language, &|| false).unwrap();
             let optimized = ByteOffsets::new(text, &|| false).unwrap();
-            let reference = ByteOffsets::Unicode(dense_reference(text));
-            assert!(matches!(optimized, ByteOffsets::Ascii));
+            let reference = ByteOffsets::DenseReference(dense_reference(text));
+            assert_eq!(matches!(optimized, ByteOffsets::Ascii), text.is_ascii());
             for dark in [false, true] {
                 let fast = query_spans(name, &tree, text, &optimized, dark, &|| false).unwrap();
                 let old = query_spans(name, &tree, text, &reference, dark, &|| false).unwrap();
