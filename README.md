@@ -129,6 +129,21 @@ page navigation and mapped saves use Qt’s worker pool. A nonmodal dialog
 allows cancellation. Only the owning editor can apply a result. Page loads
 recheck the request, document and file identity before replacing the view.
 
+The command line, Open dialog and file drops queue files in order. After
+path resolution MyTed checks the live tab and archive lists before reading
+and again before admission. A worker builds an unattached Qt document
+and seeds its undo history. Larger opens can preview the first lines while
+preparation continues. Cancelling an open leaves the tab list unchanged.
+Mapped navigation and search results use the same detached document path
+except on giant rows, where the existing lazy layout avoids reshaping.
+
+Save on an existing ordinary file snapshots the submitted undo revision
+and performs encoding, conflict checks and durable replacement on a worker.
+Save As, Save All for ordinary files and session restoration retain their
+synchronous paths. Run `MYTED_ASYNC_FILES_SMOKE=1` in isolated temporary
+and state directories to exercise delayed opening, first content paint,
+concurrent typing, CRLF and Unicode round trips, cancellation and stale reads.
+
 A mapped save captures one undo revision. Typing can continue, and undoing
 back to the submitted revision restores its clean state after a successful
 write. Cancel can stop a staged replacement before commit. After commit the

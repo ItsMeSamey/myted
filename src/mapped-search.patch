@@ -1,19 +1,55 @@
 --- ui.cpp
 +++ ui.cpp
-@@ -10,0 +11,7 @@
+@@ -10,0 +11,17 @@
 +
 +extern "C" {
 +void *mapped_job_new(const void *,const void *,const char *,qint64);
 +void mapped_job_run(void *,void *,bool (*)(void *,bool));
 +void mapped_job_free(void *);
 +void mapped_job_hit(void *,const void *);
++const char *mapped_job_text(const void *,size_t *);
++void mapped_job_prepared(void *);
++char *file_resolve(const char *);
++char *file_lookup(const void *,const char *);
++char *file_read(const char *);
++char *file_stamp(const char *);
++void *named_write_new(const void *,size_t,const void *,bool);
++void named_write_run(void *,bool,bool);
++char *named_write_finish(void *,void *,size_t,void *);
++void named_write_free(void *);
 +}
-@@ -397,11 +404,125 @@
+@@ -292,5 +309,5 @@
+     void add(QString path = {}, QString text = {}, QString name = {}, bool dirty = false, int pos = 0,
+              QString encoding = "UTF-8", QString newline = "LF", QByteArray baseline = {},
+-             std::unique_ptr<Editor> prepared = {}, QJsonValue savedLen = {}) {
++             std::unique_ptr<Editor> prepared = {}, QJsonValue savedLen = {},bool ready=false) {
+         QJsonObject metadata{{"path", path},
+                                               {"name", name},
+@@ -314,7 +331,7 @@
+         themeEditor(e);
+         e->cursorCountChanged = [this,owner] { if(owner&&!owner->retired())schedule(true); };
+-        e->setLineWrapMode(prefs.wrap && text.size() <= 8 * 1024 * 1024 ? QPlainTextEdit::WidgetWidth
++        e->setLineWrapMode(prefs.wrap && (ready?e->document()->characterCount()-1:text.size()) <= 8 * 1024 * 1024 ? QPlainTextEdit::WidgetWidth
+                                                                         : QPlainTextEdit::NoWrap);
+-        e->setPlainText(text);
++        if(!ready)e->setPlainText(text);
+         e->document()->setModified(dirty);
+         auto c = e->textCursor();
+@@ -354,5 +371,6 @@
+         schedule();
+     }
+-    void open() { openPath(QFileDialog::getOpenFileName(this, "Open text file")); }
++    #include "file-jobs.hpp"
++    void open() { queueFiles({QFileDialog::getOpenFileName(this, "Open text file")}); }
+     static constexpr qint64 pageBytes = 256 * 1024;
+     enum PageRequest : qint64 { PreviousPage = -1, NextPage = -2, SavePage = -3 };
+@@ -397,11 +415,127 @@
      }
      bool loadPage(Doc &d, qint64 offset) { return updatePage(d, qMax(qint64(0), offset)); }
 +    // A cancel request can win until Rust reaches the atomic replace.
 +    // Once commit wins, always consume its receipt, even on a hidden tab.
 +    struct PageTask {
++        PreparedRoot root;
 +        enum Phase { Running, Canceled, Committing };
 +        std::atomic<Phase> phase{Running};
 +        std::unique_ptr<void,decltype(&mapped_job_free)> job{nullptr,&mapped_job_free};
@@ -98,7 +134,7 @@
 +                const auto page=owner->finishPageTask(task->job.get());
 +                if(page.contains("error")){notify(page["error"].toString());return;}
 +                if(!saving){
-+                    applyPage(doc,page,request);
++                    applyPage(doc,page,request,task->root.install(owner));
 +                    if(request==PreviousPage){
 +                        auto *bar=owner->verticalScrollBar();
 +                        bar->setValue(bar->maximum());
@@ -126,6 +162,7 @@
 +        pagePool.setMaxThreadCount(2);
 +        watcher->setFuture(QtConcurrent::run(&pagePool,[task]{
 +            mapped_job_run(task->job.get(),task.get(),PageTask::allow);
++            if(!task->saving&&task->phase==PageTask::Running)task->root.preparePage(task->job.get());
 +        }));
 +    }
      void navigatePage(Doc &d, bool down) {
@@ -138,7 +175,39 @@
 +        startPage(d,down?NextPage:PreviousPage);
      }
      bool openLarge(QString path, qint64 offset = 0,const QJsonObject *saved=nullptr,bool *same=nullptr) {
-@@ -516,5 +637,6 @@
+@@ -420,6 +554,9 @@
+             return false;
+         }
++        return installLarge(path,offset,page,std::move(prepared),false);
++    }
++    bool installLarge(QString path,qint64 offset,const QJsonObject &page,std::unique_ptr<Editor> prepared,bool ready){
+         add(path,page["text"].toString(),QFileInfo(path).fileName(),false,0,
+-            "Paged UTF-8","Read-only",{},std::move(prepared));
++            "Paged UTF-8","Read-only",{},std::move(prepared),{},ready);
+         auto &d = current();
+         auto *editor = d.editor;
+@@ -464,11 +601,7 @@
+     }
+     bool openDroppedPaths(const QStringList &paths,Editor *origin=nullptr){
+-        const QPointer<Editor> owner(origin);
+-        bool opened=false;
+-        for(const auto &path:paths){
+-            if(origin&&(!owner||owner->retired()))break;
+-            if(openPath(path))opened=true;
+-        }
+-        return opened;
++        if(paths.isEmpty()||(origin&&origin->retired()))return false;
++        queueFiles(paths);
++        return true;
+     }
+     bool saveMapped(Doc &d) { return !d.editor->document()->isModified() || updatePage(d, SavePage); }
+@@ -510,4 +643,5 @@
+     }
+     bool save(bool as = false) {
++        if(namedWrites.contains(current().editor)){notify("Save in progress");return false;}
+         auto &d = current();
+         if (d.largeSize) {
+@@ -516,5 +650,6 @@
                  return false;
              }
 -            return saveMapped(d);
@@ -146,21 +215,25 @@
 +            return true;
          }
          auto path = d.path;
-@@ -724,4 +846,5 @@
+@@ -724,4 +859,6 @@
      void closeDoc() {
  #endif
++        if(namedWrites.contains(current().editor)){notify("Save in progress");return;}
 +        if(savingPage(current().editor)){notify("Page save in progress");return;}
          bool keep = false;
          if (current().editor->document()->isModified()) {
-@@ -733,4 +856,7 @@
+@@ -733,4 +870,10 @@
              if (answer != Keep && answer != QMessageBox::Save && answer != QMessageBox::Discard)
                  return;
 +            if(answer==QMessageBox::Save&&current().largeSize){
 +                startPage(current(),SavePage,true);return;
 +            }
++            if(answer==QMessageBox::Save&&!current().path.isEmpty()){
++                saveNamed(current().editor,false,false,true);return;
++            }
              if (answer == QMessageBox::Save && !save())
                  return;
-@@ -754,12 +880,16 @@
+@@ -754,12 +897,16 @@
          updateUi();
      }
 -    bool findLarge(const QString &needle, bool /*sensitive*/, bool backwards = false) {
@@ -180,11 +253,12 @@
 +        if(auto pending=pageTasks.value(d.editor))pending->cancel();
          const auto generation=++largeSearchEpoch;
          QPointer<Editor> editor = d.editor;
-@@ -779,45 +909,72 @@
+@@ -779,45 +926,76 @@
          auto c = editor->textCursor();
          auto origin = editor->origin(backwards ? c.selectionStart() : c.selectionEnd());
 +
 +        struct Search {
++            PreparedRoot root;
 +            std::atomic_bool canceled{false};
 +            std::atomic_int percent{0};
 +            std::unique_ptr<void,decltype(&large_search_hit_free)> hit{nullptr,&large_search_hit_free};
@@ -262,7 +336,7 @@
 +            auto page=editor->finishPageTask(job->page.get());
 +            if(page.contains("error")){notify(page["error"].toString());return complete(false);}
 +            auto &doc=current();
-+            applyPage(doc,page,0);
++            applyPage(doc,page,0,job->root.install(editor));
 +            const auto range=page["matchRange"].toArray();
 +            const int from=range.size()==2?range[0].toInt(-1):-1,to=range.size()==2?range[1].toInt(-1):-1;
 +            if(from<0||to<from||to>=editor->document()->characterCount()){
@@ -286,23 +360,53 @@
 +            char *error=nullptr;
 +            job->hit.reset(large_search_owned(path.toUtf8().constData(),query.constData(),query.size(),
 +                                             origin,backwards,callback,job.get(),&error));
-+            if(job->hit&&!job->canceled)mapped_job_hit(job->page.get(),job->hit.get());
++            if(job->hit&&!job->canceled){
++                mapped_job_hit(job->page.get(),job->hit.get());
++                if(!job->canceled)job->root.preparePage(job->page.get());
++            }
 +            if(error)job->failure=QString::fromUtf8(take(error));
 +        }));
      }
      void findAgain(bool backwards) {
-@@ -1359,5 +1516,5 @@
+@@ -1307,5 +1485,8 @@
+         action(file, "New", QKeySequence::New, [this] { add(); });
+         action(file, "Open...", QKeySequence::Open, [this] { open(); });
+-        action(file, "Save", QKeySequence::Save, [this] { save(); });
++        action(file, "Save", QKeySequence::Save, [this] {
++            if(current().largeSize||current().path.isEmpty())save();
++            else saveNamed(current().editor);
++        });
+         action(file, "Save as...", QKeySequence::SaveAs, [this] { save(true); });
+         auto *historyDock = new QDockWidget("Edit history", this);
+@@ -1359,5 +1540,5 @@
                  auto n = value.toLongLong(&valid);
                  if (valid)
 -                    loadPage(d, n);
 +                    startPage(d,qMax(qint64(0),n));
              }
          });
-@@ -1658,4 +1815,7 @@
+@@ -1644,6 +1825,5 @@
+ public:
+     void openArguments(const QStringList &args) {
+-        for (auto path : args)
+-            openPath(path);
++        queueFiles(args);
+     }
+     void activateEditor() {
+@@ -1658,4 +1838,8 @@
  protected:
      void closeEvent(QCloseEvent *e) override {
++        if(!namedWrites.isEmpty()){notify("Save in progress");e->ignore();return;}
 +        for(const auto &task:std::as_const(pageTasks))if(task->saving){
 +            notify("Page save in progress");e->ignore();return;
 +        }
          if (persist())
              e->accept();
+@@ -1743,6 +1927,6 @@
+         });
+     }
++    w.show();
+     w.openArguments(app.arguments().mid(1));
+-    w.show();
+ #ifdef MYTED_QA_FIXTURES
+     if (qEnvironmentVariableIsSet("MYTED_SCREENSHOT")) {

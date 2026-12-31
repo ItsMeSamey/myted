@@ -6,9 +6,29 @@
 +    bool frameSaving=false;
      QWidget *gutter;
      QTimer caretHold;
-@@ -847,4 +849,14 @@
+@@ -847,4 +849,34 @@
      void undo() { jumpHistory(-2); }
      void redo() { jumpHistory(-3); }
++    void installRoot(QTextDocument *fresh,void *root,void *pages,const QString &path){
++        invalidateMapped();switching=true;
++        wordDrag.clear();clearCursors();
++        auto *old=document();
++        fresh->moveToThread(thread());
++        fresh->setParent(documentOwner);
++        fresh->setDocumentMargin(old->documentMargin());
++        fresh->setDefaultFont(old->defaultFont());
++        highlight->setDocument(nullptr);
++        setDocument(fresh);
++        bindChanges();
++        highlight->setDocument(fresh);
++        highlight->watchDocument(fresh);
++        old->deleteLater();
++        history_free(history);history=root;++graphEpoch;
++        if(pages){pager_free(pager);pager=pages;mappedPath=path;}
++        switching=false;
++        if(!pages&&path.isEmpty())highlight->refresh();
++    }
++    void acceptNamedWrite(bool clean){notifyHistory();document()->setModified(!clean);}
 +    void beginPageTask(bool saving){ invalidateMapped();frameSaving=saving; }
 +    void endPageTask(){ frameSaving=false; }
 +    QJsonObject finishPageTask(void *job){
@@ -21,7 +41,7 @@
 +    }
      void markSaved() {
          history_saved(history);notifyHistory();
-@@ -914,4 +926,6 @@
+@@ -914,4 +946,6 @@
      }
      void mappedLinewise(int op,const QString &paste={}){
 +        // Expanding a frame would replace the history owned by the write.

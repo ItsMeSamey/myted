@@ -108,6 +108,8 @@ fn main() {
     patched("src/mapped-search.patch", "src/ui.cpp", "ui.cpp");
     patched("src/mapped-editor.patch", "src/editor.hpp", "editor.hpp");
     let ui = out.join("ui.cpp");
+    println!("cargo:rerun-if-changed=src/file-jobs.hpp");
+    build.include("src");
     if std::env::var_os("CARGO_FEATURE_QA_FIXTURES").is_some() {
         patched("tests/qt-checks.patch", "tests/qt_checks.hpp", "qt_checks.hpp");
         let source = std::fs::read_to_string(&ui).unwrap();

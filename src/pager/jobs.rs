@@ -114,6 +114,25 @@ extern "C" fn mapped_job_hit(job: &mut Job, hit: &large::SearchHit) {
     }));
 }
 
+// Borrowed only during detached document preparation. Drop the redundant
+// JSON text payload once Qt and the root history own the decoded content.
+#[unsafe(no_mangle)]
+extern "C" fn mapped_job_text(job: &Job, len: &mut usize) -> *const u8 {
+    if let Some(Ok(Receipt::Read(frame))) = &job.result {
+        *len = frame.text.len();
+        frame.text.as_ptr()
+    } else {
+        std::ptr::null()
+    }
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn mapped_job_prepared(job: &mut Job) {
+    if let Some(Ok(Receipt::Read(frame))) = &mut job.result {
+        frame.text = String::new();
+    }
+}
+
 #[unsafe(no_mangle)]
 extern "C" fn mapped_job_finish(job: &mut Job, p: &mut Pager, h: &mut History) -> *mut c_char {
     output(job.finish(p, h).unwrap_or_else(|e| json!({"error":e.to_string()})).to_string())

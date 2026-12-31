@@ -1,5 +1,109 @@
 --- qt_checks.hpp
 +++ qt_checks.hpp
+@@ -51,0 +52,1 @@
++        if(!waitFiles())return false;
+@@ -67,0 +68,99 @@
++    bool waitFiles(){
++        QElapsedTimer timer;timer.start();
++        while((opening||!namedWrites.isEmpty())&&timer.elapsed()<15000){
++            QApplication::processEvents(QEventLoop::AllEvents,10);
++            QThread::msleep(1);
++        }
++        return !opening&&namedWrites.isEmpty();
++    }
++    bool asyncFilesSmoke(){
++        QTemporaryDir dir;
++        if(!dir.isValid())return false;
++        const auto path=dir.filePath("ordinary.txt"),large=dir.filePath("paged.txt");
++        const auto raw=QStringLiteral("first 😀\r\nsecond\r\n").toUtf8().repeated(16384);
++        QFile f(path),g(large);
++        if(!f.open(QIODevice::WriteOnly)||f.write(raw)!=raw.size()||
++           !g.open(QIODevice::WriteOnly)||g.write(raw)!=raw.size()||!g.resize(40LL*1024*1024))return false;
++        f.close();g.close();
++        show();QApplication::processEvents();
++        struct Probe:QObject{
++            QElapsedTimer clock;
++            qint64 first=-1,partial=-1,paint=-1;
++            std::function<bool(QObject*)> isViewport;
++            std::function<void()> onPreview;
++            bool eventFilter(QObject *obj,QEvent *event)override{
++                if(event->type()==QEvent::Paint){
++                    if(paint<0&&isViewport&&isViewport(obj))paint=clock.nsecsElapsed()/1000;
++                    if(first<0&&qobject_cast<QProgressDialog*>(obj))first=clock.nsecsElapsed()/1000;
++                    auto *label=qobject_cast<QLabel*>(obj);
++                    if(partial<0&&label&&label->text().startsWith(onPreview?"xfirst":"first")){
++                        partial=clock.nsecsElapsed()/1000;
++                        if(onPreview)onPreview();
++                    }
++                }
++                return false;
++            }
++        } probe;
++        probe.clock.start();qApp->installEventFilter(&probe);
++        fileTestDelay=140;
++        auto *scratch=current().editor;
++        auto type=[](Editor *e,QString text){
++            QKeyEvent key(QEvent::KeyPress,Qt::Key_X,Qt::NoModifier,text);
++            QApplication::sendEvent(e,&key);
++        };
++        openArguments({path});
++        const auto dispatch=probe.clock.nsecsElapsed()/1000;
++        QApplication::processEvents();
++        type(scratch,"x");
++        if(!opening||scratch->toPlainText()!="x"||!waitFiles())return false;
++        fprintf(stderr,"OPEN dispatch=%lld paint=%lld preview=%lld us total=%lld ms\n",
++          (long long)dispatch,(long long)probe.first,(long long)probe.partial,(long long)probe.clock.elapsed());
++        if(probe.first<0||probe.partial<0||current().editor!=scratch)return false;
++        openArguments({path});
++        if(!waitFiles()||current().path!=path)return false;
++        auto *e=current().editor;
++        const auto text=QString::fromUtf8(raw).replace("\r\n","\n");
++        if(e->toPlainText()!=text||e->document()->isModified()||e->document()->thread()!=thread())return false;
++        auto cursor=e->textCursor();cursor.setPosition(0);e->setTextCursor(cursor);
++        type(e,"x");
++        QAction *action=nullptr;
++        for(auto *a:actions())if(a->shortcut()==QKeySequence::Save)action=a;
++        if(!action)return false;
++        probe.first=-1;probe.clock.restart();
++        action->trigger();
++        const auto saveDispatch=probe.clock.nsecsElapsed()/1000;
++        QApplication::processEvents();
++        const auto start=probe.clock.nsecsElapsed();
++        type(e,"y");
++        const auto typing=(probe.clock.nsecsElapsed()-start)/1000;
++        if(!namedWrites.contains(e)||!waitFiles())return false;
++        fprintf(stderr,"NAMED dispatch=%lld paint=%lld typing=%lld us total=%lld ms\n",
++          (long long)saveDispatch,(long long)probe.first,(long long)typing,(long long)probe.clock.elapsed());
++        if(!f.open(QIODevice::ReadOnly)||f.readAll()!="x"+raw||!e->document()->isModified()||
++           e->toPlainText()!="xy"+text)return false;
++        f.close();e->undo();
++        if(e->document()->isModified()||e->toPlainText()!="x"+text)return false;
++        e->redo();
++        if(!e->document()->isModified()||e->toPlainText()!="xy"+text)return false;
++        probe.first=probe.partial=probe.paint=-1;probe.clock.restart();
++        probe.isViewport=[&](QObject *obj){
++            return current().path==large&&obj==current().editor->viewport();
++        };
++        openArguments({large});
++        if(!waitFiles()||!current().largeSize||!current().editor->isReadOnly()||
++           !current().editor->toPlainText().startsWith("first")||probe.partial<0)return false;
++        while(probe.paint<0&&probe.clock.elapsed()<5000)QApplication::processEvents();
++        if(probe.paint<0)return false;
++        fprintf(stderr,"PAGED paint=%lld preview=%lld viewport=%lld us total=%lld ms\n",
++          (long long)probe.first,(long long)probe.partial,(long long)probe.paint,(long long)probe.clock.elapsed());
++        const auto count=docs.size();
++        const auto stale=dir.filePath("changed");
++        if(!QFile::copy(path,stale))return false;
++        probe.partial=-1;
++        probe.onPreview=[stale]{QFile file(stale);if(file.open(QIODevice::WriteOnly))file.write("new");};
++        openArguments({stale});
++        if(!waitFiles()||probe.partial<0||docs.size()!=count)return false;
++        openArguments({stale});
++        for(auto *p:findChildren<QProgressDialog*>())if(p->isVisible())p->findChild<QPushButton*>()->click();
++        return waitFiles()&&docs.size()==count;
++    }
+@@ -169,0 +170,1 @@
++        if(!waitFiles())return false;
 @@ -762,0 +763,16 @@
 +        // Short lines beyond the lookback window must not exhaust Return's scan budget.
 +        QList<Selection> many;
@@ -21,6 +125,10 @@
 +        if(!waitPageTask())return fail("mapped page timeout");
 @@ -955,0 +973,1 @@
 +        if(!waitPageTask())return fail("mapped page timeout");
+@@ -1143,0 +1144,1 @@
++        if(opening)return false;
+@@ -1153,0 +1154,1 @@
++        if(!waitFiles())return false;
 @@ -1538,9 +1556,16 @@
              {QPainter p(&pixels);menu.style()->drawPrimitive(QStyle::PE_PanelMenu,&item,&p,&menu);}
              if(pixels.pixelColor(1,1).rgba()!=popup.rgba()||pixels.pixelColor(0,0).rgba()==popup.rgba())return fail("menu panel tint/frame");
@@ -302,3 +410,5 @@
 +        }
 @@ -4144,0 +4391,1 @@
 +    if(qEnvironmentVariableIsSet("MYTED_DENSE_PAGE_SMOKE"))return QtChecks().densePageSmoke()?0:181;
+@@ -4149,0 +4150,1 @@
++    if(qEnvironmentVariableIsSet("MYTED_ASYNC_FILES_SMOKE"))return QtChecks().asyncFilesSmoke()?0:182;

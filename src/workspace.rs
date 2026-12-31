@@ -1,5 +1,6 @@
 //! One workspace per window. The ordered tab model owns file identity and close
 //! policy. Qt lends the live editor state only for the duration of each call.
+mod files;
 use crate::preferences::Preferences;
 use crate::{
     document, encoding, history::{History,PatchTier}, input, output, pager::Pager, session::{PatchStamp, Session},
@@ -173,10 +174,9 @@ impl Workspace {
             self.structural_change = true;
         }
     }
-    fn open(&mut self, path: &str) -> io::Result<Value> {
-        let path = canonical(path)?;
+    fn existing(&self, path: &str) -> Option<Value> {
         if let Some(i) = self.tabs.iter().position(|t| t.path == path) {
-            return Ok(json!({"focus":i}));
+            return Some(json!({"focus":i}));
         }
         if let Some(i) = self
             .session
@@ -184,8 +184,13 @@ impl Workspace {
             .iter()
             .rposition(|d| d["path"] == path)
         {
-            return Ok(json!({"archive":i}));
+            return Some(json!({"archive":i}));
         }
+        None
+    }
+    fn open(&mut self, path: &str) -> io::Result<Value> {
+        let path = canonical(path)?;
+        if let Some(existing) = self.existing(&path) { return Ok(existing); }
         let mut doc = document::read(Path::new(&path))?;
         doc["path"] = json!(path);
         doc["name"] = json!(filename(&path));
@@ -223,37 +228,49 @@ impl Workspace {
         if t.large {
             return Err(io::Error::other("Save As is unavailable for paged files"));
         }
-        let same = path == t.path;
-        if same && !v.dirty && !normalize && !overwrite {
+        let receipt = t.write_text(path, &v.history.text, v.dirty, normalize, overwrite)?;
+        if receipt.get("path").is_some() {
+            self.structural_change = true;
+        }
+        Ok(receipt)
+    }
+}
+
+impl Tab {
+    fn write_text(&mut self, path: String, text: &[u16], dirty: bool, normalize: bool, overwrite: bool) -> io::Result<Value> {
+        let same = path == self.path;
+        if same && !dirty && !normalize && !overwrite {
             // Preserve external-change checks, but avoid encoding, replacing
             // the inode, forcing fsync, or checkpointing an unchanged buffer.
             return Ok(
-                if document::verify_baseline(Path::new(&path), &t.baseline, t.saved_len)? == document::BaselineCheck::Match {
+                if document::verify_baseline(Path::new(&path), &self.baseline, self.saved_len)? == document::BaselineCheck::Match {
                     json!({"unchanged": true})
                 } else {
                     json!({"conflict": true})
                 },
             );
         }
-        if t.newline == "Mixed" && !normalize {
+        if self.newline == "Mixed" && !normalize {
             return Ok(json!({"normalize":true}));
         }
-        let expected = (same && !overwrite).then_some((t.baseline.as_str(), t.saved_len));
-        let bytes = encoding::encode_utf16(&v.history.text, &t.encoding, &t.newline);
+        let expected = (same && !overwrite).then_some((self.baseline.as_str(), self.saved_len));
+        let bytes = encoding::encode_utf16(text, &self.encoding, &self.newline);
         let result = document::save(Path::new(&path), &bytes, expected)?;
         if result["conflict"] == true {
             return Ok(result);
         }
-        t.path = path;
-        t.name = filename(&t.path);
-        t.baseline = result["baseline"].as_str().unwrap_or_default().to_owned();
-        t.saved_len = Some(bytes.len() as u64);
-        if t.newline == "Mixed" {
-            t.newline = "LF".into()
+        self.path = path;
+        self.name = filename(&self.path);
+        self.baseline = result["baseline"].as_str().unwrap_or_default().to_owned();
+        self.saved_len = Some(bytes.len() as u64);
+        if self.newline == "Mixed" {
+            self.newline = "LF".into()
         }
-        self.structural_change = true;
-        Ok(t.label())
+        Ok(self.label())
     }
+}
+
+impl Workspace {
     fn note_base(&mut self,bytes:u64) {
         self.base_bytes=bytes;
         self.extended_written=0;
