@@ -122,14 +122,26 @@ The shared UI is compiled into the application. The installed Qt SVG plugin rend
 
 ## Development
 
-The QA build uses GNU `patch` to apply `tests/qt-checks.patch` to a
+Both builds require GNU `patch` (included in the Arch build dependencies).
+They apply `src/mapped-search.patch` to a private build copy of the pinned
+MyTed window. Large-file searches run on Qt’s worker pool. A nonmodal
+dialog shows progress and allows cancellation. Only the owning editor can
+apply a result, after rechecking the request, document and file identity.
+
+Run the offscreen QA binary with `MYTED_LARGE_SMOKE=1` in an isolated
+state and temporary directory on a sparse-capable filesystem. The 3 GiB
+fixture reports dispatch, first progress paint and first positive progress
+in microseconds (`-1` if unobserved), plus total search time in milliseconds.
+It also measures a growing mapped edit and verifies the saved bytes.
+Filesystems without extent queries use the buffered save path.
+
+The QA build also applies `tests/qt-checks.patch` to a
 build-directory copy of the pinned widget fixture. It exercises 2,048 paired
 Return edits and their undo and redo through Qt. Set `MYTED_UNDO_SPLICE_PERF=1`
 on the optimized `myted-qa` binary to measure undo after insertion, Delete
 and replacement across a reversed multiline selection. The native style reserves
 the outer column for the menu frame. The fixture checks the frame separately
-from row fills and checkmark colors. The verified UI cache and production
-sources remain unchanged.
+from row fills and checkmark colors. The verified UI cache stays unchanged.
 
 The real-grammar parity tests need an isolated grammar directory. To prepare
 it once with network access, run these commands from the repository root.

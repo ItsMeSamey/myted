@@ -98,7 +98,47 @@
 +            e.redo();e.highlight->waitForHighlight();if(!exact(4))return false;
 +            fprintf(stderr,"DOCKER_INDENT PASS UTF16 directive range after edit, undo and redo\n");
 +        }
-@@ -2873,0 +2926,12 @@
+@@ -2848,0 +2901,35 @@
++    // Only the fixture waits. Production navigation returns to Qt immediately.
++    bool findLarge(const QString &query,bool sensitive,bool backwards=false,bool cancel=false){
++        struct PaintProbe : QObject {
++            QElapsedTimer elapsed;
++            qint64 first=-1;
++            bool eventFilter(QObject*,QEvent *event) override {
++                if(first<0&&event->type()==QEvent::Paint)first=elapsed.nsecsElapsed()/1000;
++                return false;
++            }
++        } probe;
++        auto result=std::make_shared<int>(-1);
++        probe.elapsed.start();
++        Window::findLarge(query,sensitive,backwards,[result](bool ok){*result=ok;});
++        const auto dispatched=probe.elapsed.nsecsElapsed()/1000;
++        if(*result!=-1)return false;
++        QPointer<QProgressDialog> dialog;
++        for(auto *candidate:findChildren<QProgressDialog*>())
++            if(candidate->isVisible())dialog=candidate;
++        if(!dialog||dialog->isModal())return false;
++        dialog->installEventFilter(&probe);
++        qint64 partial=-1;
++        while(*result==-1&&probe.elapsed.elapsed()<120000){
++            QApplication::processEvents(QEventLoop::AllEvents,10);
++            if(dialog&&dialog->value()>0&&partial<0&&*result==-1){
++                partial=probe.elapsed.nsecsElapsed()/1000;
++                if(cancel)dialog->cancel();
++            }
++            if(*result==-1)QThread::msleep(1);
++        }
++        fprintf(stderr,"SEARCH dispatch=%lld paint=%lld partial=%lld us total=%lld ms success=%d\n",
++            (long long)dispatched,(long long)probe.first,(long long)partial,
++            (long long)probe.elapsed.elapsed(),*result);
++        if(cancel)return *result==0&&probe.first>=0&&partial>=0;
++        return *result==1;
++    }
+@@ -2858,0 +2911,3 @@
++        const auto start=qint64(2)*1024*1024*1024;
++        const auto fill=QByteArray("1234567\n").repeated(pageBytes/8).mid(13);
++        if(f.write(fill)!=fill.size()||!f.seek(f.size()-4)||f.write("tail")!=4)return false;
+@@ -2873,0 +2929,12 @@
 +        // A search near byte zero creates a short predecessor. It must not
 +        // overlap the hit, or Next skips the page the user just left.
 +        if(!findLarge("needle",true)||d.offset!=3)return false;
@@ -111,7 +151,28 @@
 +        if(d.offset!=3||!d.editor->toPlainText().startsWith("needle"))return false;
 +        fprintf(stderr,"SEARCH_PAGE_BACK PASS exact short predecessor and return to hit\n");
 +        if(!loadPage(d,0))return false;
-@@ -3888,0 +3953,26 @@
+@@ -2879,0 +2947,20 @@
++        if(!findLarge("absent-query",true,false,true)||current().offset!=quint64(2)*1024*1024*1024)
++            return false;
++        // Verify a growing splice in a sparse file through the real editor.
++        if(!enablePageEdit(d))return false;
++        d.editor->moveCursor(QTextCursor::Start);
++        d.editor->insertPlainText(QStringLiteral("😀"));
++        QElapsedTimer timer;timer.start();
++        if(!saveMapped(d))return false;
++        const auto micros=timer.nsecsElapsed()/1000;
++        QFile saved(f.fileName());
++        if(!saved.open(QIODevice::ReadOnly)||saved.size()!=f.size()+4||
++           saved.read(9)!=QByteArray::fromHex("78e282")+"needle"||
++           !saved.seek(start-1)||saved.read(1)!=QByteArray(1,0)||
++           saved.read(17)!=QStringLiteral("😀large fixture").toUtf8()||
++           saved.read(fill.size())!=fill||saved.read(1)!=QByteArray(1,0)||
++           !saved.seek(saved.size()-4)||saved.read(4)!="tail")return false;
++        struct stat info{};
++        if(::fstat(saved.handle(),&info)!=0)return false;
++        fprintf(stderr,"SPARSE_SAVE PASS 3GiB growing edit %lld us allocated=%lld bytes\n",
++            (long long)micros,(long long)info.st_blocks*512);
+@@ -3888,0 +3974,26 @@
 +        // Exercise native Delete and replacement, with a reversed selection crossing LF.
 +        const int pos=65*(text.size()/130)-2;
 +        for(bool erase : {true,false}){

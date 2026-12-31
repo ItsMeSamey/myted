@@ -1,6 +1,6 @@
 use std::{
     fs::{File, Metadata},
-    io::{self, Read, Seek, SeekFrom},
+    io::{self, Seek, SeekFrom},
     os::unix::fs::MetadataExt,
     path::Path,
 };
@@ -463,18 +463,45 @@ mod tests {
 }
 
 // Copy a range without allocating disk blocks for zero-filled chunks.
-fn copy_range(source: &mut File, target: &mut File, mut count: u64) -> io::Result<()> {
+const COPY_CHUNK: usize = 1024 * 1024;
+
+// A filesystem can decline extent queries. Resume buffered copying at
+// the same logical offset in that case, even after a successful seek.
+fn copy_range(source: &File, target: &mut File, range: std::ops::Range<u64>,
+              mut sparse: bool, buf: &mut [u8]) -> io::Result<()> {
+    use rustix::fs::{seek, SeekFrom::{Data, Hole}};
     use std::io::Write;
-    let mut buf = vec![0; 1024 * 1024];
-    while count > 0 {
-        let n = count.min(buf.len() as u64) as usize;
-        source.read_exact(&mut buf[..n])?;
-        if buf[..n].iter().all(|&b| b == 0) {
-            target.seek(SeekFrom::Current(n as i64))?;
-        } else {
-            target.write_all(&buf[..n])?;
+    let mut at = range.start;
+    while at < range.end {
+        let mut stop = range.end;
+        if sparse {
+            let data = match seek(source, Data(at)) {
+                Ok(pos) if pos >= at => pos.min(stop),
+                Err(rustix::io::Errno::NXIO) if source.metadata()?.len() >= stop => stop,
+                _ => { sparse = false; at }
+            };
+            if data > at {
+                target.seek(SeekFrom::Current((data - at) as i64))?;
+                at = data;
+                if at == stop { break; }
+            }
+            if sparse {
+                match seek(source, Hole(at)) {
+                    Ok(pos) if pos > at => stop = stop.min(pos),
+                    _ => sparse = false,
+                }
+            }
         }
-        count -= n as u64;
+        while at < stop {
+            let n = (stop - at).min(buf.len() as u64) as usize;
+            read_window(source, at, &mut buf[..n])?;
+            if buf[..n].iter().all(|&b| b == 0) {
+                target.seek(SeekFrom::Current(n as i64))?;
+            } else {
+                target.write_all(&buf[..n])?;
+            }
+            at += n as u64;
+        }
     }
     Ok(())
 }
@@ -510,7 +537,7 @@ pub(crate) fn replace_page(
     use std::io::Write;
     let changed = || io::Error::other(format!("Mapped file changed on disk: '{}'", path.display()));
     let context = |operation, error| mapped_save_error(path, operation, error);
-    let (mut source, baseline) = crate::document::open_regular(path)
+    let (source, baseline) = crate::document::open_regular(path)
         .map_err(|e| context("open the original", e))?;
     if FileStamp::from(&baseline) != expected {
         return Err(changed());
@@ -520,11 +547,13 @@ pub(crate) fn replace_page(
         .checked_add(original.len() as u64)
         .filter(|&e| e <= size)
         .ok_or_else(changed)?;
-    source.seek(SeekFrom::Start(offset)).map_err(|e| context("seek to the original page in", e))?;
-    let mut check = vec![0; original.len()];
-    source.read_exact(&mut check).map_err(|e| context("read the original page in", e))?;
-    if check != original {
-        return Err(changed());
+    let mut buf = vec![0; original.len().min(COPY_CHUNK)];
+    for (index, chunk) in original.chunks(COPY_CHUNK).enumerate() {
+        read_window(&source, offset + (index * COPY_CHUNK) as u64, &mut buf[..chunk.len()])
+            .map_err(|e| context("read the original page in", e))?;
+        if &buf[..chunk.len()] != chunk {
+            return Err(changed());
+        }
     }
     check_boundary(&source,offset,size).map_err(|e| context("verify the beginning boundary of", e))?;
     check_boundary(&source,end,size).map_err(|e| context("verify the ending boundary of", e))?;
@@ -554,12 +583,12 @@ pub(crate) fn replace_page(
     let parent = path.parent().ok_or_else(changed)?;
     let mut tmp = tempfile::NamedTempFile::new_in(parent)
         .map_err(|e| context("create a temporary replacement for", e))?;
-    source.seek(SeekFrom::Start(0)).map_err(|e| context("seek to the beginning of", e))?;
-    copy_range(&mut source, tmp.as_file_mut(), offset)
+    let sparse = baseline.blocks().saturating_mul(512) < size;
+    buf.resize(offset.max(size - end).min(COPY_CHUNK as u64) as usize, 0);
+    copy_range(&source, tmp.as_file_mut(), 0..offset, sparse, &mut buf)
         .map_err(|e| context("copy the unchanged prefix of", e))?;
     tmp.write_all(replacement).map_err(|e| context("write the replacement page of", e))?;
-    source.seek(SeekFrom::Start(end)).map_err(|e| context("seek to the unchanged suffix of", e))?;
-    copy_range(&mut source, tmp.as_file_mut(), size - end)
+    copy_range(&source, tmp.as_file_mut(), end..size, sparse, &mut buf)
         .map_err(|e| context("copy the unchanged suffix of", e))?;
     let final_len = size
         .checked_sub(original.len() as u64)
@@ -589,6 +618,33 @@ pub(crate) fn replace_page(
 #[cfg(test)]
 mod replace_tests {
     use super::*;
+    #[test]
+    fn sparse_and_buffered_splices_preserve_unaligned_ranges_and_detect_short_reads() {
+        use std::os::unix::fs::FileExt;
+        let source = tempfile::tempfile().unwrap();
+        source.set_len(65536).unwrap();
+        source.write_all_at(b"before", 4093).unwrap();
+        source.write_all_at(b"after", 49154).unwrap();
+        let mut bytes = vec![0; 65536];
+        read_window(&source, 0, &mut bytes).unwrap();
+        for sparse in [false, true] {
+            for range in [1..65535, 4094..49155, 10000..30000, 49157..65536] {
+                let mut out = tempfile::tempfile().unwrap();
+                out.seek(SeekFrom::Start(7)).unwrap();
+                copy_range(&source, &mut out, range.clone(), sparse, &mut [0; 509]).unwrap();
+                let len = range.end - range.start;
+                assert_eq!(out.stream_position().unwrap(), len + 7);
+                out.set_len(len + 7).unwrap();
+                let mut observed = vec![0; len as usize];
+                read_window(&out, 7, &mut observed).unwrap();
+                assert_eq!(observed, &bytes[range.start as usize..range.end as usize]);
+            }
+            let mut out = tempfile::tempfile().unwrap();
+            let err = copy_range(&source, &mut out, 65535..65537, sparse, &mut [0; 8]).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+        }
+    }
+
     #[test]
     fn identical_mapped_replacement_preserves_backing_and_refuses_stale_owner() {
         use std::os::unix::fs::FileExt;

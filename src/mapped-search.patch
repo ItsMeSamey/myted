@@ -1,0 +1,125 @@
+--- ui.cpp
++++ ui.cpp
+@@ -754,10 +754,12 @@
+         updateUi();
+     }
+-    bool findLarge(const QString &needle, bool /*sensitive*/, bool backwards = false) {
++    void findLarge(const QString &needle, bool /*sensitive*/, bool backwards = false,
++                   std::function<void(bool)> finished = {}) {
++        const auto complete=[finished](bool ok){ if(finished) finished(ok); };
+         auto &d = current();
+         if (!d.largeSize || needle.isEmpty())
+-            return false;
++            return complete(false);
+         if(d.editor->document()->isModified()){
+-            notify("Save or discard page edits before navigating");return false;
++            notify("Save or discard page edits before navigating");return complete(false);
+         }
+         const auto path=d.path;
+@@ -779,45 +781,68 @@
+         auto c = editor->textCursor();
+         auto origin = editor->origin(backwards ? c.selectionStart() : c.selectionEnd());
++
++        struct Search {
++            std::atomic_bool canceled{false};
++            std::atomic_int percent{0};
++            std::unique_ptr<void,decltype(&large_search_hit_free)> hit{nullptr,&large_search_hit_free};
++            QString failure;
++        };
++        auto job=std::make_shared<Search>();
++        auto *watcher=new QFutureWatcher<void>(this);
+         QPointer<QProgressDialog> progress=new QProgressDialog("Searching large file...", "Cancel", 0, 100, this);
+-        const auto retireProgress=qScopeGuard([&progress]{if(progress)delete progress.data();});
+-        progress->setWindowModality(Qt::ApplicationModal);
+-        progress->setMinimumDuration(400);
++        progress->setWindowModality(Qt::NonModal);
++        progress->setAttribute(Qt::WA_ShowWithoutActivating);
+         progress->setAutoClose(false);
+         progress->setAutoReset(false);
+-        struct Progress {QPointer<QProgressDialog> dialog;std::function<bool()> active;};
+-        Progress state{progress,active};
+-        auto callback = [](void *ctx, quint64 done, quint64 total) -> bool {
+-            auto *state=static_cast<Progress*>(ctx);
+-            if(!state->dialog||!state->active())return false;
+-#ifdef MYTED_QA_FIXTURES
+-            if (qEnvironmentVariableIsSet("MYTED_LARGE_SMOKE"))
+-                return true;
+-#endif
+-            state->dialog->setValue(total ? int(100.0 * done / total) : 0);
+-            if(!state->dialog||!state->active())return false;
+-            QApplication::processEvents();
+-            return state->dialog&&state->active()&&!state->dialog->wasCanceled();
+-        };
+-        char *error=nullptr;
+-        std::unique_ptr<void,decltype(&large_search_hit_free)> hit(
+-            large_search_owned(path.toUtf8().constData(),query.constData(),query.size(),origin,
+-                               backwards,callback,&state,&error),&large_search_hit_free);
+-        const auto failure=error?QString::fromUtf8(take(error)):QString();
+-        if(!active()||!progress||progress->wasCanceled())
+-            return false;
+-        if(!hit){notify(failure.isEmpty()?QStringLiteral("No further match"):failure);return false;}
+-        auto page=editor->pageFromSearch(path,hit.get());
+-        if(page.contains("error")){notify(page["error"].toString());return false;}
+-        auto &doc=current();
+-        applyPage(doc,page,0);
+-        const auto range=page["matchRange"].toArray();
+-        const int from=range.size()==2?range[0].toInt(-1):-1,to=range.size()==2?range[1].toInt(-1):-1;
+-        if(from<0||to<from||to>=editor->document()->characterCount()){
+-            notify("Search match does not fit the loaded page");return false;
+-        }
+-        auto cursor=editor->textCursor();
+-        cursor.setPosition(from);cursor.setPosition(to,QTextCursor::KeepAnchor);
+-        editor->setTextCursor(cursor);
+-        return true;
++        progress->setValue(0);
++        const auto cancel=[job]{job->canceled=true;};
++        connect(progress,&QProgressDialog::canceled,watcher,cancel);
++        connect(watcher,&QObject::destroyed,cancel);
++        auto *timer=new QTimer(watcher);
++        connect(timer,&QTimer::timeout,watcher,[active,job,progress,timer]{
++            if(!progress||progress->wasCanceled()||job->canceled||!active()){
++                job->canceled=true;
++                timer->stop();
++                if(progress)progress->hide();
++                return;
++            }
++            progress->setValue(job->percent.load());
++        });
++        timer->start(30);
++        connect(watcher,&QFutureWatcher<void>::finished,this,[=]{
++            timer->stop();
++            watcher->deleteLater();
++            if(progress){progress->hide();progress->deleteLater();}
++            if(!progress||progress->wasCanceled()||job->canceled||!active())return complete(false);
++            if(!job->hit){notify(job->failure.isEmpty()?QStringLiteral("No further match"):job->failure);return complete(false);}
++            auto page=editor->pageFromSearch(path,job->hit.get());
++            if(page.contains("error")){notify(page["error"].toString());return complete(false);}
++            auto &doc=current();
++            applyPage(doc,page,0);
++            const auto range=page["matchRange"].toArray();
++            const int from=range.size()==2?range[0].toInt(-1):-1,to=range.size()==2?range[1].toInt(-1):-1;
++            if(from<0||to<from||to>=editor->document()->characterCount()){
++                notify("Search match does not fit the loaded page");return complete(false);
++            }
++            auto cursor=editor->textCursor();
++            cursor.setPosition(from);cursor.setPosition(to,QTextCursor::KeepAnchor);
++            editor->setTextCursor(cursor);
++            complete(true);
++        });
++        progress->show();
++        // Workers own only immutable request values and the result. The GUI
++        // consumes the hit after finished, with the original ownership checks.
++        watcher->setFuture(QtConcurrent::run([job,path,query,origin,backwards]{
++            if(job->canceled)return;
++            auto callback=[](void *ctx,quint64 done,quint64 total)->bool{
++                auto *state=static_cast<Search*>(ctx);
++                state->percent=total?int(100.0*done/total):0;
++                return !state->canceled;
++            };
++            char *error=nullptr;
++            job->hit.reset(large_search_owned(path.toUtf8().constData(),query.constData(),query.size(),
++                                             origin,backwards,callback,job.get(),&error));
++            if(error)job->failure=QString::fromUtf8(take(error));
++        }));
+     }
+     void findAgain(bool backwards) {

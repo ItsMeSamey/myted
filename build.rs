@@ -92,29 +92,30 @@ fn main() {
     for module in ["QtCore", "QtGui", "QtWidgets", "QtConcurrent"] {
         build.include(format!("{headers}/{module}"));
     }
-    if std::env::var_os("CARGO_FEATURE_QA_FIXTURES").is_some() {
-        // Keep the verified shared source tree immutable. Only the QA
-        // translation unit sees the corrected menu frame/row pixel probes.
-        let patch = "tests/qt-checks.patch";
+    // Apply MyTed's search controller to a private copy of the pinned UI.
+    // Both targets compile the same asynchronous path.
+    let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    let patched = |patch: &str, input: &str, output: &str| {
         println!("cargo:rerun-if-changed={patch}");
-        let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
-        let fixture = out.join("qt_checks.hpp");
         let status = Command::new("patch")
             .args(["--batch", "--forward", "--fuzz=0", "-i", patch, "-o"])
-            .arg(&fixture)
-            .arg(app.join("tests/qt_checks.hpp"))
+            .arg(out.join(output))
+            .arg(app.join(input))
             .status()
-            .expect("patch is required for QA fixtures");
-        assert!(status.success(), "theme-region fixture patch failed");
-        let source = std::fs::read_to_string(app.join("src/ui.cpp")).unwrap();
+            .expect("patch is required for the native editor");
+        assert!(status.success(), "failed to apply {patch}");
+    };
+    patched("src/mapped-search.patch", "src/ui.cpp", "ui.cpp");
+    let ui = out.join("ui.cpp");
+    if std::env::var_os("CARGO_FEATURE_QA_FIXTURES").is_some() {
+        patched("tests/qt-checks.patch", "tests/qt_checks.hpp", "qt_checks.hpp");
+        let source = std::fs::read_to_string(&ui).unwrap();
         let include = r#"#include "../tests/qt_checks.hpp""#;
         assert_eq!(source.matches(include).count(), 1);
-        let qa = out.join("ui.cpp");
-        std::fs::write(&qa, source.replace(include, r#"#include "qt_checks.hpp""#)).unwrap();
-        build.define("MYTED_QA_FIXTURES", None).include(app.join("src")).file(qa);
-    } else {
-        build.file(app.join("src/ui.cpp"));
+        std::fs::write(&ui, source.replace(include, r#"#include "qt_checks.hpp""#)).unwrap();
+        build.define("MYTED_QA_FIXTURES", None);
     }
+    build.include(app.join("src")).file(ui);
     build.compile("myted_ui");
     println!(
         "cargo:rustc-link-search=native={}",

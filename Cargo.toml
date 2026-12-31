@@ -21,7 +21,7 @@ base64 = "0.23.1"
 sha2 = "0.10.9"
 unicode-segmentation = "1.14.0"
 libc = "0.2.192"
-rustix = { version = "1.1.7", features = ["event"] }
+rustix = { version = "1.1.7", features = ["event", "fs"] }
 
 [build-dependencies]
 cc = "1"
