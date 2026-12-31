@@ -237,8 +237,15 @@ struct Revision {
     #[serde(skip)]
     replay: ReplayBudget,
 }
+// Bound the one-step inverse independently of document and graph size.
+const INVERSE_LIMIT: usize = 128;
+
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct History {
+    // Only the newest appended delta can use this. Never serialize removed
+    // text or copy it into a linewise worker snapshot.
+    #[serde(skip)]
+    last_removed: Vec<u16>,
     #[serde(skip)]
     checkpoint: usize,
     #[serde(skip)]
@@ -273,6 +280,7 @@ impl History {
             }
         }
         Some(Self {
+            last_removed: Vec::new(),
             checkpoint:0,changed:Default::default(),
             nodes:if full {self.nodes.clone()} else {vec![]},
             current:self.current,saved:self.saved,text:self.text.clone(),
@@ -363,6 +371,7 @@ impl History {
         }
         for (i, value) in replacements { self.nodes[i].text = value; }
         self.text = text;
+        self.last_removed.clear();
         // The compact cumulative patch schema cannot update an existing
         // node's text/offset. Force the workspace's full atomic checkpoint.
         self.checkpoint = 0;
@@ -385,11 +394,12 @@ impl History {
     }
     #[cfg(test)]
     pub(crate) fn jump_fixture(&mut self, target: i32) -> bool {
-        self.jump(target, vec![], None).is_some()
+        self.jump(target, &[], None).is_some()
     }
     pub(crate) fn new() -> Self {
         Self {
             nodes: vec![],
+            last_removed: Vec::new(),
             checkpoint: 0,
             changed: Default::default(),
             current: -1,
@@ -579,7 +589,13 @@ impl History {
         let payload = (replay.depth != 0).then(|| pack(inserted));
         let lossless = self.retained_lossless &&
             char::decode_utf16(inserted.iter().copied()).all(|c|c.is_ok());
+        self.last_removed.clear();
+        if lossless && replay.depth != 0 && removed != 0 &&
+            removed <= INVERSE_LIMIT && inserted.len() <= INVERSE_LIMIT {
+            self.last_removed.extend_from_slice(&self.text[start..start+removed]);
+        }
         if !apply_edit(&mut self.text, start, removed, inserted.iter().copied()) {
+            self.last_removed.clear();
             return false;
         }
         self.retained_lossless = lossless;
@@ -602,7 +618,7 @@ impl History {
         });
         true
     }
-    fn jump(&mut self, target: i32, cursors: Vec<[i32; 2]>, live_before: Option<&[u16]>) -> Option<EditBounds> {
+    fn jump(&mut self, target: i32, cursors: &[[i32; 2]], live_before: Option<&[u16]>) -> Option<EditBounds> {
         let active = self.nodes.get(self.current as usize)?;
         let i = match target {
             -2 => active.parent,
@@ -615,19 +631,22 @@ impl History {
         let next = self.nodes.get(i as usize)?;
         let parent = next.parent;
         let old_len = self.text.len();
-        // Adjacent redo and insertion-only undo are already fully represented
-        // by the stored delta. No extra inverse history, snapshots or cache.
+        // Adjacent redo and insertion-only undo use the stored delta.
+        // A short deletion or replacement can also undo directly when
+        // its removed units still belong to the newest graph node.
         let direct = if live_before.is_none() && self.retained_lossless {
             if next.parent == self.current && next.offset >= 0 {
                 unpack(&next.text).map(|inserted| Delta {
                     offset: next.offset as usize, removed: next.removed, inserted,
                 })
-            } else if active.parent == i && active.offset >= 0 && active.removed == 0 {
+            } else if active.parent == i && active.offset >= 0 &&
+                (active.removed == 0 || (self.current as usize + 1 == self.nodes.len()
+                    && active.removed == self.last_removed.len())) {
                 unpack(&active.text).and_then(|inserted| {
                     let offset=active.offset as usize;
                     let end=offset.checked_add(inserted.len())?;
                     (self.text.get(offset..end)==Some(inserted.as_slice())).then_some(Delta{
-                        offset,removed:inserted.len(),inserted:Vec::new(),
+                        offset,removed:inserted.len(),inserted:self.last_removed[..active.removed].to_vec(),
                     })
                 })
             } else { None }
@@ -646,11 +665,10 @@ impl History {
         };
         // Pending Qt changes do not belong to the retained revision; their
         // cursor offsets can even exceed its length. Keep its recorded state.
-        if live_before.is_none() && cursors.iter().flatten().all(|&p| p >= 0 && p as usize <= old_len) {
-            self.mark_changed(self.current as usize);
-            self.nodes[self.current as usize].cursors = cursors;
+        if live_before.is_none() {
+            self.sync_cursors(cursors, old_len);
         }
-        if parent >= 0 {
+        if parent >= 0 && self.nodes[parent as usize].preferred != i {
             self.mark_changed(parent as usize);
             self.nodes[parent as usize].preferred = i
         }
@@ -752,14 +770,7 @@ unsafe extern "C" fn history_export(h: &mut History, c: *const [i32; 2], n: usiz
     // while Qt has uncommitted contentsChange notifications.
     if n != 0 && !c.is_null() {
         let cursors = unsafe { std::slice::from_raw_parts(c, n) };
-        let i=h.current as usize;
-        if let Some(node) = h.nodes.get_mut(i)
-            && node.cursors != cursors
-            && cursors.iter().flatten().all(|&p| p >= 0 && p as usize <= h.text.len())
-        {
-            node.cursors = cursors.to_vec();
-            h.mark_changed(i);
-        }
+        h.sync_cursors(cursors, h.text.len());
     }
     super::output(serde_json::to_string(h).unwrap())
 }
@@ -804,7 +815,7 @@ unsafe extern "C" fn history_jump(
         return false;
     }
     let before=if live.is_null(){None}else{Some(unsafe{std::slice::from_raw_parts(live,live_len)})};
-    let cursors = if n == 0 { Vec::new() } else { unsafe { std::slice::from_raw_parts(c,n) }.to_vec() };
+    let cursors = if n == 0 { &[][..] } else { unsafe { std::slice::from_raw_parts(c,n) } };
     let Some(b)=h.jump(i,cursors,before) else{return false};
     *out=HistoryJump{
         data:h.text[b.offset..b.offset+b.inserted].as_ptr(),
@@ -827,14 +838,7 @@ unsafe extern "C" fn history_sync(h: &mut History, c: *const [i32; 2], n: usize)
         return;
     }
     let cursors = unsafe { std::slice::from_raw_parts(c, n) };
-    let i = h.current as usize;
-    if let Some(node) = h.nodes.get_mut(i)
-        && node.cursors != cursors
-        && cursors.iter().flatten().all(|&p| p >= 0 && p as usize <= h.text.len())
-    {
-        node.cursors = cursors.to_vec();
-        h.mark_changed(i);
-    }
+    h.sync_cursors(cursors, h.text.len());
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub(crate) enum PatchTier {
@@ -842,6 +846,19 @@ pub(crate) enum PatchTier {
     Extended,
 }
 impl History {
+    // Borrow the native cursor list until a changed, valid set needs storing.
+    // Undo validates against the outgoing length even after applying the edit.
+    fn sync_cursors(&mut self, cursors: &[[i32; 2]], limit: usize) {
+        let i = self.current as usize;
+        if let Some(node) = self.nodes.get_mut(i)
+            && node.cursors != cursors
+            && cursors.iter().flatten().all(|&p| p >= 0 && p as usize <= limit)
+        {
+            node.cursors = cursors.to_vec();
+            self.mark_changed(i);
+        }
+    }
+
     fn mark_changed(&mut self, i: usize) {
         // Appended revisions are serialized in full by every cumulative patch.
         // Only modifications to nodes in the base need individual updates.
@@ -917,7 +934,7 @@ mod branch_tests {
         let root: Vec<_> = "a😀b".encode_utf16().collect();
         assert!(h.record(&root,-1,0,root.len(),String::new(),vec![[1,3]]));
         assert!(h.record(&[88],3,0,root.len()+1,String::new(),vec![[4,4]]));
-        assert!(h.jump(-2,vec![[4,4]],None).is_some());
+        assert!(h.jump(-2,&[[4,4]],None).is_some());
         assert!(h.record(&[89],0,0,root.len()+1,String::new(),vec![[1,1]]));
         h.checkpoint();
         let old = h.clone();
@@ -943,9 +960,9 @@ mod branch_tests {
             }).collect::<Vec<_>>());
             assert_eq!(a.offset,if b.offset<0 {b.offset} else {b.offset+prefix.len() as i32});
         }
-        assert!(h.jump(-2,vec![],None).is_some());
+        assert!(h.jump(-2,&[],None).is_some());
         assert_eq!(h.text,[&prefix[..],&root[..],&suffix[..]].concat());
-        assert!(h.jump(-3,vec![],None).is_some());
+        assert!(h.jump(-3,&[],None).is_some());
         assert_eq!(h.text,[&prefix[..],&old.text[..],&suffix[..]].concat());
         let loaded=History::validated(&serde_json::to_string(&h).unwrap()).unwrap();
         assert_eq!(loaded.text,h.text);
@@ -999,9 +1016,9 @@ mod branch_tests {
             assert_eq!(h.graph_state(), (1, 0, 0));
             let at=h.text.len();
             assert!(h.record_fixture(&[66], at as i32, 0, at+1));
-            h.jump(-2, vec![], None).unwrap();
+            h.jump(-2, &[], None).unwrap();
             assert_eq!(h.text, old.reconstruct(0).unwrap());
-            h.jump(-3, vec![], None).unwrap();
+            h.jump(-3, &[], None).unwrap();
             assert_eq!(h.reconstruct(1).unwrap(), h.text);
         }
     }
@@ -1161,12 +1178,52 @@ mod branch_tests {
             assert_eq!(&h.reconstruct(i).unwrap(), v);
             assert_eq!(&sequential(&h,i).unwrap(), v);
         }
-        h.jump(4, vec![], None).unwrap();
+        h.jump(4, &[], None).unwrap();
         assert!(h.record(&[65], -1, 0, 1, String::new(), vec![]));
-        h.jump(-2, vec![], None).unwrap();
-        h.jump(-3, vec![], None).unwrap();
+        h.jump(-2, &[], None).unwrap();
+        h.jump(-3, &[], None).unwrap();
         assert_eq!(h.text, [65]);
     }
+    #[test]
+    fn short_inverse_is_bounded_transient_and_branch_local() {
+        let root: Vec<_> = "a😀\n日".repeat(1024).encode_utf16().collect();
+        let mut h = History::new();
+        assert!(h.record_fixture(&root, -1, 0, root.len()));
+        assert!(h.record_fixture(&[90], 1, 3, root.len()-2));
+        let first = h.current;
+        assert_eq!(h.last_removed, root[1..4]);
+        let mut reframed = h.clone();
+        reframed.reframe(&[65], &[66], usize::MAX, usize::MAX).unwrap();
+        assert!(reframed.last_removed.is_empty());
+        assert!(reframed.jump_fixture(-2));
+        assert_eq!(reframed.text, [&[65][..], root.as_slice(), &[66]].concat());
+        let saved = serde_json::to_string(&h).unwrap();
+        let restored = History::validated(&saved).unwrap();
+        assert!(restored.last_removed.is_empty());
+        assert_eq!(serde_json::to_string(&restored).unwrap(), saved);
+        assert!(h.linewise_snapshot(true, usize::MAX).unwrap().last_removed.is_empty());
+        h.checkpoint();
+        for _ in 0..3 {
+            let ptr = h.text.as_ptr();
+            assert!(h.jump_fixture(-2));
+            assert_eq!(h.text, root);
+            assert_eq!(h.text.as_ptr(), ptr);
+            assert!(h.jump_fixture(-3));
+            assert_eq!(h.text, restored.text);
+            assert!(h.changed.is_empty());
+        }
+        assert!(h.jump_fixture(-2));
+        assert!(h.record_fixture(&[], 3, 3, root.len()-3));
+        assert_eq!(h.last_removed, root[3..6]);
+        assert!(h.jump_fixture(first));
+        assert!(h.jump_fixture(-2));
+        assert_eq!(h.text, root);
+        assert!(h.record_fixture(&[], 0, 130, root.len()-130));
+        assert!(h.last_removed.is_empty());
+        assert!(h.jump_fixture(-2));
+        assert_eq!(h.text, root);
+    }
+
     #[test]
     fn history_jump_splices_match_reconstruction() {
         fn check(h: &mut History, target: i32, live: Option<&[u16]>) {
@@ -1175,7 +1232,7 @@ mod branch_tests {
             let mut ui=live.unwrap_or(&h.text).to_vec();
             let oracle=h.reconstruct(resolved as usize).unwrap();
             let old=h.current;
-            let bounds=h.jump(target,vec![[0,0]],live).unwrap();
+            let bounds=h.jump(target,&[[0,0]],live).unwrap();
             assert_eq!(h.current,resolved);
             assert_eq!(h.nodes[old as usize].cursors,[[0,0]]);
             assert_eq!(h.text,oracle);
@@ -1196,7 +1253,7 @@ mod branch_tests {
         for _ in 0..130 {check(&mut h,-2,None);}
         for _ in 0..130 {check(&mut h,-3,None);}
         check(&mut h,4,None);
-        // Replacement and deletion require full reconstruction on undo.
+        // Replacement and deletion also restore the exact parent text.
         assert!(h.record(&[b'Q' as u16],0,3,h.text.len()-2,String::new(),vec![[0,0]]));
         let branch=h.current;
         check(&mut h,-2,None);check(&mut h,-3,None);
@@ -1208,7 +1265,7 @@ mod branch_tests {
         check(&mut h,-2,Some(&live));
         let kept=h.nodes[h.current as usize].cursors.clone();
         let previous=h.current;
-        h.jump(branch,vec![[i32::MAX,i32::MAX]],Some(&live)).unwrap();
+        h.jump(branch,&[[i32::MAX,i32::MAX]],Some(&live)).unwrap();
         assert_eq!(h.nodes[previous as usize].cursors,kept);
         let mut h=History::validated(&serde_json::to_string(&h).unwrap()).unwrap();
         check(&mut h,100,None);
@@ -1218,7 +1275,7 @@ mod branch_tests {
         assert!(bad.record(&[65],1,0,2,String::new(),vec![[0,0]]));
         assert!(!bad.retained_lossless);
         // The fallback splice replaces the invalid standalone surrogate.
-        let b=bad.jump(-2,vec![[0,0]],None).unwrap();
+        let b=bad.jump(-2,&[[0,0]],None).unwrap();
         assert_eq!(bad.text,[0xfffd]);assert_eq!(b.offset,0);
         check(&mut bad,-3,None);
     }
@@ -1238,7 +1295,7 @@ mod branch_tests {
         assert_eq!((out.offset,out.removed,out.inserted),(1,1,0));
         assert_eq!(h.text,[65]);
         let old=h.nodes[0].cursors.clone();
-        h.jump(-3,vec![[i32::MAX,i32::MAX]],None).unwrap();
+        h.jump(-3,&[[i32::MAX,i32::MAX]],None).unwrap();
         assert_eq!(h.nodes[0].cursors,old);
         assert!(History::validated(&serde_json::to_string(&h).unwrap()).is_some());
     }
@@ -1269,7 +1326,7 @@ mod branch_tests {
         assert_eq!(snapshots(&h),2);
         assert_eq!(h.nodes[256].offset,-1);
         let far=h.reconstruct(255).unwrap();
-        h.jump(64,vec![],None).unwrap();
+        h.jump(64,&[],None).unwrap();
         assert!(h.record(&[67],h.text.len() as i32,0,h.text.len()+1,String::new(),vec![]));
         assert_eq!(h.nodes[h.current as usize].replay.depth,65);
         assert_eq!(h.nodes[h.current as usize].replay.groups,1);

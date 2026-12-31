@@ -77,3 +77,30 @@
 +            if(pixels.pixelColor(2,12).rgba()!=selectedBg.rgba()||pixels.pixelColor(12,12).rgba()!=selectedFg.rgba())return fail("menu color-group selected contrast");
          }
          // Real native menu layout: later shortcut cannot consume the
+@@ -3888,0 +3921,26 @@
++        // Exercise native Delete and replacement, with a reversed selection crossing LF.
++        const int pos=65*(text.size()/130)-2;
++        for(bool erase : {true,false}){
++            QTextCursor c(editor.document());
++            c.setPosition(pos+5);c.setPosition(pos,QTextCursor::KeepAnchor);
++            editor.setTextCursor(c);editor.view();
++            const QString value=erase?QString():QStringLiteral("Z");
++            QKeyEvent key(QEvent::KeyPress,erase?Qt::Key_Delete:Qt::Key_Z,Qt::NoModifier,value);
++            QApplication::sendEvent(&editor,&key);
++            const auto after=QString(text).replace(pos,5,value);
++            auto matches=[&](const QString &s,int a,int b){
++                return editor.toPlainText()==s && editor.document()->toPlainText()==s &&
++                    editor.textCursor().anchor()==a && editor.textCursor().position()==b;
++            };
++            if(!matches(after,pos+value.size(),pos+value.size()))return false;
++            QList<qint64> times;
++            for(int i=0;i<5;++i){
++                QElapsedTimer timer;timer.start();editor.undo();times.append(timer.nsecsElapsed()/1000);
++                if(!matches(text,pos+5,pos))return false;
++                editor.redo();
++                if(!matches(after,pos+value.size(),pos+value.size()))return false;
++            }
++            editor.undo();
++            std::sort(times.begin(),times.end());
++            fprintf(stderr,"undo %s %dMi UTF16 median %lld us\n",erase?"delete":"replace",m,(long long)times[2]);
++        }

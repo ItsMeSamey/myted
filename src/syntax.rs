@@ -623,18 +623,7 @@ fn lexical_spans(
     if let Some(old) = old.filter(|old| old.text == text) {
         return Some(old.spans.clone());
     }
-    let (prefix, suffix) = old.map_or((0, 0), |old| {
-        let a = old.text.as_bytes();
-        let b = text.as_bytes();
-        let prefix = a.iter().zip(b).take_while(|(x, y)| x == y).count();
-        let suffix = a[prefix..]
-            .iter()
-            .rev()
-            .zip(b[prefix..].iter().rev())
-            .take_while(|(x, y)| x == y)
-            .count();
-        (prefix, suffix)
-    });
+    let (prefix, suffix) = old.map_or((0, 0), |old| parse_edit::common_edges(&old.text, text));
     let mut spans = Vec::new();
     let mut checkpoints = Vec::new();
     let mut byte = 0;
@@ -643,7 +632,9 @@ fn lexical_spans(
     let mut highlighter = HighlightLines::new(syntax, theme);
     let cacheable = text.len() <= LEX_TEXT_LIMIT;
     let stride = if cacheable {
-        text.lines().count().div_ceil(LEX_CHECKPOINTS).max(32)
+        let lines = memchr::memchr_iter(b'\n', text.as_bytes()).count()
+            + usize::from(!text.is_empty() && !text.ends_with('\n'));
+        lines.div_ceil(LEX_CHECKPOINTS).max(32)
     } else {
         usize::MAX
     };
@@ -808,21 +799,7 @@ impl ParseCache {
         if let Some(tree) = old_tree.as_mut() {
             let old = self.text.as_bytes();
             let new = text.as_bytes();
-            let mut start = old.iter().zip(new).take_while(|(a, b)| a == b).count();
-            while !self.text.is_char_boundary(start) || !text.is_char_boundary(start) {
-                start -= 1;
-            }
-            let mut suffix = old[start..]
-                .iter()
-                .rev()
-                .zip(new[start..].iter().rev())
-                .take_while(|(a, b)| a == b)
-                .count();
-            while !self.text.is_char_boundary(old.len() - suffix)
-                || !text.is_char_boundary(new.len() - suffix)
-            {
-                suffix -= 1;
-            }
+            let (start, suffix) = parse_edit::common_edges(&self.text, text);
             let old_end = old.len() - suffix;
             let new_end = new.len() - suffix;
             let [start_position, old_end_position, new_end_position] =
