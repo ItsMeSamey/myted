@@ -10,7 +10,7 @@ url='https://github.com/ItsMeSamey/myted'
 license=('MIT AND Apache-2.0')
 options=('!debug' '!lto')
 depends=('qt6-base>=6.9' 'glibc' 'libgcc' 'libstdc++' 'pcre2' 'zlib')
-makedepends=('rust' 'gcc' 'pkgconf')
+makedepends=('rust' 'gcc' 'pkgconf' 'patch')
 if [[ "${MY_LOCAL_PACKAGE:-0}" == 1 && -n "${MY_LOCAL_NOTICE_DIR:-}" ]]; then
   makedepends+=('python')
 fi
@@ -126,6 +126,7 @@ dest.write_bytes(data)
     QT_QPA_PLATFORM=offscreen XDG_STATE_HOME="$state" MYTED_PAGED_SHIFT_WHEEL_SMOKE=1 "$qa"
     QT_QPA_PLATFORM=offscreen XDG_STATE_HOME="$state" MYTED_MULTICURSOR_PROJECTION_SMOKE=1 "$qa"
     QT_QPA_PLATFORM=offscreen XDG_STATE_HOME="$state" MYTED_LAUNCHER_ASSET_SMOKE="$ui/native/applications/myted/resources/myted.svg" "$qa"
+    QT_QPA_PLATFORM=offscreen QT_STYLE_OVERRIDE=Fusion XDG_STATE_HOME="$state" MYTED_THEME_REGIONS_SMOKE=1 "$qa" || return 1
     QT_QPA_PLATFORM=offscreen QT_STYLE_OVERRIDE=breeze XDG_STATE_HOME="$state" MYTED_THEME_VISIBILITY_SMOKE=1 "$qa"
     QT_QPA_PLATFORM=offscreen QT_STYLE_OVERRIDE=breeze XDG_STATE_HOME="$state" MYTED_MENU_NAVIGATION_SMOKE=1 "$qa"
     QT_QPA_PLATFORM=offscreen XDG_STATE_HOME="$state" MYTED_SECONDARY_DIALOG_SMOKE=1 "$qa"

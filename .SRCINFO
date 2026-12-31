@@ -8,12 +8,14 @@ pkgbase = itsmesamey.myted
 	makedepends = rust
 	makedepends = gcc
 	makedepends = pkgconf
+	makedepends = patch
 	makedepends = python
 	depends = qt6-base>=6.9
 	depends = glibc
 	depends = libgcc
 	depends = libstdc++
 	depends = pcre2
+	depends = zlib
 	optdepends = curl: download optional syntax grammars
 	optdepends = tar: extract optional syntax grammars
 	optdepends = gcc: compile optional Tree-sitter grammars

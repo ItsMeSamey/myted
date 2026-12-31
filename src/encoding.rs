@@ -227,7 +227,27 @@ pub fn encode_utf16(text: &[u16], encoding: &str, newline: &str) -> Vec<u8> {
 
 // Paged searches only need an encoded byte position, not a byte buffer.
 pub fn utf8_len_utf16(text: &[u16], newline: &str) -> usize {
-    encoded_len(text, Target::Utf8, newline == "CRLF")
+    // Count isolated surrogates as U+FFFD (three bytes). A valid pair
+    // contributes four bytes instead of six. Adjacent pairs never overlap,
+    // so the loop also handles prefixes ending halfway through a scalar.
+    let crlf = newline == "CRLF";
+    let width = |unit: u16| {
+        1 + u32::from(unit >= 0x80) + u32::from(unit >= 0x800)
+            + u32::from(crlf && unit == 10)
+    };
+    let Some(&first) = text.first() else { return 0; };
+    let mut bytes = width(first) as usize;
+    // Bound each partial sum so vector lanes need only 32 bits.
+    for start in (1..text.len()).step_by(16384) {
+        let end = (start + 16384).min(text.len());
+        let previous = &text[start - 1..end - 1];
+        let current = &text[start..end];
+        bytes += previous.iter().zip(current).map(|(&prev, &unit)| {
+            let pair = (prev & 0xfc00 == 0xd800) & (unit & 0xfc00 == 0xdc00);
+            width(unit) - 2 * u32::from(pair)
+        }).sum::<u32>() as usize;
+    }
+    bytes
 }
 #[cfg(test)]
 mod tests {
@@ -256,6 +276,20 @@ mod tests {
             };
             assert_eq!(page_style(&bytes), expected, "{text:?}");
             assert_eq!(decode(&bytes).unwrap().newline, expected.map_or("Mixed", |v| v.0));
+        }
+    }
+
+    #[test]
+    fn mapped_byte_offsets_across_counting_chunks() {
+        for at in [16_383, 16_384, 16_385, 32_768] {
+            let mut text = vec![65; at];
+            text.extend([0xd83d, 0xde00, 10, 0xd800, 0xd800, 0xdc00, 0xdc00, 0x80, 0x800]);
+            for end in at..=text.len() {
+                for style in ["LF", "CR", "CRLF"] {
+                    let expected = encode(&String::from_utf16_lossy(&text[..end]), "UTF-8", style);
+                    assert_eq!(utf8_len_utf16(&text[..end], style), expected.len());
+                }
+            }
         }
     }
 

@@ -20,9 +20,9 @@ impl<W: Write> Write for BoundedWriter<W> {
     }
 }
 
-// Only a previously successful, synced patch may be treated as a
+// Only a previously successful, synced session file may be treated as a
 // durable no-op. Keep a small receipt, not another copy of recovery text.
-// Atime is deliberately excluded: reading our patch may update it.
+// Atime is deliberately excluded: reading the file may update it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct PatchStamp {
     dev: u64,
@@ -78,7 +78,7 @@ impl<R: BufRead> Write for PatchCompare<R> {
 // Compare the actual current private regular file on one descriptor.
 // Any uncertainty (including replacement, different permissions, extra
 // bytes or a tighter budget) takes the usual atomic write path instead.
-fn identical_patch(path: &Path, root: &Value, limit: Option<u64>, stamp: PatchStamp) -> Option<u64> {
+fn identical_file(path: &Path, root: &Value, limit: Option<u64>, stamp: PatchStamp) -> Option<u64> {
     if limit.is_some_and(|n| stamp.size > n)
         || PatchStamp::from_meta(&fs::symlink_metadata(path).ok()?) != Some(stamp) {
         return None;
@@ -104,6 +104,7 @@ pub(crate) struct PatchWrite {
 
 // Stream directly to a private file in the same directory. There is no
 // second session-sized JSON string in memory during a checkpoint.
+#[cfg(test)]
 fn save_at(path: &Path, root: &Value, limit: Option<u64>) -> io::Result<u64> {
     save_at_file(path, root, limit).map(|(bytes, _)| bytes)
 }
@@ -154,6 +155,7 @@ fn load_at(path: &Path) -> io::Result<Option<Value>> {
 pub struct Session {
     pub(crate) generation: String,
     pub archived: Vec<Value>,
+    pub(crate) base_stamp: Option<PatchStamp>,
     pub(crate) patch_stamp: Option<PatchStamp>,
 }
 fn replay(root: &mut Value, patch: Value) -> Option<()> {
@@ -194,6 +196,7 @@ fn replay(root: &mut Value, patch: Value) -> Option<()> {
 }
 impl Session {
     pub fn load(&mut self, path: &Path) -> io::Result<Value> {
+        self.base_stamp = None;
         self.patch_stamp = None;
         let Some(mut root) = load_at(path)? else {
             return Ok(json!({}));
@@ -240,6 +243,7 @@ impl Session {
         Ok(root)
     }
     pub(crate) fn save_patch(&mut self,path:&Path,mut root:Value,limit:Option<u64>)->io::Result<PatchWrite> {
+        self.base_stamp = None;
         if self.generation.is_empty() || !path.is_file() {
             self.patch_stamp = None;
             return Err(io::ErrorKind::NotFound.into());
@@ -247,7 +251,7 @@ impl Session {
         root["generation"]=json!(self.generation);
         let patch = path.with_extension("patch");
         if let Some(stamp) = self.patch_stamp
-            && let Some(bytes) = identical_patch(&patch, &root, limit, stamp) {
+            && let Some(bytes) = identical_file(&patch, &root, limit, stamp) {
             return Ok(PatchWrite { bytes, written: 0 });
         }
         // A failed atomic write may have changed the pathname before the
@@ -262,27 +266,81 @@ impl Session {
             return self.save_patch(path,root,None).map(|r| r.bytes);
         }
         self.patch_stamp = None;
+        root["archived"] = Value::Array(std::mem::take(&mut self.archived));
+        let result = self.save_base(path, &mut root);
+        if let Value::Array(items) = root["archived"].take() {
+            self.archived = items
+        }
+        result
+    }
+
+    fn save_base(&mut self, path: &Path, root: &mut Value) -> io::Result<u64> {
+        let patch = path.with_extension("patch");
+        let no_patch = || matches!(fs::symlink_metadata(&patch),
+            Err(e) if e.kind() == io::ErrorKind::NotFound);
+        // Reuse a generation only for a byte-identical durable checkpoint
+        // with no intervening patch. A fresh generation otherwise prevents
+        // stale recovery edits from being replayed after a crash.
+        if let Some(stamp) = self.base_stamp.take()
+            && no_patch()
+        {
+            root["generation"] = json!(self.generation);
+            if let Some(bytes) = identical_file(path, root, None, stamp)
+                && no_patch()
+            {
+                self.base_stamp = Some(stamp);
+                return Ok(bytes);
+            }
+        }
         let generation = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos()
             .to_string();
         root["generation"] = json!(generation);
-        root["archived"] = Value::Array(std::mem::take(&mut self.archived));
-        let result = save_at(path, &root,None);
-        if let Value::Array(items) = root["archived"].take() {
-            self.archived = items
-        }
-        let bytes=result?;
+        let (bytes, file) = save_at_file(path, root, None)?;
+        self.base_stamp = PatchStamp::capture(path, &file);
         self.generation = generation;
         // A crash before unlink is harmless because replay checks the generation.
-        let _ = fs::remove_file(path.with_extension("patch"));
+        let _ = fs::remove_file(patch);
         Ok(bytes)
     }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn unchanged_checkpoint_requires_durable_base_and_absent_patch() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.json");
+        let mut session = Session::default();
+        let root = json!({"active":0,"documents":[]});
+        session.archived.push(json!({"text":"😀".repeat(65536)}));
+        let size = session.save(&path, root.clone(), false).unwrap();
+        let stamp = session.base_stamp.unwrap();
+        for _ in 0..2 {
+            assert_eq!(session.save(&path, root.clone(), false).unwrap(), size);
+            assert_eq!(PatchStamp::from_meta(&fs::metadata(&path).unwrap()), Some(stamp));
+            assert_eq!(session.archived.len(), 1);
+        }
+        // A matching generation alone cannot prove that the base is current.
+        let patch = path.with_extension("patch");
+        fs::write(&patch, b"external").unwrap();
+        session.save(&path, root.clone(), false).unwrap();
+        assert_ne!(session.base_stamp.unwrap().ino, stamp.ino);
+        assert!(!patch.exists());
+        let generation = session.generation.clone();
+        session.save(&path, root.clone(), true).unwrap();
+        session.save(&path, root.clone(), false).unwrap();
+        assert_ne!(session.generation, generation);
+        assert!(!patch.exists());
+        fs::write(&path, b"bad").unwrap();
+        session.save(&path, root.clone(), false).unwrap();
+        assert_eq!(load_at(&path).unwrap().unwrap()["active"], 0);
+        session.archived.clear();
+        assert!(session.save(&path, root, false).unwrap() < size);
+    }
+
     #[test]
     fn corrupt_recovery() {
         let dir = std::env::temp_dir().join(format!("myted-corrupt-test-{}", std::process::id()));

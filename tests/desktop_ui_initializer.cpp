@@ -1,4 +1,5 @@
 #include <smallthingz/desktop_ui.hpp>
+#include <QAccessible>
 #include <QScreen>
 #include <QStyleFactory>
 #include <QTemporaryDir>
@@ -58,6 +59,15 @@ int main(int argc,char** argv) {
         action->setShortcut(QKeySequence("Ctrl+Shift+Alt+K"));
         action->setShortcutVisibleInContextMenu(true);
         menu.ensurePolished();
+        auto *popup=QAccessible::queryAccessibleInterface(&menu);
+        CHECK(popup && popup->role()==QAccessible::PopupMenu && popup->childCount()==2);
+        auto *entry=popup->child(1);
+        CHECK(entry && entry->role()==QAccessible::MenuItem);
+        CHECK(entry->text(QAccessible::Name)==action->text());
+        CHECK(!entry->state().disabled);
+        action->setEnabled(false);
+        CHECK(entry->state().disabled);
+        action->setEnabled(true);
         menu.resize(menu.sizeHint());
         const auto row=menu.actionGeometry(action);
         const auto keys=action->shortcut().toString(QKeySequence::NativeText);

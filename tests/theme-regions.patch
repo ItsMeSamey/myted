@@ -1,0 +1,62 @@
+--- qt_checks.hpp
++++ qt_checks.hpp
+@@ -1538,9 +1538,16 @@
+             {QPainter p(&pixels);menu.style()->drawPrimitive(QStyle::PE_PanelMenu,&item,&p,&menu);}
+             if(pixels.pixelColor(1,1).rgba()!=popup.rgba()||pixels.pixelColor(0,0).rgba()==popup.rgba())return fail("menu panel tint/frame");
++            // The first column belongs to the panel. Clear an interior
++            // sample so an unpainted row cannot pass on the panel fill.
++            const auto frame=pixels.pixelColor(0,12).rgba();
++            if(frame==popup.rgba())return fail("missing side frame");
++            pixels.setPixelColor(2,12,Qt::transparent);
+             {QPainter p(&pixels);menu.style()->drawControl(QStyle::CE_MenuItem,&item,&p,&menu);}
+-            if(pixels.pixelColor(0,0).rgba()!=popup.rgba())return fail("menu row tint");
++            if(pixels.pixelColor(0,12).rgba()!=frame)return fail("normal row overpainted frame");
++            if(pixels.pixelColor(2,12).rgba()!=popup.rgba())return fail("menu row tint");
+             item.state|=QStyle::State_Selected;
+             {QPainter p(&pixels);menu.style()->drawControl(QStyle::CE_MenuItem,&item,&p,&menu);}
+-            if(pixels.pixelColor(0,0).rgba()!=smallthingz::ChromePalette::mix(popup,native.color(QPalette::Highlight),.32).rgba())return fail("subtle square selection");
++            if(pixels.pixelColor(0,12).rgba()!=frame)return fail("selected row overpainted frame");
++            if(pixels.pixelColor(2,12).rgba()!=smallthingz::ChromePalette::mix(popup,native.color(QPalette::Highlight),.32).rgba())return fail("subtle square selection");
+         }
+         // Distinguish the effective menu color groups; a solid checked
+@@ -1565,4 +1572,7 @@
+         item.menuItemType=QStyleOptionMenuItem::Normal;
+         item.menuHasCheckableItems=true;item.checkType=QStyleOptionMenuItem::Exclusive;item.checked=true;
++        // With a real menu its palette controls the surface, even for a
++        // disabled action. Without a widget Qt supplies the group directly.
++        for(bool widget:{true,false})
+         for(auto group:{QPalette::Active,QPalette::Inactive,QPalette::Disabled}){
+             const bool enabled=group!=QPalette::Disabled;
+@@ -1571,17 +1581,23 @@
+             item.palette.setCurrentColorGroup(enabled?group:QPalette::Active);
+             item.state=enabled?QStyle::State_Enabled:QStyle::State_None;
+-            const auto surface=smallthingz::ChromePalette::color(grouped,group,smallthingz::ChromePalette::Region::Chrome);
+-            const auto foreground=grouped.color(group,QPalette::WindowText);
+-            const auto outline=smallthingz::ChromePalette::mix(surface,foreground,.13);
++            auto *owner=widget?&menu:nullptr;
++            const auto popupGroup=widget?menu.palette().currentColorGroup():item.palette.currentColorGroup();
++            const auto inkGroup=enabled?popupGroup:QPalette::Disabled;
++            const auto surface=smallthingz::ChromePalette::color(grouped,popupGroup,smallthingz::ChromePalette::Region::Chrome);
++            const auto foreground=grouped.color(inkGroup,QPalette::WindowText);
++            const auto outline=smallthingz::ChromePalette::mix(surface,grouped.color(popupGroup,QPalette::WindowText),.13);
+             QImage pixels(item.rect.size(),QImage::Format_ARGB32);pixels.fill(Qt::transparent);
+-            {QPainter p(&pixels);menu.style()->drawPrimitive(QStyle::PE_PanelMenu,&item,&p,&menu);}
++            {QPainter p(&pixels);menu.style()->drawPrimitive(QStyle::PE_PanelMenu,&item,&p,owner);}
+             if(pixels.pixelColor(1,1).rgba()!=surface.rgba()||pixels.pixelColor(0,0).rgba()!=outline.rgba())return fail("menu color-group panel/frame");
+-            {QPainter p(&pixels);menu.style()->drawControl(QStyle::CE_MenuItem,&item,&p,&menu);}
+-            if(pixels.pixelColor(0,0).rgba()!=surface.rgba()||pixels.pixelColor(12,12).rgba()!=foreground.rgba())return fail("menu color-group row foreground/surface");
++            pixels.setPixelColor(2,12,Qt::transparent);
++            {QPainter p(&pixels);menu.style()->drawControl(QStyle::CE_MenuItem,&item,&p,owner);}
++            if(widget&&pixels.pixelColor(0,12).rgba()!=outline.rgba())return fail("color-group frame overpainted");
++            if(pixels.pixelColor(2,12).rgba()!=surface.rgba()||pixels.pixelColor(12,12).rgba()!=foreground.rgba())return fail("menu color-group row foreground/surface");
+             item.state|=QStyle::State_Selected;
+-            {QPainter p(&pixels);menu.style()->drawControl(QStyle::CE_MenuItem,&item,&p,&menu);}
+-            const auto selectedBg=enabled?smallthingz::ChromePalette::mix(surface,grouped.color(group,QPalette::Highlight),.32):surface;
++            {QPainter p(&pixels);menu.style()->drawControl(QStyle::CE_MenuItem,&item,&p,owner);}
++            const auto selectedBg=enabled?smallthingz::ChromePalette::mix(surface,grouped.color(inkGroup,QPalette::Highlight),.32):surface;
+             const auto selectedFg=foreground;
+-            if(pixels.pixelColor(0,0).rgba()!=selectedBg.rgba()||pixels.pixelColor(12,12).rgba()!=selectedFg.rgba())return fail("menu color-group selected contrast");
++            if(widget&&pixels.pixelColor(0,12).rgba()!=outline.rgba())return fail("color-group frame overpainted");
++            if(pixels.pixelColor(2,12).rgba()!=selectedBg.rgba()||pixels.pixelColor(12,12).rgba()!=selectedFg.rgba())return fail("menu color-group selected contrast");
+         }
+         // Real native menu layout: later shortcut cannot consume the

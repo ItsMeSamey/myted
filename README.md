@@ -38,7 +38,7 @@ and the matching PKGBUILD metadata together when changing a pin; regenerate
 
 On Arch Linux, build and install from this checkout with `makepkg -si`. The package declares runtime, build and optional grammar dependencies separately.
 
-You need Rust with Cargo (edition 2024), a C++17 compiler, Qt 6 development tools including `qmake6` and `rcc`, PCRE2 and pkg-config. Use Qt 6.9 or later for emoji font fallback.
+You need Rust with Cargo (edition 2024), a C++17 compiler, Qt 6 development tools including `qmake6` and `rcc`, PCRE2, zlib and pkg-config. Use Qt 6.9 or later for emoji font fallback.
 
 ```sh
 git clone https://github.com/ItsMeSamey/myted.git
@@ -107,6 +107,24 @@ Closing a modified tab, including an untitled or named scratch buffer, prompts y
 Files over 32 MiB open in 256 KiB windows. MyTed maps only the requested region, falls back to positional reads when mapping is unavailable and streams whole-file searches in bounded chunks. Use Ctrl+PgUp and Ctrl+PgDown to navigate, Ctrl+Shift+G to jump to a byte offset and Ctrl+Shift+E to edit a valid UTF-8 page. Save before leaving an edited page.
 
 ## Development
+
+The QA build uses GNU `patch` to apply `tests/theme-regions.patch` to a
+build-directory copy of the pinned widget fixture. The native style reserves
+the outer column for the menu frame. The fixture checks the frame separately
+from row fills and checkmark colors. The verified UI cache and production
+sources remain unchanged.
+
+The real-grammar parity tests need an isolated grammar directory. To prepare
+it once with network access, run these commands from the repository root.
+
+```sh
+export XDG_DATA_HOME="$PWD/.tmp/grammar-data"
+cargo build --locked --bin myted
+target/debug/myted grammars all
+export MYTED_TEST_GRAMMARS=1
+```
+
+Keep those environment settings for the test run.
 
 ```sh
 cargo build --locked

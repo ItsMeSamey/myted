@@ -910,9 +910,9 @@ pub fn highlight_batch(
         let mut spans = Vec::new();
         let mut pos = 0;
         let colors = if dark {
-            ["#91b9df", "#a6da95", "#e5b987", "#c6a0f6"]
+            [0x91b9df, 0xa6da95, 0xe5b987, 0xc6a0f6]
         } else {
-            ["#2459a6", "#39733a", "#985b20", "#7746a8"]
+            [0x2459a6, 0x39733a, 0x985b20, 0x7746a8]
         };
         let mut quoted = false;
         let mut col = 0;
@@ -925,7 +925,6 @@ pub fn highlight_batch(
             if cancelled() {
                 return None;
             }
-            let len = line.encode_utf16().count();
             if name == "CSV" {
                 if !quoted {
                     col = 0;
@@ -941,20 +940,24 @@ pub fn highlight_batch(
                         quoted = !quoted;
                     }
                     if c == sep && !quoted {
-                        spans.push(SyntaxSpan::new(pos + start, off - start, colors[col % 4]));
+                        spans.push(SyntaxSpan::rgb(pos + start, off - start, colors[col % 4]));
                         col += 1;
                         start = off + 1;
                     }
                     off += c.len_utf16();
                 }
                 if off > start {
-                    spans.push(SyntaxSpan::new(pos + start, off - start, colors[col % 4]));
+                    spans.push(SyntaxSpan::rgb(pos + start, off - start, colors[col % 4]));
                 }
+                // The field scan already counted every UTF-16 unit,
+                // including the newline and any quoted line continuation.
+                pos += off;
             } else {
+                let len = line.encode_utf16().count();
                 let trimmed = line.trim_start();
                 let color = if name == "Log" {
                     if trimmed.contains("ERROR") || trimmed.contains("FATAL") {
-                        if dark { "#ed8796" } else { "#a02020" }
+                        if dark { 0xed8796 } else { 0xa02020 }
                     } else if trimmed.contains("WARN") {
                         colors[2]
                     } else {
@@ -966,31 +969,30 @@ pub fn highlight_batch(
                     } else if trimmed.trim().chars().all(|c| c.is_ascii_digit()) {
                         colors[0]
                     } else {
-                        ""
+                        pos += len;
+                        continue;
                     }
                 } else if trimmed.starts_with('#') || trimmed.starts_with(';') {
-                    if dark { "#858b98" } else { "#777777" }
+                    if dark { 0x858b98 } else { 0x777777 }
                 } else if trimmed.starts_with('[') {
                     colors[3]
                 } else {
                     colors[0]
                 };
-                if !color.is_empty() {
-                    let n = if name == "INI" && line.contains('=') {
-                        line.split_once('=').unwrap().0.encode_utf16().count()
-                    } else if name == "Dockerfile" {
-                        line.split_whitespace()
-                            .next()
-                            .unwrap_or("")
-                            .encode_utf16()
-                            .count()
-                    } else {
-                        len
-                    };
-                    spans.push(SyntaxSpan::new(pos, n, color));
-                }
+                let n = if name == "INI" && line.contains('=') {
+                    line.split_once('=').unwrap().0.encode_utf16().count()
+                } else if name == "Dockerfile" {
+                    line.split_whitespace()
+                        .next()
+                        .unwrap_or("")
+                        .encode_utf16()
+                        .count()
+                } else {
+                    len
+                };
+                spans.push(SyntaxSpan::rgb(pos, n, color));
+                pos += len;
             }
-            pos += len;
         }
         return if cancelled() {
             None
@@ -1475,6 +1477,24 @@ mod tests {
                 .iter()
                 .any(|span| span.start == 5 && span.length == 1)
         );
+    }
+    #[test]
+    fn structured_spans_keep_utf16_positions_and_theme_colors() {
+        for dark in [false, true] {
+            let colors = if dark { ["#91b9df", "#a6da95", "#e5b987"] }
+                else { ["#2459a6", "#39733a", "#985b20"] };
+            let mut cache = ParseCache::default();
+            let batch = highlight_batch("a.tsv", "😀\t\t中\r\nx\ty", dark, &mut cache, &|| false).unwrap();
+            assert_eq!(batch.spans, [
+                SyntaxSpan::new(0, 2, colors[0]), SyntaxSpan::new(3, 0, colors[1]),
+                SyntaxSpan::new(4, 3, colors[2]), SyntaxSpan::new(7, 1, colors[0]),
+                SyntaxSpan::new(9, 1, colors[1]),
+            ]);
+            let batch = highlight_batch("x.srt", "😀\n1\n00 --> 01\n", dark, &mut cache, &|| false).unwrap();
+            assert_eq!(batch.spans, [
+                SyntaxSpan::new(3, 2, colors[0]), SyntaxSpan::new(5, 10, colors[2]),
+            ]);
+        }
     }
     #[test]
     fn delimited_scratch() {

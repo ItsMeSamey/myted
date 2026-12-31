@@ -53,6 +53,7 @@ struct WriteResult {
     generation:String,
     kind:WriteKind,
     bytes:u64,
+    base_stamp:Option<PatchStamp>,
     patch_stamp:Option<PatchStamp>,
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
@@ -263,6 +264,7 @@ impl Workspace {
         };
         if let Ok(Ok(result)) = writer.join() {
             self.session.generation = result.generation;
+            self.session.base_stamp = result.base_stamp;
             self.session.patch_stamp = result.patch_stamp;
             match result.kind {
                 WriteKind::Full=>self.note_base(result.bytes),
@@ -271,6 +273,7 @@ impl Workspace {
             }
             true
         } else {
+            self.session.base_stamp = None;
             self.session.patch_stamp = None;
             self.structural_change = true;
             false
@@ -307,6 +310,7 @@ impl Workspace {
         let path = path.to_owned();
         let mut session = Session {
             generation: self.session.generation.clone(),
+            base_stamp: self.session.base_stamp,
             patch_stamp: self.session.patch_stamp,
             ..Default::default()
         };
@@ -324,7 +328,7 @@ impl Workspace {
             };
             self.writer = Some(std::thread::Builder::new().spawn(move || {
                 let receipt=session.save_patch(&path,settings,limit)?;
-                Ok(WriteResult{generation:session.generation,kind,bytes:receipt.written,patch_stamp:session.patch_stamp})
+                Ok(WriteResult{generation:session.generation,kind,bytes:receipt.written,base_stamp:session.base_stamp,patch_stamp:session.patch_stamp})
             })?);
         } else {
             // Only owned Rust data crosses threads. Convert UTF-16 and build
@@ -361,7 +365,7 @@ impl Workspace {
                         .collect(),
                 );
                 let bytes=session.save(&path,settings,false)?;
-                Ok(WriteResult{generation:session.generation,kind:WriteKind::Full,bytes,patch_stamp:session.patch_stamp})
+                Ok(WriteResult{generation:session.generation,kind:WriteKind::Full,bytes,base_stamp:session.base_stamp,patch_stamp:session.patch_stamp})
             })?);
             for v in views {
                 v.history.checkpoint()
@@ -1022,6 +1026,31 @@ mod tests {
                 assert_eq!(std::fs::read(&copy).unwrap(), expected);
             }
         }
+    }
+
+    #[test]
+    fn identical_full_checkpoint_survives_background_handoff() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.json");
+        let mut w = Workspace::default();
+        w.register(tab(""));
+        let mut history = History::new();
+        let pager = Pager::default();
+        let mut views = [Live { history: &mut history, pager: &pager, syntax: "", dirty: false }];
+        let settings = json!({"active": 0});
+        w.autosave(&path, settings.clone(), &mut views).unwrap();
+        assert!(w.finish_write());
+        let inode = std::fs::metadata(&path).unwrap().ino();
+        w.persist(&path, settings.clone(), &mut views, false, None).unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().ino(), inode);
+        w.structural_change = true;
+        w.autosave(&path, settings.clone(), &mut views).unwrap();
+        assert!(w.finish_write());
+        assert_eq!(std::fs::metadata(&path).unwrap().ino(), inode);
+        views[0].syntax = "Rust";
+        w.persist(&path, settings, &mut views, false, None).unwrap();
+        assert_ne!(std::fs::metadata(&path).unwrap().ino(), inode);
     }
 
     #[test]
