@@ -228,7 +228,7 @@ impl Workspace {
         if t.large {
             return Err(io::Error::other("Save As is unavailable for paged files"));
         }
-        let receipt = t.write_text(path, &v.history.text, v.dirty, normalize, overwrite)?;
+        let receipt = t.write_text(path, &v.history.text, v.dirty, normalize, overwrite, None)?;
         if receipt.get("path").is_some() {
             self.structural_change = true;
         }
@@ -237,7 +237,7 @@ impl Workspace {
 }
 
 impl Tab {
-    fn write_text(&mut self, path: String, text: &[u16], dirty: bool, normalize: bool, overwrite: bool) -> io::Result<Value> {
+    fn write_text(&mut self, path: String, text: &[u16], dirty: bool, normalize: bool, overwrite: bool, destination: Option<&str>) -> io::Result<Value> {
         let same = path == self.path;
         if same && !dirty && !normalize && !overwrite {
             // Preserve external-change checks, but avoid encoding, replacing
@@ -255,7 +255,10 @@ impl Tab {
         }
         let expected = (same && !overwrite).then_some((self.baseline.as_str(), self.saved_len));
         let bytes = encoding::encode_utf16(text, &self.encoding, &self.newline);
-        let result = document::save(Path::new(&path), &bytes, expected)?;
+        let result = match destination {
+            Some(stamp) => document::save_checked(Path::new(&path), &bytes, expected, Some(stamp))?,
+            None => document::save(Path::new(&path), &bytes, expected)?,
+        };
         if result["conflict"] == true {
             return Ok(result);
         }

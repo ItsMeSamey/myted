@@ -1,5 +1,112 @@
 --- qt_checks.hpp
 +++ qt_checks.hpp
+@@ -13,0 +14,106 @@
++    explicit QtChecks(int delay=-1):Window(delay){}
++    bool waitBatch(){
++        QDeadlineTimer deadline(12000);
++        while((batchProgress||!choosing.isEmpty()||!namedWrites.isEmpty())&&!deadline.hasExpired()){
++            QApplication::processEvents();QThread::msleep(1);
++        }
++        return !batchProgress&&choosing.isEmpty()&&namedWrites.isEmpty();
++    }
++    bool asyncRecoverySmoke(){
++        QTemporaryDir dir;
++        if(!dir.isValid())return false;
++        auto fail=[](const char *what){fprintf(stderr,"RECOVERY FAIL %s\n",what);return false;};
++        const auto first=dir.filePath("first.txt"),second=dir.filePath("second.txt"),target=dir.filePath("target.txt");
++        auto read=[](const QString &p){QFile f(p);return f.open(QIODevice::ReadOnly)?f.readAll():QByteArray();};
++        for(const auto &path:{first,second}){
++            QFile f(path);if(!f.open(QIODevice::WriteOnly)||f.write("one\r\n")!=5)return false;
++            f.close();if(!openPath(path))return false;
++            current().editor->moveCursor(QTextCursor::End);current().editor->insertPlainText("X");
++        }
++        const auto count=docs.size();
++        if(!persist())return fail("seed");
++        struct Paint:QObject{
++            QElapsedTimer clock;
++            qint64 first=-1;
++            bool eventFilter(QObject*,QEvent *event)override{
++                if(first<0&&event->type()==QEvent::Paint)first=clock.nsecsElapsed()/1000;
++                return false;
++            }
++        } probe;
++        probe.clock.start();
++        QtChecks shell(160);
++        auto *scratch=shell.current().editor;
++        scratch->viewport()->installEventFilter(&probe);
++        shell.show();QApplication::processEvents();
++        const auto start=probe.clock.nsecsElapsed();
++        QKeyEvent key(QEvent::KeyPress,Qt::Key_A,Qt::NoModifier,"a");
++        QApplication::sendEvent(scratch,&key);
++        const auto typing=(probe.clock.nsecsElapsed()-start)/1000;
++        if(!shell.restoring||scratch->toPlainText()!="a"||shell.persist())return fail("startup input");
++        qint64 partial=-1;
++        while(shell.restoring&&probe.clock.elapsed()<10000){
++            QApplication::processEvents();QThread::msleep(1);
++            if(shell.docs.size()>=3&&partial<0&&shell.restoring)partial=probe.clock.nsecsElapsed()/1000;
++        }
++        fprintf(stderr,"RECOVERY first=%lld typing=%lld partial=%lld us total=%lld ms tabs=%d\n",
++            (long long)probe.first,(long long)typing,(long long)partial,(long long)probe.clock.elapsed(),int(shell.docs.size()));
++        if(shell.restoring||probe.first<0||partial<0||shell.current().editor!=scratch||
++           shell.docs.size()!=count+1||scratch->toPlainText()!="a")return fail("merge");
++        auto *a=shell.docs[count-1].editor,*b=shell.docs[count].editor;
++        if(a->toPlainText()!="one\nX"||!a->document()->isModified()||b->toPlainText()!="one\nX")return fail("history");
++        a->undo();if(a->toPlainText()!="one\n"||a->document()->isModified())return fail("undo");
++        a->redo();if(a->toPlainText()!="one\nX")return fail("redo");
++        shell.fileTestDelay=160;
++        shell.chooseDestination(scratch);
++        auto *picker=shell.findChild<QFileDialog*>();
++        if(!picker)return fail("picker");
++        picker->selectFile(target);
++        if(!QMetaObject::invokeMethod(picker,"accept",Qt::DirectConnection))return fail("accept");
++        QDeadlineTimer until(3000);
++        while(!shell.namedWrites.contains(scratch)&&!until.hasExpired())QApplication::processEvents();
++        if(!shell.namedWrites.contains(scratch))return fail("dispatch");
++        scratch->insertPlainText("b");
++        if(!shell.waitBatch()||read(target)!="a"||scratch->toPlainText()!="ab"||
++           !scratch->document()->isModified()||shell.current().path!=target)return fail("save as");
++        scratch->undo();
++        if(scratch->document()->isModified()||scratch->toPlainText()!="a")return fail("saved revision");
++        probe.first=-1;probe.clock.restart();
++        shell.saveAll();
++        const auto dispatch=probe.clock.nsecsElapsed()/1000;
++        if(!shell.batchProgress)return fail("batch");
++        shell.batchProgress->installEventFilter(&probe);
++        QApplication::processEvents();
++        shell.batchProgress->cancel();
++        if(!shell.waitBatch()||read(first)!="one\r\nX"||read(second)!="one\r\n"||
++           a->document()->isModified()||!b->document()->isModified())return fail("cancel");
++        fprintf(stderr,"BATCH dispatch=%lld paint=%lld us delayed=160ms canceled before second file\n",
++            (long long)dispatch,(long long)probe.first);
++        a->insertPlainText("Z");
++        shell.saveAll();b->insertPlainText("Y");
++        if(!shell.waitBatch()||read(second)!="one\r\n"||!b->document()->isModified())return fail("stale");
++        shell.saveAll();
++        if(!shell.waitBatch()||b->document()->isModified()||read(second)!="one\r\nXY")return fail("retry");
++        const auto mapped=dir.filePath("mapped.txt");
++        QFile backing(mapped);
++        const auto page=QByteArray("0123456789abcde\n").repeated(16384);
++        if(!backing.open(QIODevice::WriteOnly)||backing.write(page)!=page.size()||
++           !backing.resize(40LL*1024*1024))return fail("mapped fixture");
++        backing.close();
++        if(!shell.openPath(mapped)||!shell.enablePageEdit(shell.current()))return fail("mapped open");
++        shell.current().editor->insertPlainText("Q");
++        if(!shell.persist())return fail("mapped checkpoint");
++        QtChecks clean(0);
++        clean.show();
++        QDeadlineTimer deadline(8000);
++        while(clean.restoring&&!deadline.hasExpired()){QApplication::processEvents();QThread::msleep(1);}
++        if(clean.restoring||clean.docs.size()!=shell.docs.size()||clean.current().path!=mapped||
++           clean.current().editor->isReadOnly()||!clean.current().editor->document()->isModified()||
++           !clean.current().editor->toPlainText().startsWith("Q012"))return fail("mapped restore");
++        auto *restored=clean.current().editor;
++        restored->undo();
++        if(restored->document()->isModified()||restored->toPlainText().toUtf8()!=page)return fail("mapped undo");
++        restored->redo();
++        if(!restored->document()->isModified()||!restored->toPlainText().startsWith("Q012"))return fail("mapped redo");
++        fprintf(stderr,"RECOVERY PASS exact mapped owner, active tab, dirty undo and redo\n");
++        return true;
++    }
 @@ -51,0 +52,1 @@
 +        if(!waitFiles())return false;
 @@ -67,0 +68,99 @@
@@ -210,6 +317,42 @@
 +            e.redo();e.highlight->waitForHighlight();if(!exact(4))return false;
 +            fprintf(stderr,"DOCKER_INDENT PASS UTF16 directive range after edit, undo and redo\n");
 +        }
+@@ -2319,0 +2320,1 @@
++        if(!waitBatch()||!settle())return false;
+@@ -2329,15 +2330,13 @@
+-        // One successful save in a different tab persists that tab first.
+-        // Restoring the earlier active tab needs only the view debounce.
+-        const int bEnd=b->document()->characterCount()-1;
+-        b->selectMatches({{bEnd,bEnd}});
+-        b->insertAll("2");
+-        tabs->setCurrentIndex(firstIndex);a->selectMatches({{0,2}});
+-        saveAll->trigger();
+-        if(current().editor!=a||a->textCursor().anchor()!=0||a->textCursor().position()!=2||
+-           read(second)!="two\nB2"||b->document()->isModified()||contentPending||
+-           !timer.isActive()||timer.remainingTime()<1000||writePoll.isActive()||
+-           QFileInfo::exists(patch)||jsonAt(base)["active"].toInt(-1)!=secondIndex||
+-           !statPath(base,before)||!settle()||!statPath(base,after)||!same(before,after)||
+-           jsonAt(patch)["active"].toInt(-1)!=firstIndex)return false;
+-        fprintf(stderr,"SAVE_ALL_RESTORE PASS view-only checkpoint restores original active tab\n");
+-
++        // Saving a background tab must never move the active view or
++        // require a second checkpoint to restore its selection.
++        const int bEnd=b->document()->characterCount()-1;
++        b->selectMatches({{bEnd,bEnd}});
++        b->insertAll("2");
++        tabs->setCurrentIndex(firstIndex);a->selectMatches({{0,2}});
++        saveAll->trigger();
++        if(!waitBatch()||!settle()||current().editor!=a||a->textCursor().anchor()!=0||
++           a->textCursor().position()!=2||read(second)!="two\nB2"||b->document()->isModified()||
++           QFileInfo::exists(patch)||jsonAt(base)["active"].toInt(-1)!=firstIndex||
++           !statPath(base,before)||!settle()||!statPath(base,after)||!same(before,after))return false;
++        fprintf(stderr,"SAVE_ALL_RESTORE PASS active tab retained without follow-up checkpoint\n");
++
+@@ -2361,1 +2362,3 @@
+-        cancel.start(0);saveAll->trigger();cancel.stop();
++        cancel.setSingleShot(false);cancel.start(2);saveAll->trigger();
++        if(!waitBatch())return false;
++        cancel.stop();
 @@ -2823,0 +2878,96 @@
 +    bool waitPageTask(){
 +        QElapsedTimer elapsed;elapsed.start();
@@ -410,5 +553,7 @@
 +        }
 @@ -4144,0 +4391,1 @@
 +    if(qEnvironmentVariableIsSet("MYTED_DENSE_PAGE_SMOKE"))return QtChecks().densePageSmoke()?0:181;
+@@ -4148,0 +4149,1 @@
++    if(qEnvironmentVariableIsSet("MYTED_ASYNC_RECOVERY_SMOKE"))return QtChecks().asyncRecoverySmoke()?0:183;
 @@ -4149,0 +4150,1 @@
 +    if(qEnvironmentVariableIsSet("MYTED_ASYNC_FILES_SMOKE"))return QtChecks().asyncFilesSmoke()?0:182;

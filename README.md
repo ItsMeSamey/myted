@@ -139,8 +139,20 @@ except on giant rows, where the existing lazy layout avoids reshaping.
 
 Save on an existing ordinary file snapshots the submitted undo revision
 and performs encoding, conflict checks and durable replacement on a worker.
-Save As, Save All for ordinary files and session restoration retain their
-synchronous paths. Run `MYTED_ASYNC_FILES_SMOKE=1` in isolated temporary
+Save As resolves the chosen path in the background, reserves it in the
+window and verifies the destination before committing. Save All works in
+tab order without changing focus. Stopping a batch lets the current file
+finish. A changed pending tab stops the batch and keeps its edits.
+
+Startup opens an editable scratch buffer while the session loads. Recovery
+refreshes files individually and preserves edits made before the original
+tabs arrive. Recovery writes resume only after the merge. Closing the
+window and choosing new save destinations wait for recovery to finish.
+Run `MYTED_ASYNC_RECOVERY_SMOKE=1` with isolated temporary and state
+directories to exercise delayed startup, concurrent typing, mapped undo,
+Save As and batch cancellation.
+
+Run `MYTED_ASYNC_FILES_SMOKE=1` in isolated temporary
 and state directories to exercise delayed opening, first content paint,
 concurrent typing, CRLF and Unicode round trips, cancellation and stale reads.
 

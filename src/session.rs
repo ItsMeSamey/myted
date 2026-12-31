@@ -196,6 +196,10 @@ fn replay(root: &mut Value, patch: Value) -> Option<()> {
 }
 impl Session {
     pub fn load(&mut self, path: &Path) -> io::Result<Value> {
+        self.load_session(path, true)
+    }
+
+    pub(crate) fn load_session(&mut self, path: &Path, refresh: bool) -> io::Result<Value> {
         self.base_stamp = None;
         self.patch_stamp = None;
         let Some(mut root) = load_at(path)? else {
@@ -231,7 +235,7 @@ impl Session {
                 if !doc.is_object() {
                     return Err(io::ErrorKind::InvalidData.into());
                 }
-                crate::document::refresh(doc)
+                if refresh { crate::document::refresh(doc); }
             }
         }
         self.archived = match root["archived"].take() {

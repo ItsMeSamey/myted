@@ -1,6 +1,8 @@
 --- ui.cpp
 +++ ui.cpp
-@@ -10,0 +11,17 @@
+@@ -9,4 +9,28 @@
+ #include <QHeaderView>
+ #include <QScopeGuard>
 +
 +extern "C" {
 +void *mapped_job_new(const void *,const void *,const char *,qint64);
@@ -17,15 +19,37 @@
 +void named_write_run(void *,bool,bool);
 +char *named_write_finish(void *,void *,size_t,void *);
 +void named_write_free(void *);
++void named_write_target(void *,const char *,const char *);
++void *recovery_new();
++void recovery_free(void *);
++char *recovery_start(void *);
++char *recovery_next(void *);
++void workspace_adopt_session(void *,void *);
++void workspace_remove_placeholder(void *,size_t);
 +}
-@@ -292,5 +309,5 @@
+
+ // Greedy wrapping for the finite search controls. Widget identity, tab
+@@ -267,5 +291,5 @@
+     }
+     void schedule(bool viewOnly=false) {
+-        if(restoring)return;
++        if(restoring){if(!admitting)interacted=true;return;}
+         // Navigation is recoverable metadata, not an edit. Debounce arrow
+         // repeats and selection changes instead of rewriting the accumulated
+@@ -276,4 +300,5 @@
+     }
+     bool persist(bool automatic = false, int closing = -1, bool keep = false) {
++        if(restoring)return false;
+         QList<EditorView> views;
+         views.reserve(docs.size());
+@@ -292,5 +317,5 @@
      void add(QString path = {}, QString text = {}, QString name = {}, bool dirty = false, int pos = 0,
               QString encoding = "UTF-8", QString newline = "LF", QByteArray baseline = {},
 -             std::unique_ptr<Editor> prepared = {}, QJsonValue savedLen = {}) {
 +             std::unique_ptr<Editor> prepared = {}, QJsonValue savedLen = {},bool ready=false) {
          QJsonObject metadata{{"path", path},
                                                {"name", name},
-@@ -314,7 +331,7 @@
+@@ -314,7 +339,7 @@
          themeEditor(e);
          e->cursorCountChanged = [this,owner] { if(owner&&!owner->retired())schedule(true); };
 -        e->setLineWrapMode(prefs.wrap && text.size() <= 8 * 1024 * 1024 ? QPlainTextEdit::WidgetWidth
@@ -35,15 +59,16 @@
 +        if(!ready)e->setPlainText(text);
          e->document()->setModified(dirty);
          auto c = e->textCursor();
-@@ -354,5 +371,6 @@
+@@ -354,5 +379,7 @@
          schedule();
      }
 -    void open() { openPath(QFileDialog::getOpenFileName(this, "Open text file")); }
 +    #include "file-jobs.hpp"
++    #include "recovery-jobs.hpp"
 +    void open() { queueFiles({QFileDialog::getOpenFileName(this, "Open text file")}); }
      static constexpr qint64 pageBytes = 256 * 1024;
      enum PageRequest : qint64 { PreviousPage = -1, NextPage = -2, SavePage = -3 };
-@@ -397,11 +415,127 @@
+@@ -397,11 +424,131 @@
      }
      bool loadPage(Doc &d, qint64 offset) { return updatePage(d, qMax(qint64(0), offset)); }
 +    // A cancel request can win until Rust reaches the atomic replace.
@@ -81,11 +106,12 @@
 +        const auto task=pageTasks.value(editor);
 +        return task&&task->saving;
 +    }
-+    void startPage(Doc &d,qint64 request,bool closeAfter=false){
++    void startPage(Doc &d,qint64 request,bool closeAfter=false,Completion done={}){
 +        const bool saving=request==SavePage;
 +        auto *key=d.editor;
 +        if(auto pending=pageTasks.value(key)){
 +            if(pending->saving){
++                if(done){done(false);return;}
 +                if(saving)pending->saveAgain=true;
 +                else notify("Page save in progress");
 +                return;
@@ -123,6 +149,8 @@
 +            watcher->deleteLater();
 +            progress->hide();
 +            progress->deleteLater();
++            bool success=false;
++            auto finish=qScopeGuard([&]{if(done)done(success);});
 +            if(pageTasks.value(key)!=task)return;
 +            pageTasks.remove(key);
 +            if(!owner||owner->retired())return;
@@ -147,13 +175,14 @@
 +                updateUi();
 +                schedule();
 +                const auto warning=page["warning"].toString();
++                success=warning.isEmpty();
 +                if(!warning.isEmpty())notify(warning,10000);
-+                else if(!clean&&task->saveAgain)startPage(doc,SavePage,task->closeAfter);
++                else if(!clean&&task->saveAgain){finish.dismiss();startPage(doc,SavePage,task->closeAfter,done);}
 +                else if(clean&&task->closeAfter&&current().editor==key)closeDoc();
 +                return;
 +            }
 +        });
-+        progress->show();
++        if(!done)progress->show();
 +#ifdef MYTED_QA_FIXTURES
 +        task->delay=mappedTestDelay;
 +#endif
@@ -175,7 +204,7 @@
 +        startPage(d,down?NextPage:PreviousPage);
      }
      bool openLarge(QString path, qint64 offset = 0,const QJsonObject *saved=nullptr,bool *same=nullptr) {
-@@ -420,6 +554,9 @@
+@@ -420,6 +567,9 @@
              return false;
          }
 +        return installLarge(path,offset,page,std::move(prepared),false);
@@ -186,7 +215,7 @@
 +            "Paged UTF-8","Read-only",{},std::move(prepared),{},ready);
          auto &d = current();
          auto *editor = d.editor;
-@@ -464,11 +601,7 @@
+@@ -464,11 +614,7 @@
      }
      bool openDroppedPaths(const QStringList &paths,Editor *origin=nullptr){
 -        const QPointer<Editor> owner(origin);
@@ -201,13 +230,13 @@
 +        return true;
      }
      bool saveMapped(Doc &d) { return !d.editor->document()->isModified() || updatePage(d, SavePage); }
-@@ -510,4 +643,5 @@
+@@ -510,4 +656,5 @@
      }
      bool save(bool as = false) {
 +        if(namedWrites.contains(current().editor)){notify("Save in progress");return false;}
          auto &d = current();
          if (d.largeSize) {
-@@ -516,5 +650,6 @@
+@@ -516,5 +663,6 @@
                  return false;
              }
 -            return saveMapped(d);
@@ -215,25 +244,29 @@
 +            return true;
          }
          auto path = d.path;
-@@ -724,4 +859,6 @@
+@@ -724,4 +872,7 @@
      void closeDoc() {
  #endif
-+        if(namedWrites.contains(current().editor)){notify("Save in progress");return;}
++        if(restoring){notify("Finishing session recovery");return;}
++        if(choosing.contains(current().editor)||namedWrites.contains(current().editor)){notify("Save in progress");return;}
 +        if(savingPage(current().editor)){notify("Page save in progress");return;}
          bool keep = false;
          if (current().editor->document()->isModified()) {
-@@ -733,4 +870,10 @@
+@@ -733,6 +884,11 @@
              if (answer != Keep && answer != QMessageBox::Save && answer != QMessageBox::Discard)
                  return;
+-            if (answer == QMessageBox::Save && !save())
+-                return;
 +            if(answer==QMessageBox::Save&&current().largeSize){
 +                startPage(current(),SavePage,true);return;
 +            }
 +            if(answer==QMessageBox::Save&&!current().path.isEmpty()){
 +                saveNamed(current().editor,false,false,true);return;
 +            }
-             if (answer == QMessageBox::Save && !save())
-                 return;
-@@ -754,12 +897,16 @@
++            if(answer==QMessageBox::Save){chooseDestination(current().editor,true);return;}
+             keep = answer == Keep;
+         }
+@@ -754,12 +910,16 @@
          updateUi();
      }
 -    bool findLarge(const QString &needle, bool /*sensitive*/, bool backwards = false) {
@@ -253,7 +286,7 @@
 +        if(auto pending=pageTasks.value(d.editor))pending->cancel();
          const auto generation=++largeSearchEpoch;
          QPointer<Editor> editor = d.editor;
-@@ -779,45 +926,76 @@
+@@ -779,45 +939,76 @@
          auto c = editor->textCursor();
          auto origin = editor->origin(backwards ? c.selectionStart() : c.selectionEnd());
 +
@@ -368,24 +401,86 @@
 +        }));
      }
      void findAgain(bool backwards) {
-@@ -1307,5 +1485,8 @@
+@@ -1095,4 +1286,5 @@
+     }
+     void preference(const char *key, bool value = true) {
++        if(restoring){notify("Finishing session recovery");return;}
+         auto was = prefs;
+         prefs = workspace_preferences(model.get(), key, value);
+@@ -1174,5 +1366,5 @@
+
+ public:
+-    Window() {
++    explicit Window(int recoveryDelay=-1) {
+         setWindowFlag(Qt::FramelessWindowHint);
+         setMenuBar(new smallthingz::WindowMenuBar);
+@@ -1307,6 +1499,13 @@
          action(file, "New", QKeySequence::New, [this] { add(); });
          action(file, "Open...", QKeySequence::Open, [this] { open(); });
 -        action(file, "Save", QKeySequence::Save, [this] { save(); });
+-        action(file, "Save as...", QKeySequence::SaveAs, [this] { save(true); });
 +        action(file, "Save", QKeySequence::Save, [this] {
-+            if(current().largeSize||current().path.isEmpty())save();
++            if(current().largeSize){
++                auto &doc=current();
++                if(doc.editor->document()->isModified()||savingPage(doc.editor))startPage(doc,SavePage);
++            }
++            else if(current().path.isEmpty())chooseDestination(current().editor);
 +            else saveNamed(current().editor);
 +        });
-         action(file, "Save as...", QKeySequence::SaveAs, [this] { save(true); });
++        action(file, "Save as...", QKeySequence::SaveAs, [this] { chooseDestination(current().editor); });
          auto *historyDock = new QDockWidget("Edit history", this);
-@@ -1359,5 +1540,5 @@
+         historyDock->setMinimumWidth(220);
+@@ -1359,5 +1558,5 @@
                  auto n = value.toLongLong(&valid);
                  if (valid)
 -                    loadPage(d, n);
 +                    startPage(d,qMax(qint64(0),n));
              }
          });
-@@ -1644,6 +1825,5 @@
+@@ -1369,26 +1568,5 @@
+         action(nullptr, "Rename scratch buffer", QKeySequence("F2"),
+                [this] { beginRename(stack->currentIndex()); });
+-        action(file, "Save all", QKeySequence("Ctrl+Alt+S"), [this] {
+-            auto *active = stack->currentWidget();
+-            bool attempted=false;
+-            for (int i = 0; i < docs.size(); ++i) {
+-                if (!docs[i].editor->document()->isModified())
+-                    continue;
+-                attempted=true;
+-                stack->setCurrentIndex(i);
+-                updateUi();
+-                if (!save())
+-                    break;
+-            }
+-            // Each successful save already checkpoints recovery. Only a
+-            // restored active tab needs metadata; preserve a pending content
+-            // or failed-save checkpoint instead of admitting another write.
+-            if(!attempted)return;
+-            if(stack->currentWidget()!=active){
+-                stack->setCurrentWidget(active);
+-                updateUi();
+-                schedule(true);
+-            }
+-        });
++        action(file, "Save all", QKeySequence("Ctrl+Alt+S"), [this] {saveAll();});
+         file->addSeparator();
+         action(file,"Close buffer",QKeySequence::Close,[this]{closeDoc();});
+@@ -1477,4 +1655,8 @@
+         });
+         restoring = true;
++#ifndef MYTED_QA_FIXTURES
++        startRecovery(recoveryDelay);
++#else
++        if(recoveryDelay>=0){startRecovery(recoveryDelay);return;}
+         auto root = object(workspace_load(model.get()));
+         prefs = workspace_preferences(model.get(), nullptr, false);
+@@ -1499,4 +1681,5 @@
+         if (root.contains("recoveryBackup"))
+             notify("Recovered last checkpoint. Backup in " + root["recoveryBackup"].toString(), 15000);
++#endif
+     }
+
+@@ -1644,6 +1827,5 @@
  public:
      void openArguments(const QStringList &args) {
 -        for (auto path : args)
@@ -393,16 +488,24 @@
 +        queueFiles(args);
      }
      void activateEditor() {
-@@ -1658,4 +1838,8 @@
+@@ -1658,4 +1840,9 @@
  protected:
      void closeEvent(QCloseEvent *e) override {
-+        if(!namedWrites.isEmpty()){notify("Save in progress");e->ignore();return;}
++        if(restoring){notify("Finishing session recovery");e->ignore();return;}
++        if(batchProgress||!choosing.isEmpty()||!namedWrites.isEmpty()){notify("Save in progress");e->ignore();return;}
 +        for(const auto &task:std::as_const(pageTasks))if(task->saving){
 +            notify("Page save in progress");e->ignore();return;
 +        }
          if (persist())
              e->accept();
-@@ -1743,6 +1927,6 @@
+@@ -1721,5 +1908,5 @@
+         return *test;
+ #endif
+-    Window w;
++    Window w(0);
+     int fd = -1;
+     std::unique_ptr<void, decltype(&instance_free)> server(instance_bind(&fd), instance_free);
+@@ -1743,6 +1930,6 @@
          });
      }
 +    w.show();

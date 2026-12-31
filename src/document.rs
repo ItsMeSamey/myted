@@ -136,6 +136,12 @@ pub(crate) fn verify_baseline(path: &Path, expected: &str, saved_len: Option<u64
 }
 
 pub fn save(path: &Path, bytes: &[u8], expected: Option<(&str, Option<u64>)>) -> io::Result<Value> {
+    save_checked(path, bytes, expected, None)
+}
+
+pub(crate) fn save_checked(
+    path: &Path, bytes: &[u8], expected: Option<(&str, Option<u64>)>, destination: Option<&str>,
+) -> io::Result<Value> {
     let baseline = format!("{:x}", Sha256::digest(bytes));
     // A dirty history can return to exactly the saved bytes without
     // returning to the saved undo node. Verify that baseline and return
@@ -166,6 +172,20 @@ pub fn save(path: &Path, bytes: &[u8], expected: Option<(&str, Option<u64>)>) ->
         && verify_baseline(path, hash, saved_len)? != BaselineCheck::Match
     {
         return Ok(json!({"conflict":true}));
+    }
+    // Save As owns the chosen file identity or the absence of a file.
+    // Refuse to replace a concurrent creator or a retargeted symlink.
+    if let Some(stamp) = destination {
+        match path.symlink_metadata() {
+            Ok(meta) if meta.is_file() && serde_json::to_string(&crate::large::FileStamp::from(&meta))? == stamp => {}
+            Err(e) if stamp.is_empty() && e.kind() == io::ErrorKind::NotFound => {
+                temp.persist_noclobber(path)?;
+                fs::File::open(parent)?.sync_all()?;
+                return Ok(json!({"baseline":baseline}));
+            }
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => return Err(io::Error::other("Save As destination changed. Choose the destination again.")),
+        }
     }
     temp.persist(path)?;
     fs::File::open(parent)?.sync_all()?;
