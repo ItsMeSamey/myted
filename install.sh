@@ -33,11 +33,20 @@ bash tests/release_fixture_separation.sh target/release/myted
 bin_dir="${MYTED_BIN_DIR:-$HOME/.local/bin}"
 data_dir="${XDG_DATA_HOME:-$HOME/.local/share}"
 install -d "$bin_dir" "$data_dir/applications" "$data_dir/icons/hicolor/scalable/apps"
-install -m 755 target/release/myted "$bin_dir/myted"
-install -m 644 packaging/myted.svg "$data_dir/icons/hicolor/scalable/apps/myted.svg"
-ln -sfnT myted.svg "$data_dir/icons/hicolor/scalable/apps/myted-editor.svg"
+install -C -m 755 target/release/myted "$bin_dir/myted"
+install -C -m 644 "$ui/native/applications/myted/resources/myted.svg" "$data_dir/icons/hicolor/scalable/apps/myted.svg"
+alias_path="$data_dir/icons/hicolor/scalable/apps/myted-editor.svg"
+if [ "$(readlink "$alias_path" || :)" != myted.svg ]; then
+    ln -sfnT myted.svg "$alias_path"
+fi
 # Absolute executable path also works when the desktop session lacks ~/.local/bin in PATH.
-target/release/myted --desktop-entry "$bin_dir/myted" "$data_dir/applications/myted.desktop"
-if command -v desktop-file-validate >/dev/null; then desktop-file-validate "$data_dir/applications/myted.desktop"; fi
-if command -v update-desktop-database >/dev/null; then update-desktop-database "$data_dir/applications"; fi
+desktop="$data_dir/applications/myted.desktop"
+target/release/myted --desktop-entry "$bin_dir/myted" "$desktop"
+if command -v desktop-file-validate >/dev/null; then desktop-file-validate "$desktop"; fi
+cache="$data_dir/applications/mimeinfo.cache"
+if command -v update-desktop-database >/dev/null; then
+    if ! [ "$cache" -nt "$desktop" ] || ! grep -Fq 'myted.desktop;' "$cache"; then
+        update-desktop-database "$data_dir/applications"
+    fi
+fi
 printf 'Installed MyTed: %s\n' "$bin_dir/myted"

@@ -11,6 +11,7 @@ pkgbase = itsmesamey.myted
 	makedepends = patch
 	makedepends = python
 	depends = qt6-base>=6.9
+	depends = qt6-svg
 	depends = glibc
 	depends = libgcc
 	depends = libstdc++

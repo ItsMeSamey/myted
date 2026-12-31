@@ -258,7 +258,16 @@ fn literal_utf16(text: &[u16], needle: &[u16], mode: Mode, selection: [i32; 2]) 
         }
         true
     };
-    LiteralUtf16::new(needle).visit(text, 0..text.len(), false, &mut visit);
+    // A pasted query can span nearly the entire document. For up to
+    // eight candidate starts, bounded slice comparisons avoid building
+    // a document-sized prefix table. At most one such long match fits.
+    if needle.len() > 16 && text.len() - needle.len() < 8 {
+        if let Some(start) = text.windows(needle.len()).position(|w| w == needle) {
+            visit(start);
+        }
+    } else {
+        LiteralUtf16::new(needle).visit(text, 0..text.len(), false, &mut visit);
+    }
     if result.ranges.is_empty() && let Some(pair) = fallback { result.ranges.extend(pair); }
     result
 }
@@ -390,6 +399,27 @@ mod tests {
         // Each mismatch fallback decreases matched; each successful step
         // increases it by at most one, so scans/prefix construction are linear.
         assert!(matcher.comparisons.get() <= 4 * (text.len() + needle.len()));
+    }
+
+    #[test]
+    fn near_document_literals_match_across_the_prefix_table_threshold() {
+        let needle = "😀abcdef".repeat(4);
+        let query: Vec<_> = needle.encode_utf16().collect();
+        for extra in 0..=9 {
+            for left in 0..=extra {
+                let text = format!("{}{}{}", "a".repeat(left), needle, "b".repeat(extra - left));
+                let units: Vec<_> = text.encode_utf16().collect();
+                for mode in [Mode::Count, Mode::All, Mode::Next, Mode::Previous] {
+                    for at in [0, left as i32, units.len() as i32] {
+                        let expected = run(&text, &needle, 2, mode, [at, at], "").unwrap();
+                        let actual = literal_utf16(&units, &query, mode, [at, at]);
+                        assert_eq!((actual.count, actual.ranges), (expected.count, expected.ranges));
+                    }
+                }
+                let missing = literal_utf16(&units, &[97; 28], Mode::All, [0, 0]);
+                assert_eq!(missing.count, 0);
+            }
+        }
     }
 
     #[test]

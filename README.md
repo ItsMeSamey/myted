@@ -38,7 +38,7 @@ and the matching PKGBUILD metadata together when changing a pin; regenerate
 
 On Arch Linux, build and install from this checkout with `makepkg -si`. The package declares runtime, build and optional grammar dependencies separately.
 
-You need Rust with Cargo (edition 2024), a C++17 compiler, Qt 6 development tools including `qmake6` and `rcc`, PCRE2, zlib and pkg-config. Use Qt 6.9 or later for emoji font fallback.
+You need Rust with Cargo (edition 2024), a C++17 compiler, Qt 6 development tools including `qmake6` and `rcc`, PCRE2, zlib and pkg-config. Use Qt 6.9 or later for emoji font fallback. Install the Qt SVG plugin (`qt6-svg` on Arch) for the window icon and its embedded fallback.
 
 ```sh
 git clone https://github.com/ItsMeSamey/myted.git
@@ -105,6 +105,20 @@ Restart MyTed to load the new grammars. Run `myted grammars --help` for language
 Closing a modified tab, including an untitled or named scratch buffer, prompts you to **Save**, **Keep**, **Discard** or **Cancel**. Keep archives the draft without writing to the original file. Quitting MyTed preserves open buffers automatically. Recovery data includes document contents and history. It lives in `$XDG_STATE_HOME/myted` (default `~/.local/state/myted`). Back up the entire directory with the editor closed.
 
 Files over 32 MiB open in 256 KiB windows. MyTed maps only the requested region, falls back to positional reads when mapping is unavailable and streams whole-file searches in bounded chunks. Use Ctrl+PgUp and Ctrl+PgDown to navigate, Ctrl+Shift+G to jump to a byte offset and Ctrl+Shift+E to edit a valid UTF-8 page. Save before leaving an edited page.
+
+## Presentation ownership
+
+The pinned [SmallThingz UI](https://github.com/SmallThingz/ui) archive supplies the following files through `ui.sources.sha256`. Change shared widgets upstream and update the verified pins together.
+
+| Surface | Owner |
+| --- | --- |
+| Native palette, theme, icons, tooltips, menus, scrollbars and tab styling | Shared Qt headers in `qt/include/smallthingz` |
+| Editor window, dialogs, text interactions, highlighting, file drops and history drawing | App-specific Qt files in `native/applications/myted/src` |
+| Window icon, embedded fallback and installed launcher image | One verified SVG in `native/applications/myted/resources`. The installed `myted-editor.svg` is an alias. |
+| Search and editing semantics, syntax span colors and ranges, preferences and session persistence | Rust modules in this repository under `src` |
+| Launcher name, command, MIME associations and window class | `packaging/myted.desktop` in this repository |
+
+The shared UI is compiled into the application. The installed Qt SVG plugin renders the icon. Keep `MyTed` as the visible name and `myted` as the executable and desktop file stem.
 
 ## Development
 

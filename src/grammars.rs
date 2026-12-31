@@ -204,11 +204,38 @@ pub fn desktop_entry(exe: &Path, dest: &Path) -> io::Result<()> {
         .replace('$', "\\\\$")
         .replace('`', "\\\\`")
         .replace('%', "%%");
-    fs::write(
-        dest,
-        include_str!("../packaging/myted.desktop")
-            .replace("Exec=myted %F", &format!("Exec=\"{escaped}\" %F")),
-    )
+    let entry = include_str!("../packaging/myted.desktop")
+        .replace("Exec=myted %F", &format!("Exec=\"{escaped}\" %F"));
+    // Leave an unchanged entry alone on repeated local installs. Read at
+    // most the expected length plus one, even if the file grows meanwhile.
+    use std::io::Read;
+    if let Ok((file, meta)) = crate::document::open_regular(dest)
+        && meta.len() == entry.len() as u64
+    {
+        let mut current = Vec::with_capacity(entry.len() + 1);
+        if file.take(meta.len() + 1).read_to_end(&mut current).is_ok()
+            && current == entry.as_bytes()
+        {
+            return Ok(());
+        }
+    }
+    fs::write(dest, entry)
+}
+
+#[test]
+fn desktop_entry_preserves_unchanged_launcher_and_updates_moved_executable() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("myted.desktop");
+    let exe = dir.path().join("my % editor");
+    desktop_entry(&exe, &path).unwrap();
+    let file = fs::File::open(&path).unwrap();
+    file.set_modified(std::time::UNIX_EPOCH).unwrap();
+    desktop_entry(&exe, &path).unwrap();
+    assert_eq!(path.metadata().unwrap().modified().unwrap(), std::time::UNIX_EPOCH);
+    assert!(fs::read_to_string(&path).unwrap().contains("my %% editor"));
+    desktop_entry(&dir.path().join("moved"), &path).unwrap();
+    let updated = fs::read_to_string(path).unwrap();
+    assert!(updated.contains("Name=MyTed\n") && updated.contains("moved\" %F"));
 }
 
 pub fn cli(args: Vec<String>) -> std::process::ExitCode {
