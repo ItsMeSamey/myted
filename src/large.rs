@@ -26,46 +26,10 @@ impl From<&Metadata> for FileStamp {
     }
 }
 
-// Files can be truncated by another application. Never construct a Rust slice
-// over a mutable file mapping: ordinary loads could also deliver SIGBUS.
-// Linux can fault in this process's own pages with an error return instead.
-#[cfg(target_os = "linux")]
-fn copy_mapping(mapping: &memmap2::MmapRaw, dst: &mut [u8]) -> io::Result<()> {
-    if mapping.len() != dst.len() {
-        return Err(io::ErrorKind::InvalidInput.into());
-    }
-    let to = libc::iovec {
-        iov_base: dst.as_mut_ptr().cast(),
-        iov_len: dst.len(),
-    };
-    let from = libc::iovec {
-        iov_base: mapping.as_ptr().cast_mut().cast(),
-        iov_len: mapping.len(),
-    };
-    // SAFETY: both iovecs remain live, are disjoint, and cover the lengths
-    // above. The destination is exclusively borrowed and the source is raw.
-    let n = unsafe { libc::process_vm_readv(libc::getpid(), &to, 1, &from, 1, 0) };
-    if n < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    if n as usize != dst.len() {
-        return Err(io::ErrorKind::UnexpectedEof.into());
-    }
-    Ok(())
-}
-
+// A page is owned by the editor. Read directly into that allocation so
+// concurrent truncation returns an I/O error without a file-backed mapping.
 fn read_window(f: &File, offset: u64, out: &mut [u8]) -> io::Result<()> {
     use std::os::unix::fs::FileExt;
-    #[cfg(target_os = "linux")]
-    if let Ok(mapping) = memmap2::MmapOptions::new()
-        .offset(offset)
-        .len(out.len())
-        .map_raw_read_only(f)
-        && copy_mapping(&mapping, out).is_ok()
-    {
-        return Ok(());
-    }
-    // Sandboxes and some filesystems disallow memory mapping or the copy.
     f.read_exact_at(out, offset)
 }
 
@@ -101,7 +65,11 @@ pub(crate) fn page(path: &Path, offset: u64) -> io::Result<(u64, u64, Vec<u8>, F
     if b < bytes.len() && bytes[b] == 10 && bytes[b - 1] == 13 {
         b += 1
     }
-    Ok((start + a as u64, size, bytes[a..b].to_vec(), stamp))
+    if a != 0 {
+        bytes.copy_within(a..b, 0);
+    }
+    bytes.truncate(b - a);
+    Ok((start + a as u64, size, bytes, stamp))
 }
 // The current visual page can begin/end inside a logical line. Resolve only
 // the requested missing context from its exact absolute backing-file span.
@@ -455,18 +423,13 @@ mod tests {
         assert_eq!(at, PAGE as u64 + 1);
         assert_eq!(rest, "😀b".as_bytes());
     }
-    #[cfg(target_os = "linux")]
     #[test]
-    fn truncated_mapping_is_a_read_error() {
+    fn truncated_window_is_a_read_error() {
         let f = tempfile::tempfile().unwrap();
         f.set_len(PAGE as u64).unwrap();
-        let map = memmap2::MmapOptions::new()
-            .len(PAGE)
-            .map_raw_read_only(&f)
-            .unwrap();
-        f.set_len(0).unwrap();
-        assert!(copy_mapping(&map, &mut vec![0; PAGE]).is_err());
-        assert!(read_window(&f, 0, &mut [0; 32]).is_err());
+        f.set_len(16).unwrap();
+        assert_eq!(read_window(&f, 0, &mut [0; 32]).unwrap_err().kind(),
+                   io::ErrorKind::UnexpectedEof);
     }
     #[test]
     fn boundary() {

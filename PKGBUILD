@@ -9,7 +9,7 @@ arch=('x86_64')
 url='https://github.com/ItsMeSamey/myted'
 license=('MIT AND Apache-2.0')
 options=('!debug' '!lto')
-depends=('qt6-base>=6.9' 'glibc' 'libgcc' 'libstdc++' 'pcre2')
+depends=('qt6-base>=6.9' 'glibc' 'libgcc' 'libstdc++' 'pcre2' 'zlib')
 makedepends=('rust' 'gcc' 'pkgconf')
 if [[ "${MY_LOCAL_PACKAGE:-0}" == 1 && -n "${MY_LOCAL_NOTICE_DIR:-}" ]]; then
   makedepends+=('python')

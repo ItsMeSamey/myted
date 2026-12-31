@@ -48,6 +48,45 @@ int main(int argc,char** argv) {
         CHECK(QToolTip::palette().color(group,QPalette::ToolTipBase)==
               smallthingz::ChromePalette::color(changed,group,smallthingz::ChromePalette::Region::Chrome));
     }
+    // Exercise the generic QMenu path without MyTed-specific properties.
+    // A later shortcut needs room even when the first action has none.
+    for(auto direction:{Qt::LeftToRight,Qt::RightToLeft}) {
+        QMenu menu;
+        menu.setLayoutDirection(direction);
+        menu.addAction("A reasonably long first menu action");
+        auto *action=menu.addAction("Later");
+        action->setShortcut(QKeySequence("Ctrl+Shift+Alt+K"));
+        action->setShortcutVisibleInContextMenu(true);
+        menu.ensurePolished();
+        menu.resize(menu.sizeHint());
+        const auto row=menu.actionGeometry(action);
+        const auto keys=action->shortcut().toString(QKeySequence::NativeText);
+        const auto fm=menu.fontMetrics();
+        CHECK(row.width()>=fm.horizontalAdvance(action->text())+fm.horizontalAdvance(keys)+12);
+
+        QStyleOptionMenuItem item;
+        item.initFrom(&menu);
+        item.rect=QRect(0,row.top(),menu.width(),row.height());
+        item.menuItemType=QStyleOptionMenuItem::Normal;
+        item.state=QStyle::State_Enabled;
+        item.font=menu.font();
+        auto paint=[&](const QString &text) {
+            QImage image(menu.size(),QImage::Format_ARGB32);
+            image.fill(Qt::transparent);
+            QPainter painter(&image);
+            item.text=text;
+            menu.style()->drawControl(QStyle::CE_MenuItem,&item,&painter,&menu);
+            return image;
+        };
+        const auto plain=paint(action->text());
+        const auto shown=paint(action->text()+"\t"+keys);
+        const int y=row.center().y();
+        CHECK(shown.pixelColor(0,y).alpha()==0 && shown.pixelColor(menu.width()-1,y).alpha()==0);
+        CHECK(shown.pixelColor(1,y).alpha()==255);
+        const auto trailing=QStyle::visualRect(direction,item.rect,
+            QRect(menu.width()/2,row.top(),menu.width()/2-1,row.height()));
+        CHECK(shown.copy(trailing)!=plain.copy(trailing));
+    }
     CHECK(!QFileInfo(QDir(config).filePath("kdeglobals")).exists());
     std::fprintf(stderr,"DESKTOP_UI INITIALIZER PASS active native style clone, native palette/font, live tooltip palette, scale %.0f\n",scale);
     return 0;

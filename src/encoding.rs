@@ -52,42 +52,49 @@ pub fn decode(bytes: &[u8]) -> Option<Decoded> {
         }
         _ => std::str::from_utf8(body).ok()?.to_owned(),
     };
-    if text.contains(['\0', '\u{2028}', '\u{2029}']) {
+    let (newline, _) = text_style(&text)?;
+    Some(Decoded { text, encoding, newline })
+}
+
+// Page owners retain the original bytes. Inspect UTF-8 without allocating
+// a second copy, and distinguish an unobserved default LF from a real LF.
+pub(crate) fn page_style(bytes: &[u8]) -> Option<(&'static str, bool)> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    if text.starts_with('\u{feff}') {
         return None;
     }
-    let mut cr = false;
-    let mut lf = false;
-    let mut crlf = false;
-    let mut iter = text.bytes().peekable();
-    while let Some(b) = iter.next() {
-        match b {
-            b'\r' => {
-                if iter.peek() == Some(&b'\n') {
-                    iter.next();
-                    crlf = true;
-                } else {
-                    cr = true;
-                }
+    text_style(text).filter(|&(style, _)| style != "Mixed")
+}
+
+fn text_style(text: &str) -> Option<(&'static str, bool)> {
+    let bytes = text.as_bytes();
+    if memchr::memchr2(0, 0xe2, bytes).is_some()
+        && text.contains(['\0', '\u{2028}', '\u{2029}'])
+    {
+        return None;
+    }
+    let cr = memchr::memchr(b'\r', bytes);
+    let lf = memchr::memchr(b'\n', bytes);
+    match (cr, lf) {
+        (None, _) => Some(("LF", lf.is_some())),
+        (_, None) => Some(("CR", true)),
+        (Some(first), Some(second)) => {
+            // With both bytes present, every newline must be a CRLF pair.
+            if first + 1 != second {
+                return Some(("Mixed", true));
             }
-            b'\n' => lf = true,
-            _ => {}
+            let mut pending_cr = false;
+            for &byte in &bytes[second + 1..] {
+                if pending_cr != (byte == b'\n') {
+                    return Some(("Mixed", true));
+                }
+                pending_cr = byte == b'\r';
+            }
+            Some((if pending_cr { "Mixed" } else { "CRLF" }, true))
         }
     }
-    let newline = if cr as u8 + lf as u8 + crlf as u8 > 1 {
-        "Mixed"
-    } else if crlf {
-        "CRLF"
-    } else if cr {
-        "CR"
-    } else {
-        "LF"
-    };
-    Some(Decoded {
-        text,
-        encoding,
-        newline,
-    })
 }
+
 pub fn encode(text: &str, encoding: &str, newline: &str) -> Vec<u8> {
     let text = match newline {
         "CRLF" => text.replace('\n', "\r\n"),
@@ -225,6 +232,33 @@ pub fn utf8_len_utf16(text: &[u16], newline: &str) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn page_style_preserves_editability_and_newline_evidence() {
+        for invalid in ["\u{feff}x", "x\0", "a\u{2028}", "😀\u{2029}"] {
+            assert_eq!(page_style(invalid.as_bytes()), None);
+        }
+        assert_eq!(page_style(&[0xff, 0xfe, 65, 0]), None);
+        assert_eq!(page_style(&[0x80]), None);
+        for mut code in 0..3usize.pow(7) {
+            let mut bytes = [0; 7];
+            for byte in &mut bytes {
+                *byte = b"x\r\n"[code % 3];
+                code /= 3;
+            }
+            let text = std::str::from_utf8(&bytes).unwrap();
+            let rest = text.replace("\r\n", "");
+            let kinds = [rest.contains('\r'), rest.contains('\n'), text.contains("\r\n")];
+            let expected = match kinds {
+                [true, false, false] => Some(("CR", true)),
+                [false, seen, false] => Some(("LF", seen)),
+                [false, false, true] => Some(("CRLF", true)),
+                _ => None,
+            };
+            assert_eq!(page_style(&bytes), expected, "{text:?}");
+            assert_eq!(decode(&bytes).unwrap().newline, expected.map_or("Mixed", |v| v.0));
+        }
+    }
+
     #[test]
     fn roundtrip() {
         for enc in [

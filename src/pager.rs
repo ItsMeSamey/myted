@@ -112,9 +112,9 @@ fn newline_style(s:&str)->Option<&'static str> {
 }
 fn detect_newline(bytes:&[u8], stored:Option<&str>)->io::Result<(Option<&'static str>,bool)> {
     let known=stored.map(|s|newline_style(s).ok_or_else(invalid_context)).transpose()?;
-    let decoded=encoding::decode(bytes)
-        .filter(|d|d.encoding=="UTF-8" && d.newline!="Mixed").map(|d|d.newline);
-    let observed=bytes.iter().any(|&b|b==b'\r'||b==b'\n');
+    let style = encoding::page_style(bytes);
+    let decoded = style.map(|(name, _)| name);
+    let observed = style.is_some_and(|(_, seen)| seen);
     if let Some(style)=known {
         if decoded.is_none() || (observed && decoded!=Some(style)) {return Err(invalid_context());}
         return Ok((Some(style),true));
@@ -536,12 +536,12 @@ impl Pager {
                 // Legacy caches may not know their original byte length.
                 // The existing exact byte hash is still the admission test.
                 let saved = if frame.2.is_empty() || self.stamp.is_some_and(|s| s != frame.3) { None } else {
-                    let fingerprint=hash(&frame.2);
+                    let mut fingerprint = None;
                     self.pages.values().rev().find(|p| {
                         p.frame.offset == frame.0
                             && p.frame.length.is_none_or(|n| n == frame.2.len())
                             && p.stamp.is_none_or(|s| s == frame.3)
-                            && p.hash == fingerprint
+                            && &p.hash == fingerprint.get_or_insert_with(|| hash(&frame.2))
                     }).map(|p| p.frame.id)
                 };
                 let id = match saved {
@@ -607,7 +607,7 @@ impl Pager {
         self.original = bytes;
         if let Some(frame)=self.frame_ref(){self.register_zero(frame);}
         let mut result = self.metadata();
-        result["text"] = json!(String::from_utf8_lossy(&self.original));
+        result["text"] = Value::String(String::from_utf8_lossy(&self.original).into_owned());
         if let Some(selection) = selection {
             result["matchRange"] = json!(selection);
         }
@@ -910,7 +910,7 @@ impl Pager {
         self.newline=newline;self.newline_known=newline_known;
         self.restore_navigation(&mut v);
         let mut result = self.metadata();
-        result["text"] = json!(String::from_utf8_lossy(&self.original));
+        result["text"] = Value::String(String::from_utf8_lossy(&self.original).into_owned());
         Ok(result)
     }
 
