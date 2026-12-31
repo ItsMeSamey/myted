@@ -104,10 +104,8 @@ fn detect(path: &str, text: &str) -> &'static str {
         _ => "",
     };
     if let Some(name) = path.strip_prefix("syntax:") {
-        return language_names()
-            .into_iter()
-            .find(|n| *n == name)
-            .unwrap_or("Plain Text");
+        let names = language_names();
+        return names.binary_search(&name).map_or("Plain Text", |i| names[i]);
     }
     match name.to_ascii_lowercase().as_str() {
         "dockerfile" | "containerfile" => return "Dockerfile",
@@ -492,7 +490,7 @@ fn query_spans(
                 let a = offsets.get(c.node.start_byte());
                 let b = offsets.get(c.node.end_byte());
                 if b > a {
-                    ranges.push((a, b, color));
+                    ranges.push(SyntaxSpan::new(a, b - a, color));
                 }
             }
         }
@@ -500,49 +498,63 @@ fn query_spans(
     if cancelled() {
         return None;
     }
-    flatten_query_ranges(&ranges, cancelled)
+    resolve_captures(ranges, cancelled)
 }
 
 // Position and ordered endpoint identity suffice. End keys occupy the
 // first N values and begin keys the next N, preserving the old tuple
 // order (position, end-before-begin, capture ordinal) exactly.
-fn flatten_query_ranges(
-    ranges: &[(usize, usize, &'static str)],
+fn resolve_captures(
+    ranges: Vec<SyntaxSpan>,
     cancelled: &dyn Fn() -> bool,
 ) -> Option<Vec<SyntaxSpan>> {
+    // Most ordinary code arrives in display order with no overlap. These
+    // captures are already the exact Qt transport, including touching spans.
+    if ranges.windows(2).all(|w| w[0].start + w[0].length <= w[1].start) {
+        return (!cancelled()).then_some(ranges);
+    }
     let n = ranges.len();
     let mut events = Vec::with_capacity(n.checked_mul(2)?);
-    for (i, &(a, b, _)) in ranges.iter().enumerate() {
-        events.push((a, n + i));
-        events.push((b, i));
+    for (i, span) in ranges.iter().enumerate() {
+        events.push((span.start as usize, n + i));
+        events.push(((span.start + span.length) as usize, i));
     }
+    // Move the first sweep cancellation poll ahead of the sort.
+    if cancelled() { return None; }
     events.sort_unstable();
     let mut active = std::collections::BTreeSet::new();
     let mut out = Vec::new();
     let mut last = 0;
     for (ordinal, (pos, key)) in events.into_iter().enumerate() {
-        if ordinal % 256 == 0 && cancelled() {
+        if ordinal != 0 && ordinal % 256 == 0 && cancelled() {
             return None;
         }
         if pos > last {
             if let Some(&(_, j)) = active.first() {
-                let (_, _, color) = ranges[j];
-                out.push(SyntaxSpan::new(last, pos - last, color));
+                let span: SyntaxSpan = ranges[j];
+                out.push(SyntaxSpan::rgb(last, pos - last, span.rgb));
             }
         }
         let begin = key >= n;
         let i = if begin { key - n } else { key };
-        let (a, b, _) = ranges[i];
+        let key = (ranges[i].length, i);
         if begin {
-            active.insert((b - a, i));
+            active.insert(key);
         } else {
-            active.remove(&(b - a, i));
+            active.remove(&key);
         }
         last = pos;
     }
     (!cancelled()).then_some(out)
 }
-pub fn language_names() -> Vec<&'static str> {
+// The loaded syntax set is immutable. Reuse one sorted list across manual
+// overrides and distant slices of the same detected document.
+pub fn language_names() -> &'static [&'static str] {
+    static NAMES: LazyLock<Vec<&'static str>> = LazyLock::new(build_language_names);
+    &NAMES
+}
+
+fn build_language_names() -> Vec<&'static str> {
     let mut names: Vec<_> = SYNTAX.syntaxes().iter().map(|s| s.name.as_str()).collect();
     names.extend([
         "Plain Text",
@@ -956,10 +968,14 @@ pub fn highlight_batch(
                 } else {
                     colors[0]
                 };
+                let mut start = pos;
                 let n = if name == "INI" && line.contains('=') {
                     line.split_once('=').unwrap().0.encode_utf16().count()
                 } else if name == "Dockerfile" {
-                    line.split_whitespace()
+                    // The directive begins after indentation. Count UTF-16
+                    // units, since the prefix can contain non-ASCII spaces.
+                    start += line[..line.len()-trimmed.len()].encode_utf16().count();
+                    trimmed.split_whitespace()
                         .next()
                         .unwrap_or("")
                         .encode_utf16()
@@ -967,7 +983,7 @@ pub fn highlight_batch(
                 } else {
                     len
                 };
-                spans.push(SyntaxSpan::rgb(pos, n, color));
+                spans.push(SyntaxSpan::rgb(start, n, color));
                 pos += len;
             }
         }
@@ -1474,6 +1490,20 @@ mod tests {
         }
     }
     #[test]
+    fn indented_directives_preserve_utf16_offsets() {
+        let mut cache = ParseCache::default();
+        let text = "# 😀\r\n\t\u{2003}RUN echo\n  FROM base";
+        for path in ["Dockerfile", "syntax:Dockerfile"] {
+            let b = highlight_batch(path, text, true, &mut cache, &|| false).unwrap();
+            assert_eq!(b.spans.iter().map(|s| (s.start,s.length)).collect::<Vec<_>>(),
+                       [(0,1),(8,3),(19,4)]);
+        }
+        assert_eq!(detect("syntax:Missing", text), "Plain Text");
+        for name in language_names() {
+            assert_eq!(detect(&format!("syntax:{name}"), ""), *name);
+        }
+    }
+    #[test]
     fn delimited_scratch() {
         let csv = "id,name,end\r\n1,\"😀,a\nb,c\",z\r\n";
         assert_eq!(detect("", csv), "CSV");
@@ -1585,6 +1615,22 @@ fn flatten_query_ranges_reference(ranges:&[(usize,usize,&'static str)],cancelled
 #[cfg(test)]
 mod packed_query_events_tests {
     use super::*;
+
+    fn flatten_query_ranges(
+        ranges: &[(usize,usize,&'static str)], cancelled: &dyn Fn() -> bool,
+    ) -> Option<Vec<SyntaxSpan>> {
+        resolve_captures(ranges.iter().map(|&(a,b,c)| SyntaxSpan::new(a,b-a,c)).collect(), cancelled)
+    }
+
+    #[test]
+    fn ordered_captures_reuse_worker_storage() {
+        let spans: Vec<_> = (0..32768).map(|i| SyntaxSpan::rgb(i*2,2,i as u32)).collect();
+        let address = spans.as_ptr();
+        let output = resolve_captures(spans, &|| false).unwrap();
+        assert_eq!(output.as_ptr(), address);
+        assert_eq!(output.len(), 32768);
+        assert!(resolve_captures(output, &|| true).is_none());
+    }
 
     #[test]
     fn packed_event_layout_and_exhaustive_capture_order() {

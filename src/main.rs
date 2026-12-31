@@ -158,6 +158,19 @@ mod tests {
         );
     }
     #[test]
+    fn worker_decode_can_retire_without_splitting_surrogates() {
+        let mut u = vec![65; 8191];
+        u.extend([0xd83d, 0xde00, 0xd800, 0, 0xdc00]);
+        u.extend("😀α".repeat(9000).encode_utf16());
+        assert_eq!(worker_text(&u, &|| false).unwrap(), String::from_utf16_lossy(&u));
+        let polls = std::cell::Cell::new(0);
+        assert!(worker_text(&u, &|| {
+            polls.set(polls.get()+1);
+            polls.get() == 2
+        }).is_none());
+        assert_eq!(polls.get(), 2);
+    }
+    #[test]
     fn short_prefix() {
         assert!(suggestions("hello", "h").is_empty());
     }
@@ -210,6 +223,22 @@ pub unsafe extern "C" fn syntax_cached(
 pub unsafe extern "C" fn syntax_cache_release_hidden(cache: *mut syntax::ParseCache) {
     unsafe { &mut *cache }.release_hidden();
 }
+// A retired viewport should not have to decode an entire stale snapshot.
+// Keep one decoder across polls so supplementary characters stay intact.
+fn worker_text(units: &[u16], cancelled: &dyn Fn() -> bool) -> Option<String> {
+    const INTERVAL: usize = 8192;
+    if units.len() <= INTERVAL {
+        return Some(String::from_utf16_lossy(units));
+    }
+    let mut output = String::with_capacity(units.len());
+    let mut chars = encoding::chars(units).peekable();
+    while chars.peek().is_some() {
+        if cancelled() { return None; }
+        output.extend(chars.by_ref().take(INTERVAL));
+    }
+    Some(output)
+}
+
 // Worker-only compact syntax transport. The UTF-16 slice is valid for
 // this call, cancellation is a borrowed atomic callback and the receiver
 // copies sorted ranges before the Rust vector is dropped.
@@ -234,11 +263,12 @@ pub unsafe extern "C" fn syntax_batch_utf16(
     if cancelled() {
         return;
     }
-    let text = if length == 0 {
-        String::new()
+    let units = if length == 0 {
+        &[][..]
     } else {
-        String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(units, length) })
+        unsafe { std::slice::from_raw_parts(units, length) }
     };
+    let Some(text) = worker_text(units, &cancelled) else { return; };
     if let Some(mut batch) = syntax::highlight_batch(
         unsafe { input(path) },
         &text,

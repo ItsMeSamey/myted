@@ -190,7 +190,7 @@ impl Target {
     }
 }
 
-fn chars(text: &[u16]) -> impl Iterator<Item = char> + '_ {
+pub(crate) fn chars(text: &[u16]) -> impl Iterator<Item = char> + '_ {
     char::decode_utf16(text.iter().copied()).map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
 }
 fn encoded_len(text: &[u16], target: Target, crlf: bool) -> usize {

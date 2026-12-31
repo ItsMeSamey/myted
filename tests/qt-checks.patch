@@ -77,7 +77,28 @@
 +            if(pixels.pixelColor(2,12).rgba()!=selectedBg.rgba()||pixels.pixelColor(12,12).rgba()!=selectedFg.rgba())return fail("menu color-group selected contrast");
          }
          // Real native menu layout: later shortcut cannot consume the
-@@ -3888,0 +3921,26 @@
+@@ -2070,0 +2103,20 @@
++        {
++            Editor e;e.resize(650,280);e.highlight->overrideLanguage="Dockerfile";
++            const auto header=QStringLiteral("# 😀\n");
++            e.setPlainText(header+QStringLiteral("  RUN echo demo\n").repeated(20000));
++            e.show();QApplication::processEvents();
++            e.highlight->setPresented(true);e.highlight->refresh();e.highlight->waitForHighlight();
++            const int p=header.size();
++            auto exact=[&](int spaces){
++                return e.highlight->revisionStyled()&&!colorAt(e,p+spaces-1).isValid()&&
++                    colorAt(e,p+spaces).isValid()&&colorAt(e,p+spaces+2).isValid()&&
++                    !colorAt(e,p+spaces+3).isValid();
++            };
++            if(!exact(2)){fprintf(stderr,"DOCKER_INDENT initial range failed\n");return false;}
++            QTextCursor c(e.document());c.setPosition(p);e.setTextCursor(c);e.view();
++            e.insertPlainText(QStringLiteral("  "));e.highlight->waitForHighlight();
++            if(!exact(4))return false;
++            e.undo();e.highlight->waitForHighlight();if(!exact(2))return false;
++            e.redo();e.highlight->waitForHighlight();if(!exact(4))return false;
++            fprintf(stderr,"DOCKER_INDENT PASS UTF16 directive range after edit, undo and redo\n");
++        }
+@@ -3888,0 +3941,26 @@
 +        // Exercise native Delete and replacement, with a reversed selection crossing LF.
 +        const int pos=65*(text.size()/130)-2;
 +        for(bool erase : {true,false}){
