@@ -7,6 +7,7 @@ use unicode_segmentation::UnicodeSegmentation;
 mod command_boundaries;
 use command_boundaries::{end, erase_targets, line_edit_blocks, start, word_targets};
 
+#[cfg(test)]
 fn line(t: &[u16], a: usize, b: usize) -> [usize; 2] {
     let last = if b > a && t[b - 1] == 10 {
         b
@@ -17,6 +18,7 @@ fn line(t: &[u16], a: usize, b: usize) -> [usize; 2] {
 }
 // Only the explicit Select Line command grows an already complete line
 // selection. Clipboard/other line-based operations keep line() semantics.
+#[cfg(test)]
 fn select_line(t: &[u16], a: usize, b: usize) -> [usize; 2] {
     let mut range = line(t, a, b);
     if a < b && range == [a, b] && b < t.len() && t[b - 1] == 10 {
@@ -369,20 +371,23 @@ fn command(t: &[u16], cursors: &[[usize; 2]], op: &str) -> Option<Value> {
     let mut ranges = vec![];
     let mut parts = vec![];
     let mut seen = BTreeSet::new();
+    if op == "line" {
+        for (from, to) in command_boundaries::line_blocks(t, cursors, true)? {
+            let range = [from, (to + 1).min(t.len())];
+            if seen.insert(range) { ranges.push(range); }
+        }
+        return Some(json!({"ranges": ranges, "text": ""}));
+    }
     for &[anchor, pos] in cursors {
         let (a, b) = (anchor.min(pos), anchor.max(pos));
         if b > t.len() {
             return None;
         }
         match op {
-            "line" => {
-                let range = select_line(t, a, b);
-                if seen.insert(range) { ranges.push(range); }
-            }
             "split" => {
                 let mut p = a;
                 loop {
-                    let q = end(t, p).min(b);
+                    let q = end(&t[..b], p);
                     if seen.insert([p, q]) {
                         ranges.push([p, q])
                     }
@@ -489,6 +494,43 @@ unsafe extern "C" fn editor_command(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn batched_line_selection_matches_individual_expansion() {
+        let t: Vec<_> = "😀a\r\n\nb́!\n尾".encode_utf16().collect();
+        let cursors: Vec<_> = (0..=t.len()).rev()
+            .flat_map(|a| (0..=t.len()).map(move |b| [a,b])).collect();
+        let mut seen = BTreeSet::new();
+        let expected: Vec<_> = cursors.iter()
+            .map(|&[a,b]| select_line(&t, a.min(b), a.max(b)))
+            .filter(|r| seen.insert(*r)).collect();
+        assert_eq!(command(&t, &cursors, "line").unwrap()["ranges"], json!(expected));
+        assert!(command(&t, &[[0,0],[0,t.len()+1]], "line").is_none());
+    }
+
+    #[test]
+    fn split_stops_at_reverse_selection_end_and_keeps_empty_rows() {
+        let t: Vec<_> = "😀a\r\n\nb́!\n尾".encode_utf16().collect();
+        let result = command(&t, &[[8, 0], [0, 6], [10, 10]], "split").unwrap();
+        assert_eq!(result["ranges"], json!([[0, 4], [5, 5], [6, 8], [10, 10]]));
+    }
+
+    #[test]
+    fn selection_scans_stay_bounded() {
+        let t = vec![120; 65536];
+        let cursors: Vec<_> = (0..1024).map(|i| [2*i+1, 2*i]).collect();
+        let scans = || command_boundaries::LINE_BOUNDARY_SCANS.with(|c| c.replace((0, 0)).1);
+        scans();
+        assert_eq!(command(&t, &cursors, "line").unwrap()["ranges"], json!([[0, t.len()]]));
+        let line_units = scans();
+        let expected: Vec<_> = cursors.iter().map(|&[b,a]| [a,b]).collect();
+        assert_eq!(command(&t, &cursors, "split").unwrap()["ranges"], json!(expected));
+        let split_units = scans();
+        // One backward scan from the last start and one forward from the first end.
+        assert_eq!(line_units, cursors.last().unwrap()[1] + t.len() - cursors[0][0]);
+        assert_eq!(split_units, cursors.len());
+    }
+
     #[test]
     fn cut_merges_only_overlapping_scalar_spans() {
         let t: Vec<_> = "a😀bXY".encode_utf16().collect();

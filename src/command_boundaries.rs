@@ -7,7 +7,7 @@ use unicode_segmentation::UnicodeSegmentation;
 // Per-thread accounting keeps unrelated parallel tests independent.
 #[cfg(test)]
 std::thread_local! {
-    static LINE_BOUNDARY_SCANS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+    pub(super) static LINE_BOUNDARY_SCANS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
 }
 #[cfg(test)]
 fn record_boundary_scan(units: usize) {
@@ -59,6 +59,12 @@ fn line_queries(
 // not scan a giant unrequested suffix, or an end-only query its prefix.
 // The result is in admission order and the caller keeps selection direction.
 pub(super) fn line_edit_blocks(t: &[u16], cursors: &[[usize; 2]]) -> Option<Vec<(usize, usize)>> {
+    line_blocks(t, cursors, false)
+}
+
+pub(super) fn line_blocks(
+    t: &[u16], cursors: &[[usize; 2]], grow_complete: bool,
+) -> Option<Vec<(usize, usize)>> {
     if cursors.iter().any(|&[a, b]| a.max(b) > t.len()) {
         return None;
     }
@@ -66,7 +72,11 @@ pub(super) fn line_edit_blocks(t: &[u16], cursors: &[[usize; 2]]) -> Option<Vec<
         let hi = a.max(b);
         // A nonempty selection ending just after LF owns the preceding
         // line. The boundary is already known; do not scan it at all.
-        (a != b && t[hi - 1] == 10).then(|| hi - 1)
+        let lo = a.min(b);
+        // Select Line extends a complete selection into the following line.
+        // Queue that end query with the others, even for overlapping spans.
+        let grow = grow_complete && hi < t.len() && (lo == 0 || t[lo - 1] == 10);
+        (lo != hi && t[hi - 1] == 10 && !grow).then(|| hi - 1)
     };
     // Keep the ordinary single-cursor command allocation/profile.
     if let &[[a, b]] = cursors {
