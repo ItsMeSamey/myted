@@ -1,3 +1,5 @@
+#[path = "parse_edit.rs"]
+mod parse_edit;
 use std::sync::LazyLock;
 use syntect::{
     easy::HighlightLines,
@@ -821,22 +823,18 @@ impl ParseCache {
             {
                 suffix -= 1;
             }
-            fn point(s: &[u8], n: usize) -> tree_sitter::Point {
-                let prefix = &s[..n];
-                tree_sitter::Point {
-                    row: prefix.iter().filter(|&&c| c == b'\n').count(),
-                    column: prefix.iter().rev().take_while(|&&c| c != b'\n').count(),
-                }
-            }
             let old_end = old.len() - suffix;
             let new_end = new.len() - suffix;
+            let [start_position, old_end_position, new_end_position] =
+                parse_edit::edit_positions(old, new, start, old_end, new_end)
+                    .map(|p| tree_sitter::Point { row: p.row, column: p.column });
             tree.edit(&tree_sitter::InputEdit {
                 start_byte: start,
                 old_end_byte: old_end,
                 new_end_byte: new_end,
-                start_position: point(old, start),
-                old_end_position: point(old, old_end),
-                new_end_position: point(new, new_end),
+                start_position,
+                old_end_position,
+                new_end_position,
             });
         }
         use std::ops::ControlFlow;
@@ -1730,6 +1728,57 @@ fn packed_query_events_real_grammar_parity() {
             let new=query_spans(name,&tree,text,&offsets,dark,&||false).unwrap();
             assert!(!old.is_empty(),"{name}");
             assert_eq!(old,new,"{name} dark={dark}");
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn incremental_parse_edit_points_real_grammar_parity() {
+    // This qualified entry must actually exercise the pinned native grammar,
+    // not pass by silently falling back to a lexical highlighter.
+    assert!(std::env::var_os("MYTED_TEST_GRAMMARS").is_some());
+    let lang = grammar("JSON").expect("private fixture must expose JSON grammar");
+    assert!(lang.query.is_some());
+    let prefix = format!("[\r\n{}", "  {\"name\":\"😀\",\"num\":1},\r\n".repeat(1024));
+    let texts = [
+        format!("{prefix}  {{\"value\":\"😀\"}}\r\n]"),
+        format!("{prefix}  {{\"value\":\"😃\"}}\r\n]"),
+        format!("{prefix}  {{\n\"value\":\"日\",\n\"extra\":true\n}}\r\n]"),
+        format!("{prefix}  {{\"value\":0}}]"),
+        format!(" \n{prefix}  {{\"value\":0}}]"),
+        "[]".to_owned(),
+        "{\"名\": [42, \"😀\"]}\r\n".to_owned(),
+    ];
+    let mut cache = ParseCache::default();
+    for text in &texts {
+        let incremental = cache.parse("JSON", text, &lang.language, &|| false).unwrap();
+        let fresh = ParseCache::default()
+            .parse("JSON", text, &lang.language, &|| false).unwrap();
+        assert!(!fresh.root_node().has_error());
+        assert!(!incremental.root_node().has_error());
+        let mut stack = vec![(incremental.root_node(), fresh.root_node())];
+        while let Some((a, b)) = stack.pop() {
+            assert_eq!(a.kind(), b.kind());
+            assert_eq!(a.is_named(), b.is_named());
+            assert_eq!(a.start_byte(), b.start_byte());
+            assert_eq!(a.end_byte(), b.end_byte());
+            assert_eq!(a.start_position(), b.start_position());
+            assert_eq!(a.end_position(), b.end_position());
+            assert_eq!(a.is_missing(), b.is_missing());
+            assert_eq!(a.is_error(), b.is_error());
+            assert_eq!(a.child_count(), b.child_count());
+            let mut ac = a.walk();
+            let mut bc = b.walk();
+            stack.extend(a.children(&mut ac).zip(b.children(&mut bc)));
+        }
+        let offsets = ByteOffsets::new(text, &|| false).unwrap();
+        for dark in [false, true] {
+            let from_incremental = query_spans("JSON", &incremental, text, &offsets, dark, &|| false).unwrap();
+            let from_fresh = query_spans("JSON", &fresh, text, &offsets, dark, &|| false).unwrap();
+            // Empty JSON arrays need not produce a nonempty capture list.
+            if text != "[]" { assert!(!from_fresh.is_empty()); }
+            assert_eq!(from_incremental, from_fresh);
         }
     }
 }
