@@ -1,12 +1,13 @@
 --- editor.hpp
 +++ editor.hpp
-@@ -100,3 +100,5 @@
+@@ -100,3 +100,6 @@
 +extern "C" char *mapped_job_finish(void *,void *,void *);
++extern "C" bool history_restore_root(void *,const char *,const unsigned short *,size_t);
  class Editor : public QPlainTextEdit {
 +    bool frameSaving=false;
      QWidget *gutter;
      QTimer caretHold;
-@@ -847,4 +849,34 @@
+@@ -847,4 +850,38 @@
      void undo() { jumpHistory(-2); }
      void redo() { jumpHistory(-3); }
 +    void installRoot(QTextDocument *fresh,void *root,void *pages,const QString &path){
@@ -27,6 +28,10 @@
 +        if(pages){pager_free(pager);pager=pages;mappedPath=path;}
 +        switching=false;
 +        if(!pages&&path.isEmpty())highlight->refresh();
++    }
++    void applyRecoveredRanges(const QJsonValue &ranges){
++        invalidateMapped();notifyHistory();
++        applyRanges(QJsonObject{{"ranges",ranges}});
 +    }
 +    void acceptNamedWrite(bool clean){notifyHistory();document()->setModified(!clean);}
 +    void beginPageTask(bool saving){ invalidateMapped();frameSaving=saving; }

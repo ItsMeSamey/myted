@@ -12,7 +12,8 @@
     struct PreparedRoot {
         std::unique_ptr<QTextDocument> document;
         std::unique_ptr<void,decltype(&history_free)> history{history_new(),history_free};
-        bool prepare(QString text){
+        QJsonValue recoveredRanges{QJsonValue::Undefined};
+        bool prepare(QString text,const QJsonObject &cache={}){
             // QTextDocument is reentrant. All layout and editing occur on
             // one thread at a time, with no widget attached during creation.
             document=std::make_unique<QTextDocument>();
@@ -22,6 +23,15 @@
             document->setModified(false);
             auto raw=document->toRawText();
             raw.replace(QChar::ParagraphSeparator,'\n');
+            // Validate against Qt's actual normalized text before adopting a
+            // checkpoint. A stale graph falls back to a fresh undo root.
+            if(!cache.isEmpty()&&history_restore_root(history.get(),
+                    QJsonDocument(cache).toJson(QJsonDocument::Compact).constData(),raw.utf16(),raw.size())){
+                const auto active=cache["nodes"].toArray().at(cache["current"].toInt()).toObject();
+                recoveredRanges=active["cursors"];
+                document->moveToThread(nullptr);
+                return true;
+            }
             const int cursor[]={0,0};
             const auto time=QDateTime::currentDateTime().toString(Qt::ISODateWithMs).toUtf8();
             const bool ready=history_record(history.get(),raw.utf16(),raw.size(),-1,0,raw.size(),time.constData(),cursor,1);
@@ -83,17 +93,18 @@
         }
     };
     QStringList openQueue;
-    bool opening=false;
+    bool opening=false,keepOpenFocus=false;
     void queueFiles(const QStringList &paths){
         for(const auto &path:paths)if(!path.isEmpty())openQueue.append(path);
         if(!opening&&!restoring)nextFile();
     }
     void nextFile(){
-        if(openQueue.isEmpty()){opening=false;return;}
+        if(openQueue.isEmpty()){opening=false;keepOpenFocus=false;return;}
         opening=true;
         const auto requested=openQueue.takeFirst();
         const QPointer<Editor> anchor=current().editor;
         const auto revision=anchor->document()->revision();
+        const auto ownership=anchor->mappedOwnershipEpoch();
         auto job=std::make_shared<OpenFile>();
         auto *progress=new QProgressDialog(tr("Opening file…"),tr("Cancel"),0,0,this);
         progress->setAttribute(Qt::WA_ShowWithoutActivating);
@@ -115,11 +126,13 @@
         auto finish=[=]{
             progress->hide();progress->deleteLater();
             QTimer::singleShot(0,this,[this]{nextFile();});
+            if(!anchor||current().editor!=anchor||anchor->document()->revision()!=revision||
+               anchor->mappedOwnershipEpoch()!=ownership)keepOpenFocus=true;
             if(job->canceled)return;
             if(job->path.isEmpty()){notify(job->meta["error"].toString(),10000);return;}
             if(destinations.contains(job->path)){notify("Destination save in progress");return;}
             auto existing=object(file_lookup(model.get(),job->path.toUtf8().constData()));
-            const bool focus=anchor&&current().editor==anchor&&anchor->document()->revision()==revision;
+            const bool focus=!keepOpenFocus;
             if(existing.contains("focus")){
                 if(focus){stack->setCurrentIndex(existing["focus"].toInt());updateUi();schedule(true);}
                 return;

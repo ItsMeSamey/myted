@@ -83,6 +83,24 @@ fn apply_edit(
 mod tests {
     use super::*;
     #[test]
+    fn restore_root_requires_exact_utf16_before_replacing_history() {
+        let mut source = History::new();
+        let text: Vec<_> = "😀日\n".encode_utf16().collect();
+        assert!(source.record_fixture(&text, -1, 0, text.len()));
+        let json = std::ffi::CString::new(serde_json::to_string(&source).unwrap()).unwrap();
+        let mut target = History::new();
+        let stale: Vec<_> = "😃日\n".encode_utf16().collect();
+        assert!(target.record_fixture(&stale, -1, 0, stale.len()));
+        let restore = |h: &mut History, raw: &[u16]| unsafe {
+            history_restore_root(h, json.as_ptr(), raw.as_ptr(), raw.len())
+        };
+        assert!(!restore(&mut target, &stale));
+        assert_eq!(target.text, stale);
+        assert!(restore(&mut target, &text));
+        assert_eq!(target.text, text);
+    }
+
+    #[test]
     fn unicode_delta_roundtrip() {
         for a in ["", "abc", "😀", "😃x", "a😀b", "日本語", "a\n"] {
             for b in ["", "abc", "😃", "😀x", "a😃b", "日本語", "a\n"] {
@@ -763,6 +781,21 @@ unsafe extern "C" fn history_record(
         )
     }
 }
+#[unsafe(no_mangle)]
+unsafe extern "C" fn history_restore_root(
+    h: &mut History,
+    json: *const c_char,
+    data: *const u16,
+    len: usize,
+) -> bool {
+    let expected = unsafe { std::slice::from_raw_parts(data, len) };
+    let Some(restored) = History::load(unsafe { super::input(json) }, expected) else {
+        return false;
+    };
+    *h = restored;
+    true
+}
+
 #[unsafe(no_mangle)]
 unsafe extern "C" fn history_load(h: &mut History, json: *const c_char) -> bool {
     if let Some(new) = History::load(unsafe { super::input(json) }, &h.text) {

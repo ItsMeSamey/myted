@@ -59,13 +59,19 @@
 +        if(!ready)e->setPlainText(text);
          e->document()->setModified(dirty);
          auto c = e->textCursor();
-@@ -354,5 +379,7 @@
+@@ -354,5 +379,13 @@
          schedule();
      }
 -    void open() { openPath(QFileDialog::getOpenFileName(this, "Open text file")); }
 +    #include "file-jobs.hpp"
 +    #include "recovery-jobs.hpp"
-+    void open() { queueFiles({QFileDialog::getOpenFileName(this, "Open text file")}); }
++    void open() {
++        auto *picker=new QFileDialog(this,tr("Open text file"));
++        picker->setAttribute(Qt::WA_DeleteOnClose);
++        picker->setFileMode(QFileDialog::ExistingFiles);
++        connect(picker,&QFileDialog::filesSelected,this,[this](const QStringList &paths){queueFiles(paths);});
++        picker->open();
++    }
      static constexpr qint64 pageBytes = 256 * 1024;
      enum PageRequest : qint64 { PreviousPage = -1, NextPage = -2, SavePage = -3 };
 @@ -397,11 +424,131 @@

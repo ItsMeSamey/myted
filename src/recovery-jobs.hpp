@@ -27,7 +27,8 @@
                 detached=!mapped;
             }
             const auto text=(mapped&&!dirty?meta:saved)["text"].toString();
-            if(!prepare(text))document.reset();
+            const auto cache=saved.take("history").toObject();
+            if(!prepare(text,(!mapped||same)?cache:QJsonObject{}))document.reset();
         }
     };
     void installRestored(RestoredFile &file){
@@ -48,7 +49,7 @@
                 QByteArray::fromHex(o["baseline"].toString().toLatin1()),std::move(editor),o["saved_len"],true);
         }
         auto *e=current().editor;
-        if(!file.mapped||file.same)e->loadHistory(o["history"].toObject());
+        if(!file.recoveredRanges.isUndefined())e->applyRecoveredRanges(file.recoveredRanges);
         e->highlight->overrideLanguage=o["syntax"].toString();
         e->highlight->refresh();
     }

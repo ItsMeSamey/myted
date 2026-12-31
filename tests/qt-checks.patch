@@ -1,6 +1,6 @@
 --- qt_checks.hpp
 +++ qt_checks.hpp
-@@ -13,0 +14,106 @@
+@@ -13,0 +14,123 @@
 +    explicit QtChecks(int delay=-1):Window(delay){}
 +    bool waitBatch(){
 +        QDeadlineTimer deadline(12000);
@@ -104,6 +104,23 @@
 +        if(restored->document()->isModified()||restored->toPlainText().toUtf8()!=page)return fail("mapped undo");
 +        restored->redo();
 +        if(!restored->document()->isModified()||!restored->toPlainText().startsWith("Q012"))return fail("mapped redo");
++        clean.open();
++        auto *openDialog=clean.findChild<QFileDialog*>();
++        if(!openDialog||!openDialog->isVisible())return fail("open dialog");
++        openDialog->reject();
++        if(clean.opening)return fail("open cancel");
++        clean.fileTestDelay=120;
++        const auto third=dir.filePath("third.txt"),fourth=dir.filePath("fourth.txt");
++        if(!QFile::copy(first,third)||!QFile::copy(second,fourth))return fail("open fixtures");
++        const auto beforeOpen=clean.docs.size();
++        clean.queueFiles({third,fourth});
++        if(!clean.opening)return fail("dispatch open");
++        auto selection=restored->textCursor();
++        selection.setPosition(6);selection.setPosition(1,QTextCursor::KeepAnchor);
++        restored->setTextCursor(selection);
++        if(!clean.waitFiles()||clean.docs.size()!=beforeOpen+2||
++           clean.current().editor!=restored||restored->textCursor().anchor()!=6||
++           restored->textCursor().position()!=1)return fail("pending selection");
 +        fprintf(stderr,"RECOVERY PASS exact mapped owner, active tab, dirty undo and redo\n");
 +        return true;
 +    }
