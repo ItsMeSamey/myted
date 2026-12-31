@@ -175,6 +175,28 @@ pub(super) fn word_targets(
     Some(targets)
 }
 
+// An interior boundary between two ASCII units resets grapheme context.
+// LF is already a logical delimiter here (including the CRLF case). Keep
+// at least one unit on either side of p when available so either direction
+// can resolve a caret inside a cluster. Never cap a cluster by distance.
+fn erase_window(t: &[u16], p: usize) -> (usize, usize) {
+    let mut from = p;
+    while from > 0 && t[from - 1] != 10 {
+        from -= 1;
+        if from > 0 && t[from - 1] < 128 && t[from] < 128 {
+            break;
+        }
+    }
+    let mut to = p;
+    while to < t.len() && t[to] != 10 {
+        to += 1;
+        if to < t.len() && t[to - 1] < 128 && t[to] < 128 {
+            break;
+        }
+    }
+    (from, to)
+}
+
 pub(super) fn erase_targets(
     t: &[u16],
     cursors: &[[usize; 2]],
@@ -203,7 +225,7 @@ pub(super) fn erase_targets(
             queries.push((p, slot));
         }
     }
-    line_queries(t, &mut queries, |from, to, group| {
+    let mut resolve = |from: usize, to: usize, group: &[(usize, usize)]| {
         let mut i = 0;
         if back {
             while i < group.len() && group[i].0 == from {
@@ -246,7 +268,14 @@ pub(super) fn erase_targets(
         for &(_, slot) in &group[n..] {
             out[slot] = [to, (to + 1).min(t.len())];
         }
-    });
+    };
+    if let &[(p, _)] = queries.as_slice() {
+        let (from, to) = erase_window(t, p);
+        resolve(from, to, &queries);
+    } else {
+        // Preserve one decode per line for dense multi-caret edits.
+        line_queries(t, &mut queries, resolve);
+    }
     Some(out)
 }
 
@@ -435,6 +464,27 @@ mod tests {
         }
         assert!(word_targets(&[], &[[1, 0]], true, false).is_none());
         assert!(erase_targets(&[], &[[0, 1]], true).is_none());
+    }
+    #[test]
+    fn local_erase_matches_full_line_at_every_caret() {
+        for sample in [
+            "ab👨‍👩‍👧cd é🇦🇺🇳🇿xy", "ab\u{600}cde\r\nfg", "abक्‍षcd", "a\n\nb",
+        ] {
+            let mut t: Vec<_> = sample.encode_utf16().collect();
+            t.extend([97, 98, 0xd800, 99, 100, 0xdc00, 10]);
+            for p in 0..=t.len() {
+                for back in [false, true] {
+                    assert_eq!(erase_targets(&t, &[[p, p]], back).unwrap(), [old_erase(&t, p, back)]);
+                }
+            }
+        }
+        let mut t = vec![97; 2_000_000];
+        t[1_000_000] = 0x301;
+        assert_eq!(erase_window(&t, 1_000_000), (999_999, 1_000_002));
+        for back in [false, true] {
+            assert_eq!(erase_targets(&t, &[[1_000_000; 2]], back).unwrap(),
+                [if back { [1_000_001, 999_999] } else { [999_999, 1_000_001] }]);
+        }
     }
     #[test]
     fn giant_line_single_decoding_group() {
