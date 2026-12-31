@@ -122,8 +122,9 @@ The shared UI is compiled into the application. The installed Qt SVG plugin rend
 
 ## Development
 
-The QA build uses GNU `patch` to apply `tests/theme-regions.patch` to a
-build-directory copy of the pinned widget fixture. The native style reserves
+The QA build uses GNU `patch` to apply `tests/qt-checks.patch` to a
+build-directory copy of the pinned widget fixture. It exercises 2,048 paired
+Return edits and their undo and redo through Qt. The native style reserves
 the outer column for the menu frame. The fixture checks the frame separately
 from row fills and checkmark colors. The verified UI cache and production
 sources remain unchanged.

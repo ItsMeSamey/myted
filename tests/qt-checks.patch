@@ -1,5 +1,22 @@
 --- qt_checks.hpp
 +++ qt_checks.hpp
+@@ -762,0 +763,16 @@
++        // Short lines beyond the lookback window must not exhaust Return's scan budget.
++        QList<Selection> many;
++        QList<int> original, expanded;
++        for(int i=0;i<2048;++i){
++            many.append(Selection{4*i+2,4*i+2});
++            if(i){original.append(4*i+2);expanded.append(9*i+5);}
++        }
++        const auto rows=QStringLiteral("\t[]\n").repeated(many.size());
++        const auto result=QStringLiteral("\t[\n\t\t\n\t]\n").repeated(many.size());
++        reset(rows,many);
++        QElapsedTimer timer;timer.start();enter();
++        fprintf(stderr,"SMART_RETURN 2048 pairs %lld us, units=%lld\n",
++            (long long)timer.nsecsElapsed()/1000,(long long)e.toPlainText().size());
++        if(!same(result,5,expanded,"many short lines"))return false;
++        e.undo();if(!same(rows,2,original,"many undo"))return false;
++        e.redo();if(!same(result,5,expanded,"many redo"))return false;
 @@ -1538,9 +1538,16 @@
              {QPainter p(&pixels);menu.style()->drawPrimitive(QStyle::PE_PanelMenu,&item,&p,&menu);}
              if(pixels.pixelColor(1,1).rgba()!=popup.rgba()||pixels.pixelColor(0,0).rgba()==popup.rgba())return fail("menu panel tint/frame");

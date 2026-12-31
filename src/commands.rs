@@ -250,14 +250,13 @@ struct LineGroup {
 }
 struct LineGroups {
     groups: Vec<LineGroup>,
-    targets: Vec<[usize; 2]>,
     #[cfg(test)]
     scanned: usize,
 }
 
 // Sort caret positions once and scan disjoint intervals monotonically.
 // Thousands of carets in one giant logical line share one boundary scan;
-// admission order is retained separately for cut primary and paste targets.
+// admission order determines the primary cut range.
 fn line_groups(t:&[u16], cursors:&[[usize;2]]) -> Option<LineGroups> {
     let mut sorted=Vec::with_capacity(cursors.len());
     for (slot,&[a,b]) in cursors.iter().enumerate() {
@@ -266,7 +265,7 @@ fn line_groups(t:&[u16], cursors:&[[usize;2]]) -> Option<LineGroups> {
     }
     sorted.sort_unstable();
     let mut out=LineGroups {
-        groups:Vec::new(),targets:vec![[0,0];cursors.len()],
+        groups:Vec::new(),
         #[cfg(test)]
         scanned:0,
     };
@@ -275,7 +274,6 @@ fn line_groups(t:&[u16], cursors:&[[usize;2]]) -> Option<LineGroups> {
             && pos<=last.delimiter
         {
             last.slot=last.slot.min(slot);
-            out.targets[slot]=[last.from,last.from];
             continue;
         }
         let scanned_to=out.groups.last().map_or(0,|g|g.to);
@@ -286,7 +284,6 @@ fn line_groups(t:&[u16], cursors:&[[usize;2]]) -> Option<LineGroups> {
         #[cfg(test)]
         {out.scanned+=pos-scanned_to+to-pos;}
         out.groups.push(LineGroup{from,to,delimiter,slot});
-        out.targets[slot]=[from,from];
     }
     Some(out)
 }
@@ -330,7 +327,13 @@ pub(crate) fn linewise_clipboard(t:&[u16],cursors:&[[usize;2]],limit:usize)->Opt
 }
 
 pub(crate) fn linewise_targets(t:&[u16],cursors:&[[usize;2]])->Option<Vec<[usize;2]>> {
-    Some(line_groups(t,cursors)?.targets)
+    // Paste only needs starts. Avoid scanning or allocating groups for line ends.
+    if cursors.iter().any(|&[a,b]| a != b || b > t.len()) { return None; }
+    if let &[[p,_]] = cursors { return Some(vec![[start(t,p); 2]]); }
+    let mut starts: Vec<_> = cursors.iter().enumerate().map(|(i,c)| (c[0],i)).collect();
+    let mut targets = vec![[0; 2]; cursors.len()];
+    command_boundaries::line_starts(t, &mut starts, |slot, from| targets[slot] = [from; 2]);
+    Some(targets)
 }
 
 fn command(t: &[u16], cursors: &[[usize; 2]], op: &str) -> Option<Value> {
@@ -378,6 +381,9 @@ fn command(t: &[u16], cursors: &[[usize; 2]], op: &str) -> Option<Value> {
         }
         return Some(json!({"ranges": ranges, "text": ""}));
     }
+    // Adjacent carets on one line share its insertion. Keep admission order
+    // for mixed selections, including tied insertion positions.
+    let mut duplicated_line = None;
     for &[anchor, pos] in cursors {
         let (a, b) = (anchor.min(pos), anchor.max(pos));
         if b > t.len() {
@@ -403,12 +409,14 @@ fn command(t: &[u16], cursors: &[[usize; 2]], op: &str) -> Option<Value> {
                 let range=scalar_edit_range(t,[anchor,pos]);
                 ranges.push(range);
                 if a == b {
+                    if duplicated_line.is_some_and(|(from, to)| from <= a && a <= to) {
+                        continue;
+                    }
                     let q = end(t, b);
                     if seen.insert([q, q]) {
-                        parts.push((
-                            q,
-                            format!("\n{}", String::from_utf16_lossy(&t[start(t, a)..q])),
-                        ))
+                        let from = start(t, a);
+                        duplicated_line = Some((from, q));
+                        parts.push((q, format!("\n{}", String::from_utf16_lossy(&t[from..q]))));
                     }
                 } else {
                     let [lo, hi] = [range[0].min(range[1]),range[0].max(range[1])];
@@ -513,6 +521,21 @@ mod tests {
         let t: Vec<_> = "😀a\r\n\nb́!\n尾".encode_utf16().collect();
         let result = command(&t, &[[8, 0], [0, 6], [10, 10]], "split").unwrap();
         assert_eq!(result["ranges"], json!([[0, 4], [5, 5], [6, 8], [10, 10]]));
+    }
+
+    #[test]
+    fn paste_targets_skip_unselected_suffix() {
+        let mut t = vec![120; 1 << 20];
+        t[4] = 10;
+        let scans = || command_boundaries::LINE_BOUNDARY_SCANS.with(|c| c.replace((0, 0)));
+        scans();
+        assert_eq!(linewise_targets(&t, &[[8,8],[2,2],[5,5],[4,4]]).unwrap(),
+                   [[5,5],[0,0],[5,5],[0,0]]);
+        assert_eq!(scans(), (2,8));
+        assert_eq!(linewise_targets(&t, &[[5,5]]).unwrap(), [[5,5]]);
+        assert_eq!(scans(), (1,1));
+        assert!(linewise_targets(&t, &[[1,2]]).is_none());
+        assert!(linewise_targets(&t, &[[t.len()+1;2]]).is_none());
     }
 
     #[test]
@@ -707,6 +730,18 @@ mod tests {
     }
 
     #[test]
+    fn duplicate_shares_long_line_with_reversed_carets() {
+        let t = vec![120; 65536];
+        let cursors: Vec<_> = (0..1024).rev().map(|i| [i,i]).collect();
+        let scans = || command_boundaries::LINE_BOUNDARY_SCANS.with(|c| c.replace((0, 0)));
+        scans();
+        let result = command(&t, &cursors, "duplicate").unwrap();
+        assert_eq!(scans(), (2,t.len()));
+        assert_eq!(result["ranges"], json!(cursors));
+        assert_eq!(result["edits"], json!([[t.len(),t.len(),format!("\n{}", "x".repeat(t.len()))]]));
+    }
+
+    #[test]
     fn duplicate_ranges_match_independent_reverse_insertions() {
         for (source,cursors,expected_edits,expected_ranges) in [
             ("ab cd",vec![[0,2],[5,3]],json!([[2,2,"ab"],[5,5,"cd"]]),json!([[0,4],[9,5]])),
@@ -776,7 +811,7 @@ mod tests {
         let cursors:Vec<_>=(0..10000).rev().map(|p|[p*10,p*10]).collect();
         let groups=line_groups(&t,&cursors).unwrap();
         assert_eq!(groups.groups.len(),1);assert_eq!(groups.scanned,t.len());
-        assert_eq!(groups.targets,vec![[0,0];cursors.len()]);
+        assert_eq!(linewise_targets(&t,&cursors).unwrap(),vec![[0,0];cursors.len()]);
         assert!(linewise_clipboard(&t,&cursors,t.len()).is_none());
         assert_eq!(linewise_clipboard(&t,&cursors,t.len()+1).unwrap()["ranges"],json!([[0,t.len()]]));
     }

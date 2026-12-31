@@ -31,7 +31,11 @@ pub(super) fn append(source: &[u16], start: usize, end: usize, out: &mut Vec<u16
             return Some((1, before.len()));
         }
     };
+    // rposition stops at the first preceding LF. Charging the whole
+    // window silently disabled indentation for batches of short lines.
+    let scanned = leading.len() + usize::from(leading.len() < before.len());
     let indent = &leading[..leading.iter().take_while(|&&c| c == SPACE || c == TAB).count()];
+    let work = scanned + indent.len() + usize::from(indent.len() < leading.len());
     let paired = start == end && start > 0 && source.get(start)
         .is_some_and(|&right| pair(source[start - 1], right));
     // Existing manual indent uses a tab; four spaces is the existing
@@ -46,9 +50,9 @@ pub(super) fn append(source: &[u16], start: usize, end: usize, out: &mut Vec<u16
         let caret = out.len() - offset;
         out.push(NL);
         out.extend_from_slice(indent);
-        Some((caret, before.len() + indent.len()))
+        Some((caret, work))
     } else {
-        Some((out.len() - offset, before.len() + indent.len()))
+        Some((out.len() - offset, work))
     }
 }
 
@@ -61,6 +65,15 @@ mod tests {
         let (caret, work) = append(&source, start, end, &mut out).unwrap();
         assert!(work <= MAX_LINE_LOOKBACK * 2);
         (String::from_utf16(&out).unwrap(), caret)
+    }
+    #[test]
+    fn lookback_charges_only_visited_units() {
+        let mut source = vec![120; MAX_LINE_LOOKBACK];
+        source.extend_from_slice(&[NL, TAB, 91, 93]);
+        let p = source.len() - 1;
+        // Reverse scan sees '[', TAB, LF. Indent scan sees TAB, '['.
+        assert_eq!(append(&source, p, p, &mut vec![]), Some((3, 5)));
+        assert_eq!(append(&source, 0, 0, &mut vec![]), Some((1, 0)));
     }
     #[test]
     fn exact_indent_and_bracket_middle_caret() {

@@ -95,7 +95,7 @@ fn main() {
     if std::env::var_os("CARGO_FEATURE_QA_FIXTURES").is_some() {
         // Keep the verified shared source tree immutable. Only the QA
         // translation unit sees the corrected menu frame/row pixel probes.
-        let patch = "tests/theme-regions.patch";
+        let patch = "tests/qt-checks.patch";
         println!("cargo:rerun-if-changed={patch}");
         let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
         let fixture = out.join("qt_checks.hpp");

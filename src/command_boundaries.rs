@@ -53,6 +53,23 @@ fn line_queries(
     }
 }
 
+pub(super) fn line_starts(
+    t: &[u16], starts: &mut [(usize, usize)], mut visit: impl FnMut(usize, usize),
+) {
+    // The last start query in a logical line discovers its boundary once.
+    // All earlier queries up to that boundary are covered by the same scan.
+    starts.sort_unstable();
+    let mut n = starts.len();
+    while n > 0 {
+        let from = start(t, starts[n - 1].0);
+        let first = starts[..n].partition_point(|&(pos, _)| pos < from);
+        for &(_, slot) in &starts[first..n] {
+            visit(slot, from);
+        }
+        n = first;
+    }
+}
+
 // Logical line edits (indent/unindent, move and delete) need only
 // the start of each selected span's first line and the end of its last
 // line. Batch the two directions independently: a start-only query must
@@ -93,18 +110,7 @@ pub(super) fn line_blocks(
             ends.push((a.max(b), slot));
         }
     }
-    // The last start query in a logical line discovers its boundary once.
-    // All earlier queries up to that boundary are covered by the same scan.
-    starts.sort_unstable();
-    let mut n = starts.len();
-    while n > 0 {
-        let from = start(t, starts[n - 1].0);
-        let first = starts[..n].partition_point(|&(pos, _)| pos < from);
-        for &(_, slot) in &starts[first..n] {
-            blocks[slot].0 = from;
-        }
-        n = first;
-    }
+    line_starts(t, &mut starts, |slot, from| blocks[slot].0 = from);
     // Dually, the first end query covers subsequent positions up to LF/EOF.
     ends.sort_unstable();
     let mut i = 0;
