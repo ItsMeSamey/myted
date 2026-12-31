@@ -316,15 +316,20 @@ fn search_with_stamp(
     path: &Path, needle: &[u8], origin: u64, backwards: bool,
     mut progress: impl FnMut(u64, u64) -> bool,
 ) -> io::Result<Option<(u64, FileStamp)>> {
-    let (mut f, meta) = crate::document::open_regular(path)?;
+    let (f, meta) = crate::document::open_regular(path)?;
     let stamp = FileStamp::from(&meta);
     let size = stamp.len;
     let origin = origin.min(size);
     if needle.is_empty() || needle.len() > PAGE {
         return Ok(None);
     }
-    let chunk = 8 * 1024 * 1024u64;
-    let mut buf = vec![0; chunk as usize + needle.len() - 1];
+    // Search one visual page at a time for ordinary queries. Bound
+    // overlap reads to 1/32 of the window even for a page-sized needle.
+    // All window sizes divide the existing progress/cancellation interval.
+    const REPORT: u64 = 8 * 1024 * 1024;
+    let overlap = (needle.len() - 1) as u64;
+    let chunk = (PAGE as u64).max((overlap * 32).next_power_of_two());
+    let mut buf = vec![0; size.min(chunk + overlap) as usize];
     let finder = memchr::memmem::Finder::new(needle);
     let reverse = memchr::memmem::FinderRev::new(needle);
     let ranges = if backwards {
@@ -341,12 +346,10 @@ fn search_with_stamp(
             } else {
                 (at, (at + chunk).min(hi))
             };
-            let len = (size - start).min(end - start + needle.len() as u64 - 1) as usize;
-            f.seek(SeekFrom::Start(start))?;
-            f.read_exact(&mut buf[..len])?;
+            let len = (size - start).min(end - start + overlap) as usize;
+            read_window(&f, start, &mut buf[..len])?;
             let found = if backwards {
-                let max = (end - start) as usize + needle.len() - 1;
-                reverse.rfind(&buf[..len.min(max)])
+                reverse.rfind(&buf[..len])
             } else {
                 finder.find(&buf[..len])
             };
@@ -360,7 +363,10 @@ fn search_with_stamp(
                 }
             }
             done += end - start;
-            if !progress(done, size) {
+            // Preserve the original callback positions on each side of
+            // the wrap point. The callback may run arbitrary UI events.
+            let covered = if backwards { hi - start } else { end - lo };
+            if (covered == hi - lo || covered % REPORT == 0) && !progress(done, size) {
                 return Ok(None);
             }
             at = if backwards { start } else { end };
@@ -683,6 +689,39 @@ mod search_stability_tests {
         if with_match { f.write_all_at(NEEDLE, AT).unwrap(); }
         (path,f)
     }
+    #[test]
+    fn search_windows_preserve_crossing_matches_and_wrap_progress() {
+        let dir = tempfile::tempdir().unwrap();
+        let page = large::PAGE as u64;
+        for (i, needle) in ["😀\r\n漢".as_bytes(), &vec![b'x'; 8194][..]].into_iter().enumerate() {
+            let (path, f) = file(&dir, &format!("seam-{i}"), false);
+            let seam = page << i;
+            let first = seam - 2;
+            let last = SIZE - seam - 2;
+            f.write_all_at(needle, first).unwrap();
+            f.write_all_at(needle, last).unwrap();
+            for (origin, backwards, expected) in [
+                (0, false, first), (SIZE, true, last),
+                (first + 1, false, last), (last, true, first),
+                (last + 1, false, first), (first, true, last),
+            ] {
+                assert_eq!(large::search(&path, needle, origin, backwards, |_, _| true).unwrap(),
+                           Some(expected));
+            }
+        }
+        let (path, _) = file(&dir, "progress", false);
+        for (origin, backwards) in [(123, false), (SIZE - 123, true)] {
+            let mut positions = Vec::new();
+            let result = large::search(&path, b"absent", origin, backwards, |done, total| {
+                assert_eq!(total, SIZE);
+                positions.push(done);
+                true
+            }).unwrap();
+            assert_eq!(result, None);
+            assert_eq!(positions, [CHUNK, SIZE - 123, SIZE]);
+        }
+    }
+
     #[test]
     fn reject_replaced_path_before_hit() {
         let dir=tempfile::tempdir().unwrap();
