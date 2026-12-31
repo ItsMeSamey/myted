@@ -385,6 +385,14 @@ impl History {
         Some(())
     }
 
+    pub(crate) fn revision(&self) -> i32 { self.current }
+    pub(crate) fn has_saved_revision(&self) -> bool { self.saved >= 0 }
+
+    pub(crate) fn mark_written(&mut self, revision: i32) -> bool {
+        self.saved = revision;
+        self.current == revision
+    }
+
     pub fn len(&self) -> usize {
         self.nodes.len()
     }

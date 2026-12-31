@@ -1,0 +1,30 @@
+--- editor.hpp
++++ editor.hpp
+@@ -100,3 +100,5 @@
++extern "C" char *mapped_job_finish(void *,void *,void *);
+ class Editor : public QPlainTextEdit {
++    bool frameSaving=false;
+     QWidget *gutter;
+     QTimer caretHold;
+@@ -847,4 +849,14 @@
+     void undo() { jumpHistory(-2); }
+     void redo() { jumpHistory(-3); }
++    void beginPageTask(bool saving){ invalidateMapped();frameSaving=saving; }
++    void endPageTask(){ frameSaving=false; }
++    QJsonObject finishPageTask(void *job){
++        return object(mapped_job_finish(job,pager,history));
++    }
++    void acceptPageWrite(bool clean){
++        notifyHistory();
++        document()->setModified(!clean);
++        if(clean)setReadOnly(true);
++    }
+     void markSaved() {
+         history_saved(history);notifyHistory();
+@@ -914,4 +926,6 @@
+     }
+     void mappedLinewise(int op,const QString &paste={}){
++        // Expanding a frame would replace the history owned by the write.
++        if(frameSaving){if(mappedError)mappedError(tr("Page save in progress"));return;}
+         invalidateMapped();
+         if(mappedPath.isEmpty()||retired_||switching||changeCount||(op!=0&&isReadOnly())||

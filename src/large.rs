@@ -468,7 +468,7 @@ const COPY_CHUNK: usize = 1024 * 1024;
 // A filesystem can decline extent queries. Resume buffered copying at
 // the same logical offset in that case, even after a successful seek.
 fn copy_range(source: &File, target: &mut File, range: std::ops::Range<u64>,
-              mut sparse: bool, buf: &mut [u8]) -> io::Result<()> {
+              mut sparse: bool, buf: &mut [u8], check: &dyn Fn(bool) -> io::Result<()>) -> io::Result<()> {
     use rustix::fs::{seek, SeekFrom::{Data, Hole}};
     use std::io::Write;
     let mut at = range.start;
@@ -493,6 +493,7 @@ fn copy_range(source: &File, target: &mut File, range: std::ops::Range<u64>,
             }
         }
         while at < stop {
+            check(false)?;
             let n = (stop - at).min(buf.len() as u64) as usize;
             read_window(source, at, &mut buf[..n])?;
             if buf[..n].iter().all(|&b| b == 0) {
@@ -516,7 +517,7 @@ fn mapped_save_error(path: &Path, operation: &str, error: io::Error) -> io::Erro
     ))
 }
 
-fn sync_saved_parent(path: &Path, parent: &Path) -> Option<String> {
+pub(crate) fn sync_saved_parent(path: &Path, parent: &Path) -> Option<String> {
     let (operation, error) = match File::open(parent) {
         Err(e) => ("open", e),
         Ok(dir) => ("sync", dir.sync_all().err()?),
@@ -527,6 +528,7 @@ fn sync_saved_parent(path: &Path, parent: &Path) -> Option<String> {
     ))
 }
 
+#[cfg(test)]
 pub(crate) fn replace_page(
     path: &Path,
     expected: FileStamp,
@@ -534,6 +536,14 @@ pub(crate) fn replace_page(
     original: &[u8],
     replacement: &[u8],
 ) -> io::Result<PageSave> {
+    replace_page_checked(path, expected, offset, original, replacement, &|_| Ok(()))
+}
+
+pub(crate) fn replace_page_checked(
+    path: &Path, expected: FileStamp, offset: u64, original: &[u8], replacement: &[u8],
+    check: &dyn Fn(bool) -> io::Result<()>,
+) -> io::Result<PageSave> {
+    check(false)?;
     use std::io::Write;
     let changed = || io::Error::other(format!("Mapped file changed on disk: '{}'", path.display()));
     let context = |operation, error| mapped_save_error(path, operation, error);
@@ -564,6 +574,7 @@ pub(crate) fn replace_page(
     // still verified. Never copy the rest of a mapped file for this save.
     if original == replacement {
         verify_file(path, &source, expected).map_err(|e| context("verify the unchanged original", e))?;
+        check(true)?;
         return Ok(PageSave { stamp: expected, warning: None });
     }
     let before=previous_byte(&source,offset,size).map_err(|e| context("read the preceding byte of", e))?;
@@ -585,10 +596,10 @@ pub(crate) fn replace_page(
         .map_err(|e| context("create a temporary replacement for", e))?;
     let sparse = baseline.blocks().saturating_mul(512) < size;
     buf.resize(offset.max(size - end).min(COPY_CHUNK as u64) as usize, 0);
-    copy_range(&source, tmp.as_file_mut(), 0..offset, sparse, &mut buf)
+    copy_range(&source, tmp.as_file_mut(), 0..offset, sparse, &mut buf, check)
         .map_err(|e| context("copy the unchanged prefix of", e))?;
     tmp.write_all(replacement).map_err(|e| context("write the replacement page of", e))?;
-    copy_range(&source, tmp.as_file_mut(), end..size, sparse, &mut buf)
+    copy_range(&source, tmp.as_file_mut(), end..size, sparse, &mut buf, check)
         .map_err(|e| context("copy the unchanged suffix of", e))?;
     let final_len = size
         .checked_sub(original.len() as u64)
@@ -597,11 +608,14 @@ pub(crate) fn replace_page(
     tmp.as_file().set_len(final_len).map_err(|e| context("set the replacement size of", e))?;
     tmp.as_file().set_permissions(baseline.permissions())
         .map_err(|e| context("preserve the permissions of", e))?;
+    check(false)?;
     tmp.as_file().sync_all().map_err(|e| context("sync the temporary replacement for", e))?;
     let current = std::fs::metadata(path).map_err(|e| context("recheck the original before replacing", e))?;
     if FileStamp::from(&current) != expected {
         return Err(changed());
     }
+    // Cancellation and commit compete for one irreversible transition.
+    check(true)?;
     let saved = tmp.persist(path).map_err(|e| context("commit the replacement of", e.error))?;
     // Rename already succeeded. A directory-sync failure is a durability
     // warning, not an uncommitted write: the pager must adopt the new stamp.
@@ -631,7 +645,7 @@ mod replace_tests {
             for range in [1..65535, 4094..49155, 10000..30000, 49157..65536] {
                 let mut out = tempfile::tempfile().unwrap();
                 out.seek(SeekFrom::Start(7)).unwrap();
-                copy_range(&source, &mut out, range.clone(), sparse, &mut [0; 509]).unwrap();
+                copy_range(&source, &mut out, range.clone(), sparse, &mut [0; 509], &|_| Ok(())).unwrap();
                 let len = range.end - range.start;
                 assert_eq!(out.stream_position().unwrap(), len + 7);
                 out.set_len(len + 7).unwrap();
@@ -640,7 +654,7 @@ mod replace_tests {
                 assert_eq!(observed, &bytes[range.start as usize..range.end as usize]);
             }
             let mut out = tempfile::tempfile().unwrap();
-            let err = copy_range(&source, &mut out, 65535..65537, sparse, &mut [0; 8]).unwrap_err();
+            let err = copy_range(&source, &mut out, 65535..65537, sparse, &mut [0; 8], &|_| Ok(())).unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
         }
     }

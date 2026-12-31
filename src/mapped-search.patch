@@ -1,6 +1,166 @@
 --- ui.cpp
 +++ ui.cpp
-@@ -754,10 +754,12 @@
+@@ -10,0 +11,7 @@
++
++extern "C" {
++void *mapped_job_new(const void *,const void *,const char *,qint64);
++void mapped_job_run(void *,void *,bool (*)(void *,bool));
++void mapped_job_free(void *);
++void mapped_job_hit(void *,const void *);
++}
+@@ -397,11 +404,125 @@
+     }
+     bool loadPage(Doc &d, qint64 offset) { return updatePage(d, qMax(qint64(0), offset)); }
++    // A cancel request can win until Rust reaches the atomic replace.
++    // Once commit wins, always consume its receipt, even on a hidden tab.
++    struct PageTask {
++        enum Phase { Running, Canceled, Committing };
++        std::atomic<Phase> phase{Running};
++        std::unique_ptr<void,decltype(&mapped_job_free)> job{nullptr,&mapped_job_free};
++#ifdef MYTED_QA_FIXTURES
++        int delay=0, checks=0;
++#endif
++        qint64 request=0;
++        quint64 epoch=0;
++        bool saving=false, closeAfter=false, saveAgain=false;
++        void cancel(){
++            auto expected=Running;
++            phase.compare_exchange_strong(expected,Canceled);
++        }
++        static bool allow(void *ctx,bool commit){
++            auto *task=static_cast<PageTask*>(ctx);
++#ifdef MYTED_QA_FIXTURES
++            if(task->delay&&++task->checks==(task->saving?4:1))QThread::msleep(task->delay);
++#endif
++            auto &phase=task->phase;
++            auto expected=Running;
++            return commit?phase.compare_exchange_strong(expected,Committing):phase==Running;
++        }
++    };
++    QHash<Editor*,std::shared_ptr<PageTask>> pageTasks;
++#ifdef MYTED_QA_FIXTURES
++    int mappedTestDelay=0;
++#endif
++    bool savingPage(Editor *editor) const {
++        const auto task=pageTasks.value(editor);
++        return task&&task->saving;
++    }
++    void startPage(Doc &d,qint64 request,bool closeAfter=false){
++        const bool saving=request==SavePage;
++        auto *key=d.editor;
++        if(auto pending=pageTasks.value(key)){
++            if(pending->saving){
++                if(saving)pending->saveAgain=true;
++                else notify("Page save in progress");
++                return;
++            }
++            if(!saving&&pending->phase==PageTask::Running&&pending->request==request&&
++               pending->epoch==key->mappedOwnershipEpoch())return;
++            pending->cancel();
++        }
++        if(!saving&&key->document()->isModified()){
++            notify("Save or discard page edits before navigating");
++            return;
++        }
++        ++largeSearchEpoch;
++        auto task=std::make_shared<PageTask>();
++        task->saving=saving;
++        task->closeAfter=closeAfter;
++        pageTasks.insert(key,task);
++        const auto path=d.path;
++        QPointer<Editor> owner(key);
++        key->beginPageTask(saving);
++        const auto epoch=key->mappedOwnershipEpoch();
++        task->epoch=epoch;
++        task->request=request;
++        const auto view=key->view();
++        task->job.reset(mapped_job_new(view.pager,view.history,path.toUtf8().constData(),request));
++        auto *watcher=new QFutureWatcher<void>(this);
++        auto *progress=new QProgressDialog(saving?tr("Saving %1…").arg(d.name):tr("Loading page…"),
++                                           tr("Cancel"),0,0,this);
++        progress->setAttribute(Qt::WA_ShowWithoutActivating);
++        progress->setWindowModality(Qt::NonModal);
++        progress->setAutoClose(false);
++        connect(progress,&QProgressDialog::canceled,watcher,[task]{task->cancel();});
++        connect(watcher,&QObject::destroyed,[task]{task->cancel();});
++        connect(watcher,&QFutureWatcher<void>::finished,this,[=]{
++            watcher->deleteLater();
++            progress->hide();
++            progress->deleteLater();
++            if(pageTasks.value(key)!=task)return;
++            pageTasks.remove(key);
++            if(!owner||owner->retired())return;
++            owner->endPageTask();
++            if(task->phase==PageTask::Canceled)return;
++            if(!saving&&(stack->currentIndex()<0||current().editor!=key||
++                         owner->mappedOwnershipEpoch()!=epoch||owner->document()->isModified()))return;
++            for(auto &doc:docs)if(doc.editor==key&&doc.path==path){
++                const auto page=owner->finishPageTask(task->job.get());
++                if(page.contains("error")){notify(page["error"].toString());return;}
++                if(!saving){
++                    applyPage(doc,page,request);
++                    if(request==PreviousPage){
++                        auto *bar=owner->verticalScrollBar();
++                        bar->setValue(bar->maximum());
++                    }
++                    return;
++                }
++                pageMetadata(doc,page);
++                const bool clean=page["clean"].toBool();
++                owner->acceptPageWrite(clean);
++                updateUi();
++                schedule();
++                const auto warning=page["warning"].toString();
++                if(!warning.isEmpty())notify(warning,10000);
++                else if(!clean&&task->saveAgain)startPage(doc,SavePage,task->closeAfter);
++                else if(clean&&task->closeAfter&&current().editor==key)closeDoc();
++                return;
++            }
++        });
++        progress->show();
++#ifdef MYTED_QA_FIXTURES
++        task->delay=mappedTestDelay;
++#endif
++        // Leave the global pool available for highlighting and search.
++        static QThreadPool pagePool;
++        pagePool.setMaxThreadCount(2);
++        watcher->setFuture(QtConcurrent::run(&pagePool,[task]{
++            mapped_job_run(task->job.get(),task.get(),PageTask::allow);
++        }));
++    }
+     void navigatePage(Doc &d, bool down) {
+         if (!d.largeSize || (down ? !d.canNext : !d.canPrev))
+             return;
+-        if (updatePage(d, down ? NextPage : PreviousPage) && !down) {
+-            auto *bar = d.editor->verticalScrollBar();
+-            bar->setValue(bar->maximum());
+-        }
++        startPage(d,down?NextPage:PreviousPage);
+     }
+     bool openLarge(QString path, qint64 offset = 0,const QJsonObject *saved=nullptr,bool *same=nullptr) {
+@@ -516,5 +637,6 @@
+                 return false;
+             }
+-            return saveMapped(d);
++            if(d.editor->document()->isModified()||savingPage(d.editor))startPage(d,SavePage);
++            return true;
+         }
+         auto path = d.path;
+@@ -724,4 +846,5 @@
+     void closeDoc() {
+ #endif
++        if(savingPage(current().editor)){notify("Page save in progress");return;}
+         bool keep = false;
+         if (current().editor->document()->isModified()) {
+@@ -733,4 +856,7 @@
+             if (answer != Keep && answer != QMessageBox::Save && answer != QMessageBox::Discard)
+                 return;
++            if(answer==QMessageBox::Save&&current().largeSize){
++                startPage(current(),SavePage,true);return;
++            }
+             if (answer == QMessageBox::Save && !save())
+                 return;
+@@ -754,12 +880,16 @@
          updateUi();
      }
 -    bool findLarge(const QString &needle, bool /*sensitive*/, bool backwards = false) {
@@ -16,7 +176,11 @@
 +            notify("Save or discard page edits before navigating");return complete(false);
          }
          const auto path=d.path;
-@@ -779,45 +781,68 @@
++        if(savingPage(d.editor)){notify("Page save in progress");return complete(false);}
++        if(auto pending=pageTasks.value(d.editor))pending->cancel();
+         const auto generation=++largeSearchEpoch;
+         QPointer<Editor> editor = d.editor;
+@@ -779,45 +909,72 @@
          auto c = editor->textCursor();
          auto origin = editor->origin(backwards ? c.selectionStart() : c.selectionEnd());
 +
@@ -25,8 +189,11 @@
 +            std::atomic_int percent{0};
 +            std::unique_ptr<void,decltype(&large_search_hit_free)> hit{nullptr,&large_search_hit_free};
 +            QString failure;
++            std::unique_ptr<void,decltype(&mapped_job_free)> page{nullptr,&mapped_job_free};
 +        };
 +        auto job=std::make_shared<Search>();
++        const auto view=editor->view();
++        job->page.reset(mapped_job_new(view.pager,view.history,path.toUtf8().constData(),0));
 +        auto *watcher=new QFutureWatcher<void>(this);
          QPointer<QProgressDialog> progress=new QProgressDialog("Searching large file...", "Cancel", 0, 100, this);
 -        const auto retireProgress=qScopeGuard([&progress]{if(progress)delete progress.data();});
@@ -92,7 +259,7 @@
 +            if(progress){progress->hide();progress->deleteLater();}
 +            if(!progress||progress->wasCanceled()||job->canceled||!active())return complete(false);
 +            if(!job->hit){notify(job->failure.isEmpty()?QStringLiteral("No further match"):job->failure);return complete(false);}
-+            auto page=editor->pageFromSearch(path,job->hit.get());
++            auto page=editor->finishPageTask(job->page.get());
 +            if(page.contains("error")){notify(page["error"].toString());return complete(false);}
 +            auto &doc=current();
 +            applyPage(doc,page,0);
@@ -119,7 +286,23 @@
 +            char *error=nullptr;
 +            job->hit.reset(large_search_owned(path.toUtf8().constData(),query.constData(),query.size(),
 +                                             origin,backwards,callback,job.get(),&error));
++            if(job->hit&&!job->canceled)mapped_job_hit(job->page.get(),job->hit.get());
 +            if(error)job->failure=QString::fromUtf8(take(error));
 +        }));
      }
      void findAgain(bool backwards) {
+@@ -1359,5 +1516,5 @@
+                 auto n = value.toLongLong(&valid);
+                 if (valid)
+-                    loadPage(d, n);
++                    startPage(d,qMax(qint64(0),n));
+             }
+         });
+@@ -1658,4 +1815,7 @@
+ protected:
+     void closeEvent(QCloseEvent *e) override {
++        for(const auto &task:std::as_const(pageTasks))if(task->saving){
++            notify("Page save in progress");e->ignore();return;
++        }
+         if (persist())
+             e->accept();

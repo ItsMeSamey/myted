@@ -123,10 +123,25 @@ The shared UI is compiled into the application. The installed Qt SVG plugin rend
 ## Development
 
 Both builds require GNU `patch` (included in the Arch build dependencies).
-They apply `src/mapped-search.patch` to a private build copy of the pinned
-MyTed window. Large-file searches run on Qt’s worker pool. A nonmodal
-dialog shows progress and allows cancellation. Only the owning editor can
-apply a result, after rechecking the request, document and file identity.
+They apply `src/mapped-search.patch` and `src/mapped-editor.patch` to
+private build copies of the pinned MyTed window and editor. Mapped search,
+page navigation and mapped saves use Qt’s worker pool. A nonmodal dialog
+allows cancellation. Only the owning editor can apply a result. Page loads
+recheck the request, document and file identity before replacing the view.
+
+A mapped save captures one undo revision. Typing can continue, and undoing
+back to the submitted revision restores its clean state after a successful
+write. Cancel can stop a staged replacement before commit. After commit the
+editor must consume its new backing identity. A directory sync warning keeps
+the page dirty so a retry can confirm durability without rewriting the file.
+Frame-changing line operations and closing the saving buffer wait for the
+save to finish. Other buffers remain available.
+
+Run `MYTED_DENSE_PAGE_SMOKE=1` in an isolated QA environment to exercise
+typing, navigation, undo, cancellation and replacement races with a delayed
+33 MiB save. The fixture reports process-wide write characters and peak
+resident memory from Linux procfs. These counters include application
+overhead and do not measure physical disk traffic.
 
 Run the offscreen QA binary with `MYTED_LARGE_SMOKE=1` in an isolated
 state and temporary directory on a sparse-capable filesystem. The 3 GiB

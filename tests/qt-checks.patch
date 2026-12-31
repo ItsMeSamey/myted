@@ -17,7 +17,11 @@
 +        if(!same(result,5,expanded,"many short lines"))return false;
 +        e.undo();if(!same(rows,2,original,"many undo"))return false;
 +        e.redo();if(!same(result,5,expanded,"many redo"))return false;
-@@ -1538,9 +1538,16 @@
+@@ -953,0 +970,1 @@
++        if(!waitPageTask())return fail("mapped page timeout");
+@@ -955,0 +973,1 @@
++        if(!waitPageTask())return fail("mapped page timeout");
+@@ -1538,9 +1556,16 @@
              {QPainter p(&pixels);menu.style()->drawPrimitive(QStyle::PE_PanelMenu,&item,&p,&menu);}
              if(pixels.pixelColor(1,1).rgba()!=popup.rgba()||pixels.pixelColor(0,0).rgba()==popup.rgba())return fail("menu panel tint/frame");
 +            // The first column belongs to the panel. Clear an interior
@@ -36,7 +40,7 @@
 +            if(pixels.pixelColor(2,12).rgba()!=smallthingz::ChromePalette::mix(popup,native.color(QPalette::Highlight),.32).rgba())return fail("subtle square selection");
          }
          // Distinguish the effective menu color groups; a solid checked
-@@ -1565,4 +1572,7 @@
+@@ -1565,4 +1590,7 @@
          item.menuItemType=QStyleOptionMenuItem::Normal;
          item.menuHasCheckableItems=true;item.checkType=QStyleOptionMenuItem::Exclusive;item.checked=true;
 +        // With a real menu its palette controls the surface, even for a
@@ -44,7 +48,7 @@
 +        for(bool widget:{true,false})
          for(auto group:{QPalette::Active,QPalette::Inactive,QPalette::Disabled}){
              const bool enabled=group!=QPalette::Disabled;
-@@ -1571,17 +1581,23 @@
+@@ -1571,17 +1599,23 @@
              item.palette.setCurrentColorGroup(enabled?group:QPalette::Active);
              item.state=enabled?QStyle::State_Enabled:QStyle::State_None;
 -            const auto surface=smallthingz::ChromePalette::color(grouped,group,smallthingz::ChromePalette::Region::Chrome);
@@ -77,7 +81,7 @@
 +            if(pixels.pixelColor(2,12).rgba()!=selectedBg.rgba()||pixels.pixelColor(12,12).rgba()!=selectedFg.rgba())return fail("menu color-group selected contrast");
          }
          // Real native menu layout: later shortcut cannot consume the
-@@ -2070,0 +2103,20 @@
+@@ -2070,0 +2105,20 @@
 +        {
 +            Editor e;e.resize(650,280);e.highlight->overrideLanguage="Dockerfile";
 +            const auto header=QStringLiteral("# 😀\n");
@@ -98,7 +102,104 @@
 +            e.redo();e.highlight->waitForHighlight();if(!exact(4))return false;
 +            fprintf(stderr,"DOCKER_INDENT PASS UTF16 directive range after edit, undo and redo\n");
 +        }
-@@ -2848,0 +2901,35 @@
+@@ -2823,0 +2878,96 @@
++    bool waitPageTask(){
++        QElapsedTimer elapsed;elapsed.start();
++        while(!pageTasks.isEmpty()&&elapsed.elapsed()<10000){
++            QApplication::processEvents(QEventLoop::AllEvents,10);
++            QThread::msleep(1);
++        }
++        return pageTasks.isEmpty();
++    }
++    bool densePageSmoke(){
++        QTemporaryDir tmp;
++        const auto path=tmp.filePath("dense.txt");
++        QFile f(path);
++        if(!tmp.isValid()||!f.open(QIODevice::WriteOnly))return false;
++        const auto chunk=QByteArray("0123456789abcde\n").repeated(65536);
++        for(int i=0;i<33;i++)if(f.write(chunk)!=chunk.size())return false;
++        f.close();
++        openPath(path);
++        auto &d=current();
++        auto *e=d.editor;
++        if(!d.largeSize||!enablePageEdit(d))return false;
++        auto key=[e](int code,QString text){
++            QKeyEvent event(QEvent::KeyPress,code,Qt::NoModifier,text);
++            QApplication::sendEvent(e,&event);
++        };
++        auto prefix=[&]{
++            QFile read(path);
++            return read.open(QIODevice::ReadOnly)?read.read(4):QByteArray();
++        };
++        struct Probe:QObject{
++            QElapsedTimer clock;
++            qint64 first=-1;
++            bool eventFilter(QObject*,QEvent *event)override{
++                if(first<0&&event->type()==QEvent::Paint)first=clock.nsecsElapsed()/1000;
++                return false;
++            }
++        } probe;
++        key(Qt::Key_X,"x");
++        mappedTestDelay=180;
++        auto counter=[](QString name,QByteArray field)->qint64{
++            QFile f(name);
++            if(f.open(QIODevice::ReadOnly))for(auto line:f.readAll().split('\n')){
++                if(line.startsWith(field))return line.simplified().split(' ').value(1).toLongLong();
++            }
++            return -1;
++        };
++        const auto writes=counter("/proc/self/io","wchar:");
++        probe.clock.start();
++        if(!save()||!savingPage(e))return false;
++        const auto dispatch=probe.clock.nsecsElapsed()/1000;
++        auto *dialog=findChild<QProgressDialog*>();
++        if(!dialog||dialog->isModal())return false;
++        dialog->installEventFilter(&probe);
++        QApplication::processEvents();
++        const auto before=probe.clock.nsecsElapsed();
++        key(Qt::Key_Y,"y");
++        const auto typing=(probe.clock.nsecsElapsed()-before)/1000;
++        navigatePage(d,true);
++        if(!e->document()->isModified()||!e->toPlainText().startsWith("xy01")||
++           !savingPage(e)||prefix()!="0123"||!waitPageTask())return false;
++        fprintf(stderr,"DENSE dispatch=%lld paint=%lld typing=%lld us total=%lld ms delay=180 ms\n",
++            (long long)dispatch,(long long)probe.first,(long long)typing,(long long)probe.clock.elapsed());
++        fprintf(stderr,"DENSE process wchar delta=%lld HWM=%lld KiB\n",
++            (long long)(counter("/proc/self/io","wchar:")-writes),(long long)counter("/proc/self/status","VmHWM:"));
++        if(probe.first<0||d.offset||prefix()!="x012"||!e->document()->isModified()||
++           !e->toPlainText().startsWith("xy01")||e->isReadOnly())return false;
++        e->undo();
++        if(e->document()->isModified()||!e->toPlainText().startsWith("x012"))return false;
++        e->redo();
++        if(!e->document()->isModified()||!e->toPlainText().startsWith("xy01"))return false;
++        if(!save())return false;
++        for(auto *p:findChildren<QProgressDialog*>())if(p->isVisible())p->findChild<QPushButton*>()->click();
++        if(!waitPageTask()||!e->document()->isModified()||prefix()!="x012")return false;
++        if(!save()||!waitPageTask()||e->document()->isModified()||prefix()!="xy01")return false;
++        probe.first=-1;probe.clock.restart();
++        pageNextAction->trigger();
++        const auto navDispatch=probe.clock.nsecsElapsed()/1000;
++        if(pageTasks.isEmpty()||d.offset)return false;
++        for(auto *p:findChildren<QProgressDialog*>())if(p->isVisible())p->installEventFilter(&probe);
++        if(!waitPageTask()||!d.offset||probe.first<0)return false;
++        fprintf(stderr,"DENSE navigation dispatch=%lld paint=%lld us total=%lld ms\n",
++            (long long)navDispatch,(long long)probe.first,(long long)probe.clock.elapsed());
++        pagePreviousAction->trigger();
++        if(!waitPageTask()||d.offset||!e->toPlainText().startsWith("xy01"))return false;
++        auto place=e->textCursor();place.setPosition(2);e->setTextCursor(place);
++        navigatePage(d,true);
++        if(pageTasks.isEmpty()||!enablePageEdit(d))return false;
++        key(Qt::Key_Z,"z");
++        if(!waitPageTask()||d.offset||!e->toPlainText().startsWith("xyz0"))return false;
++        if(!save())return false;
++        QFile other(tmp.filePath("incoming"));
++        if(!other.open(QIODevice::WriteOnly)||other.write("safe")!=4||!other.flush()||
++           std::rename(QFile::encodeName(other.fileName()).constData(),QFile::encodeName(path).constData()))return false;
++        if(!waitPageTask()||prefix()!="safe"||!e->document()->isModified())return false;
++        fprintf(stderr,"DENSE PASS typed revision, undo/redo, cancel, stale navigation and replacement\n");
++        return true;
++    }
+@@ -2848,0 +2999,35 @@
 +    // Only the fixture waits. Production navigation returns to Qt immediately.
 +    bool findLarge(const QString &query,bool sensitive,bool backwards=false,bool cancel=false){
 +        struct PaintProbe : QObject {
@@ -134,24 +235,24 @@
 +        if(cancel)return *result==0&&probe.first>=0&&partial>=0;
 +        return *result==1;
 +    }
-@@ -2858,0 +2911,3 @@
+@@ -2858,0 +3044,3 @@
 +        const auto start=qint64(2)*1024*1024*1024;
 +        const auto fill=QByteArray("1234567\n").repeated(pageBytes/8).mid(13);
 +        if(f.write(fill)!=fill.size()||!f.seek(f.size()-4)||f.write("tail")!=4)return false;
-@@ -2873,0 +2929,12 @@
+@@ -2873,0 +3062,12 @@
 +        // A search near byte zero creates a short predecessor. It must not
 +        // overlap the hit, or Next skips the page the user just left.
 +        if(!findLarge("needle",true)||d.offset!=3)return false;
-+        navigatePage(d,false);
++        navigatePage(d,false);if(!waitPageTask())return false;
 +        if(d.offset!=0||d.pageEnd!=3||!d.canNext||d.editor->toPlainText()!=QStringLiteral("x\uFFFD")){
 +            fprintf(stderr,"SEARCH_PAGE_BACK failed offset=%lld end=%lld\n",(long long)d.offset,(long long)d.pageEnd);
 +            return false;
 +        }
-+        navigatePage(d,true);
++        navigatePage(d,true);if(!waitPageTask())return false;
 +        if(d.offset!=3||!d.editor->toPlainText().startsWith("needle"))return false;
 +        fprintf(stderr,"SEARCH_PAGE_BACK PASS exact short predecessor and return to hit\n");
 +        if(!loadPage(d,0))return false;
-@@ -2879,0 +2947,20 @@
+@@ -2879,0 +3080,20 @@
 +        if(!findLarge("absent-query",true,false,true)||current().offset!=quint64(2)*1024*1024*1024)
 +            return false;
 +        // Verify a growing splice in a sparse file through the real editor.
@@ -172,7 +273,7 @@
 +        if(::fstat(saved.handle(),&info)!=0)return false;
 +        fprintf(stderr,"SPARSE_SAVE PASS 3GiB growing edit %lld us allocated=%lld bytes\n",
 +            (long long)micros,(long long)info.st_blocks*512);
-@@ -3888,0 +3974,26 @@
+@@ -3888,0 +4109,26 @@
 +        // Exercise native Delete and replacement, with a reversed selection crossing LF.
 +        const int pos=65*(text.size()/130)-2;
 +        for(bool erase : {true,false}){
@@ -199,3 +300,5 @@
 +            std::sort(times.begin(),times.end());
 +            fprintf(stderr,"undo %s %dMi UTF16 median %lld us\n",erase?"delete":"replace",m,(long long)times[2]);
 +        }
+@@ -4144,0 +4391,1 @@
++    if(qEnvironmentVariableIsSet("MYTED_DENSE_PAGE_SMOKE"))return QtChecks().densePageSmoke()?0:181;

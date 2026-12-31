@@ -489,6 +489,11 @@ impl Pager {
     fn load_verified(
         &mut self, path: &Path, request: i64, history: &History, hit: Option<&large::SearchHit>,
     ) -> io::Result<Value> {
+        let prepared = self.read_frame(path, request, hit)?;
+        self.adopt_read(request, history, prepared)
+    }
+
+    fn read_frame(&self, path: &Path, request: i64, hit: Option<&large::SearchHit>) -> io::Result<ReadFrame> {
         let current = self.frame_ref();
         let stack_nav = match request {
             -1 => self.previous.last().copied(),
@@ -535,7 +540,7 @@ impl Pager {
             } else { cached.is_none_or(|p| hash(&frame.2) == p.hash) };
             same.then_some((f.id, frame))
         });
-        let (mut id, (offset, size, bytes, stamp)) = match exact {
+        let (id, (offset, size, bytes, stamp)) = match exact {
             Some(found) => found,
             None => {
                 let frame = large::page(path, at, before)?;
@@ -567,6 +572,23 @@ impl Pager {
                 display_units_before(&bytes, range.end, true),
             ])
         }).transpose()?;
+        let external_change=self.stamp.is_some_and(|old| old!=stamp);
+        let stored_style=if external_change { None } else if current.is_some_and(|f|f.id==id) {
+            self.newline.filter(|_|self.newline_known)
+        } else {
+            self.pages.get(&id).and_then(|p|p.newline.as_deref())
+        };
+        let (newline,newline_known,style_matches)=match detect_newline(&bytes,stored_style) {
+            Ok((style,known))=>(style,known,true),
+            Err(_)=>{let (style,known)=detect_newline(&bytes,None).unwrap_or((None,false));(style,known,false)}
+        };
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        Ok(ReadFrame { id, offset, size, bytes, stamp, selection, text, newline, newline_known, style_matches, stacked: stack_nav.is_some() })
+    }
+
+    fn adopt_read(&mut self, request: i64, history: &History, frame: ReadFrame) -> io::Result<Value> {
+        let ReadFrame { mut id, offset, size, bytes, stamp, selection, text, newline, newline_known, style_matches, stacked } = frame;
+        let current = self.frame_ref();
         self.next_frame_id = self.next_frame_id.max(id);
         let external_change=self.stamp.is_some_and(|old| old!=stamp);
         if external_change {
@@ -576,15 +598,6 @@ impl Pager {
             // repeated byte pattern still happens to occur at the old offset.
             self.previous.clear();self.forward.clear();self.pages.clear();self.zero_order.clear();
         }
-        let stored_style=if !external_change && current.is_some_and(|f|f.id==id) {
-            self.newline.filter(|_|self.newline_known)
-        } else {
-            self.pages.get(&id).and_then(|p|p.newline.as_deref())
-        };
-        let (newline,newline_known,style_matches)=match detect_newline(&bytes,stored_style) {
-            Ok((style,known))=>(style,known,true),
-            Err(_)=>{let (style,known)=detect_newline(&bytes,None).unwrap_or((None,false));(style,known,false)}
-        };
         if let Some(f) = current.filter(|f| !external_change && (history.len()>1 || f.length==Some(0))) {
             self.pages.insert(f.id, CachedFrame {
                 frame:f, hash:hash(&self.original), stamp:self.stamp,
@@ -595,11 +608,11 @@ impl Pager {
         match request {
             _ if external_change => {}
             -1 => {
-                if stack_nav.is_some() {self.previous.pop();}
+                if stacked {self.previous.pop();}
                 if let Some(f) = current.filter(|f| f.id != id) { self.forward.push(f); }
             }
             -2 => {
-                if stack_nav.is_some() { self.forward.pop(); } else { self.forward.clear(); }
+                if stacked { self.forward.pop(); } else { self.forward.clear(); }
                 if let Some(f) = current.filter(|f| f.id != id) { self.previous.push(f); }
             }
             _ => { self.previous.clear(); self.forward.clear(); }
@@ -613,7 +626,7 @@ impl Pager {
         self.original = bytes;
         if let Some(frame)=self.frame_ref(){self.register_zero(frame);}
         let mut result = self.metadata();
-        result["text"] = Value::String(String::from_utf8_lossy(&self.original).into_owned());
+        result["text"] = Value::String(text);
         if let Some(selection) = selection {
             result["matchRange"] = json!(selection);
         }
@@ -647,6 +660,11 @@ impl Pager {
         None
     }
     fn save(&mut self, path: &Path, h: &History) -> io::Result<Value> {
+        let written = self.write_frame(path, &h.text, &|_| Ok(()))?;
+        Ok(self.adopt_write(written))
+    }
+
+    fn write_frame(&self, path: &Path, text: &[u16], check: &dyn Fn(bool) -> io::Result<()>) -> io::Result<WrittenFrame> {
         let mut newline = self
             .newline
             .ok_or_else(|| io::Error::other(format!("Cannot save mapped file '{}': the page is read-only (invalid UTF-8 or inconsistent line endings)", path.display())))?;
@@ -663,15 +681,20 @@ impl Pager {
             )))?;
             if let Some(style)=style { newline=style;newline_known=true; }
         }
-        let bytes = encoding::encode_utf16(&h.text, "UTF-8", newline);
-        let saved = large::replace_page(path, expected, self.offset, &self.original, &bytes)?;
+        let bytes = encoding::encode_utf16(text, "UTF-8", newline);
+        let saved = large::replace_page_checked(path, expected, self.offset, &self.original, &bytes, check)?;
+        Ok(WrittenFrame { saved, expected, bytes, newline, newline_known })
+    }
+
+    fn adopt_write(&mut self, written: WrittenFrame) -> Value {
+        let WrittenFrame { saved, expected, bytes, newline, newline_known } = written;
         let stamp = saved.stamp;
         if stamp == expected && bytes == self.original {
             // The verified no-op save does not translate or invalidate
             // any cached page identities, including zero-history neighbors.
             self.newline_known = newline_known || bytes.iter().any(|&b| b==b'\r'||b==b'\n');
             self.newline = Some(newline);
-            return Ok(self.metadata());
+            return self.metadata();
         }
         let end = self.end();
         let next = self.offset + bytes.len() as u64;
@@ -699,9 +722,32 @@ impl Pager {
         self.prune_zero_order();
         let mut result = self.metadata();
         if let Some(warning) = saved.warning { result["warning"] = json!(warning); }
-        Ok(result)
+        result
     }
 }
+struct WrittenFrame {
+    saved: large::PageSave,
+    expected: large::FileStamp,
+    bytes: Vec<u8>,
+    newline: &'static str,
+    newline_known: bool,
+}
+
+struct ReadFrame {
+    id: u64,
+    offset: u64,
+    size: u64,
+    bytes: Vec<u8>,
+    stamp: large::FileStamp,
+    selection: Option<[usize; 2]>,
+    text: String,
+    stacked: bool,
+    newline: Option<&'static str>,
+    newline_known: bool,
+    style_matches: bool,
+}
+
+mod jobs;
 #[repr(C)]
 struct LinewiseView {
     prefix:*const u16, prefix_len:usize,

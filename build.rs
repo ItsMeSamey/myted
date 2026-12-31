@@ -106,6 +106,7 @@ fn main() {
         assert!(status.success(), "failed to apply {patch}");
     };
     patched("src/mapped-search.patch", "src/ui.cpp", "ui.cpp");
+    patched("src/mapped-editor.patch", "src/editor.hpp", "editor.hpp");
     let ui = out.join("ui.cpp");
     if std::env::var_os("CARGO_FEATURE_QA_FIXTURES").is_some() {
         patched("tests/qt-checks.patch", "tests/qt_checks.hpp", "qt_checks.hpp");
