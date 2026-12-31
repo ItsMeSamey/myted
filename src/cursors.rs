@@ -18,6 +18,24 @@ fn toggle(ranges: &mut [Range], point: i32) -> usize {
     len + 1
 }
 fn unique(ranges: &mut [Range]) -> usize {
+    // Vertical additions and motion across ordered search hits often keep
+    // the ranges monotone. Equal ranges are then adjacent, so preserve
+    // the first (primary) without allocating a hash table on each key.
+    if ranges.len() < 2 {
+        return ranges.len();
+    }
+    if ranges.is_sorted() || ranges.is_sorted_by(|a, b| a >= b) {
+        let mut n = 1;
+        for i in 1..ranges.len() {
+            if ranges[i] != ranges[n - 1] {
+                if i != n {
+                    ranges[n] = ranges[i];
+                }
+                n += 1;
+            }
+        }
+        return n;
+    }
     let mut seen = HashSet::with_capacity(ranges.len());
     let mut n = 0;
     for i in 0..ranges.len() {
@@ -62,6 +80,27 @@ unsafe extern "C" fn cursor_adjust(p: *mut Range, n: usize, start: i32, removed:
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn movement_keeps_primary_direction_and_first_occurrence() {
+        let choices = [[0, 0], [0, 2], [2, 0], [2, 2], [5, 5]];
+        for len in 0..=6 {
+            for mut key in 0..choices.len().pow(len) {
+                let mut ranges = Vec::new();
+                let mut expected = Vec::new();
+                for _ in 0..len {
+                    let r = choices[key % choices.len()];
+                    key /= choices.len();
+                    ranges.push(r);
+                    if !expected.contains(&r) {
+                        expected.push(r);
+                    }
+                }
+                let n = unique(&mut ranges);
+                assert_eq!(ranges[..n], expected);
+            }
+        }
+    }
+
     #[test]
     fn reversed_and_coincident() {
         let mut r = [[5, 2], [1, 1], [1, 1], [7, 8]];
