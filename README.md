@@ -104,7 +104,7 @@ Restart MyTed to load the new grammars. Run `myted grammars --help` for language
 
 Closing a modified tab, including an untitled or named scratch buffer, prompts you to **Save**, **Keep**, **Discard** or **Cancel**. Keep archives the draft without writing to the original file. Quitting MyTed preserves open buffers automatically. Recovery data includes document contents and history. It lives in `$XDG_STATE_HOME/myted` (default `~/.local/state/myted`). Back up the entire directory with the editor closed.
 
-Files over 32 MiB open in 256 KiB windows. MyTed maps only the requested region, falls back to positional reads when mapping is unavailable and streams whole-file searches in bounded chunks. Use Ctrl+PgUp and Ctrl+PgDown to navigate, Ctrl+Shift+G to jump to a byte offset and Ctrl+Shift+E to edit a valid UTF-8 page. Save before leaving an edited page.
+Files over 32 MiB open in 256 KiB windows. MyTed reads each window directly from its file offset and streams whole-file searches in bounded chunks. Use Ctrl+PgUp and Ctrl+PgDown to navigate, Ctrl+Shift+G to jump to a byte offset and Ctrl+Shift+E to edit a valid UTF-8 page. After a search or byte jump near the start of a file, the previous page can be shorter so Ctrl+PgDown returns to the same byte offset. Save before leaving an edited page.
 
 ## Presentation ownership
 

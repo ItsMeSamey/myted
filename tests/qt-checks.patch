@@ -98,7 +98,20 @@
 +            e.redo();e.highlight->waitForHighlight();if(!exact(4))return false;
 +            fprintf(stderr,"DOCKER_INDENT PASS UTF16 directive range after edit, undo and redo\n");
 +        }
-@@ -3888,0 +3941,26 @@
+@@ -2873,0 +2926,12 @@
++        // A search near byte zero creates a short predecessor. It must not
++        // overlap the hit, or Next skips the page the user just left.
++        if(!findLarge("needle",true)||d.offset!=3)return false;
++        navigatePage(d,false);
++        if(d.offset!=0||d.pageEnd!=3||!d.canNext||d.editor->toPlainText()!=QStringLiteral("x\uFFFD")){
++            fprintf(stderr,"SEARCH_PAGE_BACK failed offset=%lld end=%lld\n",(long long)d.offset,(long long)d.pageEnd);
++            return false;
++        }
++        navigatePage(d,true);
++        if(d.offset!=3||!d.editor->toPlainText().startsWith("needle"))return false;
++        fprintf(stderr,"SEARCH_PAGE_BACK PASS exact short predecessor and return to hit\n");
++        if(!loadPage(d,0))return false;
+@@ -3888,0 +3953,26 @@
 +        // Exercise native Delete and replacement, with a reversed selection crossing LF.
 +        const int pos=65*(text.size()/130)-2;
 +        for(bool erase : {true,false}){

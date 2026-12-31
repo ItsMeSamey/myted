@@ -504,6 +504,11 @@ impl Pager {
             -2 => self.end(),
             n => n.max(0) as u64,
         });
+        // Search and Go To can start at any valid byte boundary. Without
+        // a stack receipt, an earlier frame must be adjacent or Next would
+        // skip the location we came from (and its retained history).
+        let before = self.stamp.filter(|_| request == -1 && nav.is_none() && self.offset > 0)
+            .map(|stamp| (stamp, self.offset));
         // A frame has a stable ID even if an edit makes its span empty.
         // Next always advances to a distinct frame; an exact navigation
         // receipt or stable adjacent zero identity can reopen empty history.
@@ -514,6 +519,7 @@ impl Pager {
             self.pages.values().rev()
                 .map(|p| p.frame)
                 .find(|f| f.offset == at && f.length.is_some_and(|n| n != 0)
+                    && before.is_none_or(|(_, end)| f.length == Some((end - at) as usize))
                     && current.is_none_or(|c| c.id != f.id))
         });
         let exact = hint.and_then(|f| {
@@ -532,7 +538,7 @@ impl Pager {
         let (mut id, (offset, size, bytes, stamp)) = match exact {
             Some(found) => found,
             None => {
-                let frame = large::page(path, at)?;
+                let frame = large::page(path, at, before)?;
                 // Legacy caches may not know their original byte length.
                 // The existing exact byte hash is still the admission test.
                 let saved = if frame.2.is_empty() || self.stamp.is_some_and(|s| s != frame.3) { None } else {
@@ -810,17 +816,26 @@ impl Pager {
         next=next.max(current.unwrap_or(0));
         // Old snapshots keyed cached histories by absolute offset. Migrate
         // them to stable IDs; new snapshots carry the entire frame receipt.
-        if let Some(old) = v["pages"].take().as_object() {
-            for (key,value) in old {
-                if let Ok(cached)=serde_json::from_value::<CachedFrame>(value.clone()) {
+        if let Value::Object(old) = v["pages"].take() {
+            let mut by_offset = Vec::new();
+            for (key, mut value) in old {
+                if value.get("frame").is_none() {
+                    by_offset.push((key, value));
+                    continue;
+                }
+                // History is already JSON. Move its entire graph out before
+                // deserializing just the frame metadata, preserving the
+                // required-field check even for a null history.
+                let Some(history) = value.get_mut("history").map(Value::take) else { continue };
+                if let Ok(mut cached)=serde_json::from_value::<CachedFrame>(value) {
+                    cached.history = history;
                     let id=cached.frame.id;
                     if id != 0 && key.parse::<u64>().ok()==Some(id) && Some(id)!=current {
                         next=next.max(id);pages.insert(id,cached);
                     }
                 }
             }
-            for (key,value) in old {
-                if value.get("frame").is_some() {continue;}
+            for (key, mut value) in by_offset {
                 let Some(offset)=key.parse::<u64>().ok() else {continue};
                 let Some(hash)=value["hash"].as_str() else {continue};
                 let Some(id)=next.checked_add(1) else {continue};
@@ -830,7 +845,7 @@ impl Pager {
                     frame:FrameRef{id,offset,length},hash:hash.to_owned(),
                     stamp:serde_json::from_value(value["stamp"].clone()).ok(),
                     newline:value["newline"].as_str().and_then(newline_style).map(str::to_owned),
-                    history:value["history"].clone(),
+                    history:value.get_mut("history").map(Value::take).unwrap_or(Value::Null),
                 });
             }
         }
@@ -1770,6 +1785,89 @@ mod tests {
         file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(12345)).unwrap();
         assert!(pager.load_search(&path,&history,&hit).is_err());
         assert_eq!(pager.snapshot(),before);
+    }
+
+    #[test]
+    fn recovery_moves_cached_graphs_and_rejects_missing_history() {
+        let mut state = json!({"frameId":1, "pages":{
+            "2":{"frame":{"id":2,"offset":1,"length":2},"hash":"a","history":{"nodes":[1,2]}},
+            "3":{"frame":{"id":3,"offset":3,"length":2},"hash":"b"},
+            "4":{"frame":{"id":4,"offset":5,"length":2},"hash":"c","history":null},
+            "0":{"length":1,"hash":"d","history":{"nodes":[3,4]}}
+        }});
+        let storage = |v: &Value| v["history"]["nodes"].as_array().unwrap().as_ptr();
+        let current = storage(&state["pages"]["2"]);
+        let older = storage(&state["pages"]["0"]);
+        let mut pager = Pager::default();
+        pager.restore_navigation(&mut state);
+        assert_eq!(pager.pages.len(), 3);
+        assert!(!pager.pages.contains_key(&3));
+        assert!(pager.pages[&4].history.is_null());
+        for (id, ptr, nodes) in [(2,current,json!([1,2])), (5,older,json!([3,4]))] {
+            let recovered = &pager.pages[&id].history["nodes"];
+            assert_eq!(recovered, &nodes);
+            assert_eq!(recovered.as_array().unwrap().as_ptr(), ptr);
+        }
+    }
+
+    #[test]
+    fn previous_after_jump_is_adjacent_and_preserves_both_histories() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("jump");
+        let data = format!("😀\r\nneedle{}", "x".repeat(large::PAGE));
+        std::fs::write(&path, &data).unwrap();
+        let (mut pager, mut first) = load_history(&path, 0);
+        let first_id = pager.frame_id;
+        assert!(first.record_fixture(&[65], 0, 0, first.text.len()+1));
+        assert!(first.jump_fixture(-2));
+        // The original full page at zero overlaps the search hit. Reusing
+        // that cached frame as Previous would skip the hit on Next.
+        let hit = large::search_owned(&path,b"needle",0,false,|_,_|true).unwrap().unwrap();
+        pager.load_search(&path, &first, &hit).unwrap();
+        let id = pager.frame_id;
+        let mut current = History::new();
+        let text = normalize_context(&pager.original).unwrap();
+        assert!(current.record_fixture(&text,-1,0,text.len()));
+        assert!(current.record_fixture(&[66],1,0,text.len()+1));
+        assert!(current.jump_fixture(-2));
+        let page = pager.load(&path,-1,&current).unwrap();
+        assert_eq!(pager.original, "😀\r\n".as_bytes());
+        assert_eq!(page["end"], 6);
+        assert_eq!(page["canPrev"], false);
+        assert_eq!(page["canNext"], true);
+        assert_ne!(pager.frame_id, first_id);
+        let mut reopened = Pager::default();
+        reopened.reopen_exact(&path,pager.snapshot()).unwrap();
+        let returned = reopened.load(&path,-2,&History::new()).unwrap();
+        assert_eq!(reopened.frame_id,id);
+        assert_eq!(reopened.offset,6);
+        assert_eq!(returned["history"],serde_json::to_value(&current).unwrap());
+        let old = reopened.load(&path,0,&current).unwrap();
+        assert_eq!(reopened.frame_id,first_id);
+        assert_eq!(old["history"],serde_json::to_value(&first).unwrap());
+    }
+
+    #[test]
+    fn previous_after_jump_uses_only_current_file_boundaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("jump");
+        std::fs::write(&path, "x😀\r\nmore").unwrap();
+        for (request, start) in [(1,1),(3,1),(6,5),(7,7)] {
+            let (mut pager, h) = load_history(&path, request);
+            assert_eq!(pager.offset,start);
+            pager.load(&path,-1,&h).unwrap();
+            assert_eq!(pager.end(),start);
+            assert!(std::str::from_utf8(&pager.original).is_ok());
+            pager.load(&path,-2,&History::new()).unwrap();
+            assert_eq!(pager.offset,start);
+        }
+        let (mut pager,h) = load_history(&path,1);
+        let other = dir.path().join("new");
+        std::fs::write(&other, "😀different").unwrap();
+        std::fs::rename(other,&path).unwrap();
+        pager.load(&path,-1,&h).unwrap();
+        assert_eq!(pager.original,"😀different".as_bytes());
+        assert!(pager.forward.is_empty());
     }
 
     #[test]

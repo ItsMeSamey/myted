@@ -33,7 +33,9 @@ fn read_window(f: &File, offset: u64, out: &mut [u8]) -> io::Result<()> {
     f.read_exact_at(out, offset)
 }
 
-pub(crate) fn page(path: &Path, offset: u64) -> io::Result<(u64, u64, Vec<u8>, FileStamp)> {
+pub(crate) fn page(
+    path: &Path, offset: u64, before: Option<(FileStamp, u64)>,
+) -> io::Result<(u64, u64, Vec<u8>, FileStamp)> {
     let (f, meta) = crate::document::open_regular(path)?;
     let stamp = FileStamp::from(&meta);
     let size = meta.len();
@@ -45,7 +47,11 @@ pub(crate) fn page(path: &Path, offset: u64) -> io::Result<(u64, u64, Vec<u8>, F
     }
     let offset = offset.min(size - 1);
     let start = offset.saturating_sub(3);
-    let mut bytes = vec![0; (size - start).min(PAGE as u64 + 6) as usize];
+    // A predecessor ends exactly where the current frame begins. That
+    // boundary is trustworthy only on the same backing-file revision.
+    let stop = before.filter(|&(owner, end)| owner == stamp && offset < end)
+        .map_or(size, |(_, end)| end.min(size));
+    let mut bytes = vec![0; (stop - start).min(PAGE as u64 + 6) as usize];
     read_window(&f, start, &mut bytes)?;
     if FileStamp::from(&f.metadata()?) != stamp || FileStamp::from(&path.metadata()?) != stamp {
         return Err(io::Error::other("File changed while reading page"));
@@ -423,9 +429,9 @@ mod tests {
         use std::io::Write;
         file.write_all(&vec![b'a'; PAGE - 1]).unwrap();
         file.write_all("\r\n😀b".as_bytes()).unwrap();
-        let (_, _, bytes, _) = page(file.path(), 0).unwrap();
+        let (_, _, bytes, _) = page(file.path(), 0, None).unwrap();
         assert_eq!(&bytes[PAGE - 1..], b"\r\n");
-        let (at, _, rest, _) = page(file.path(), PAGE as u64 + 2).unwrap();
+        let (at, _, rest, _) = page(file.path(), PAGE as u64 + 2, None).unwrap();
         assert_eq!(at, PAGE as u64 + 1);
         assert_eq!(rest, "😀b".as_bytes());
     }

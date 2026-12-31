@@ -187,7 +187,7 @@ mod tests {
             let rejected = [
                 read(&fifo).is_err(),
                 verify_baseline(&fifo, &"0".repeat(64), None).is_err(),
-                crate::large::page(&fifo, 0).is_err(),
+                crate::large::page(&fifo, 0, None).is_err(),
                 crate::large::search(&fifo, b"needle", 0, false, |_, _| true).is_err(),
                 crate::large::replace_page(&fifo, (&fifo.metadata().unwrap()).into(), 0, b"", b"x").is_err(),
             ];
