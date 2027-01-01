@@ -207,7 +207,7 @@ impl<'a> LiteralUtf16<'a> {
             while at < end {
                 let Some(next) = text[at..end].iter().position(|&c| c == needle[0]) else { break };
                 at += next;
-                if text[at..].starts_with(needle) {
+                if needle.len() == 1 || text[at..].starts_with(needle) {
                     if !visit(at) { return false; }
                     at += if overlapping { 1 } else { needle.len() };
                 } else { at += 1; }
@@ -353,7 +353,7 @@ mod tests {
     use super::*;
     #[test]
     fn overlapping_literal_window_and_early_stop() {
-        for size in [2, 17, 63] {
+        for size in [1, 2, 17, 63] {
             let needle = vec![97; size];
             let text = vec![97; size * 3];
             let matcher = LiteralUtf16::new(&needle);
