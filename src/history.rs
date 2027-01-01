@@ -708,13 +708,17 @@ impl History {
 fn count_words(text: &[u16]) -> usize {
     let mut words = 0;
     let mut space = true;
-    for c in char::decode_utf16(text.iter().copied()) {
-        let next = c.unwrap_or(char::REPLACEMENT_CHARACTER).is_whitespace();
+    // Unicode whitespace is entirely in the BMP. Each surrogate unit
+    // is non-whitespace, just like its decoded supplementary scalar or
+    // replacement character, so the count of word boundaries is unchanged.
+    for &unit in text {
+        let next = char::from_u32(u32::from(unit)).is_some_and(char::is_whitespace);
         words += usize::from(space && !next);
         space = next;
     }
     words
 }
+
 #[unsafe(no_mangle)]
 unsafe extern "C" fn utf16_words(text: *const u16, len: usize) -> usize {
     if len == 0 {
@@ -737,6 +741,32 @@ fn word_count_uses_retained_utf16() {
         );
     }
 }
+
+#[cfg(test)]
+#[test]
+fn word_count_unit_classification_preserves_unicode_boundaries() {
+    // Guard the Unicode property assumption against future std updates.
+    for codepoint in 0x10000..=0x10ffff {
+        assert!(!char::from_u32(codepoint).unwrap().is_whitespace());
+    }
+    let reference = |text: &[u16]| {
+        let mut words = 0;
+        let mut space = true;
+        for scalar in char::decode_utf16(text.iter().copied()) {
+            let next = scalar.unwrap_or(char::REPLACEMENT_CHARACTER).is_whitespace();
+            words += usize::from(space && !next);
+            space = next;
+        }
+        words
+    };
+    for unit in 0..=u16::MAX {
+        for text in [[unit, 32, unit], [32, unit, 32],
+            [unit, 0xd800, 0xdc00], [0xd800, unit, 32], [32, unit, 0xdc00]] {
+            assert_eq!(count_words(&text), reference(&text));
+        }
+    }
+}
+
 
 // Qt owns one handle per editor. Input slices live only for the call.
 #[unsafe(no_mangle)]
