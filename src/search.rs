@@ -234,6 +234,10 @@ impl<'a> LiteralUtf16<'a> {
 fn literal_utf16(text: &[u16], needle: &[u16], mode: Mode, selection: [i32; 2]) -> ResultSet {
     let mut result = ResultSet::default();
     if needle.is_empty() || needle.len() > text.len() { return result; }
+    if let [unit] = needle && matches!(mode, Mode::Count) {
+        result.count = text.iter().filter(|&c| c == unit).count() as i32;
+        return result;
+    }
     let mut fallback = None;
     let mut visit = |start: usize| {
         let pair = [start as i32, (start + needle.len()) as i32];
@@ -419,6 +423,16 @@ mod tests {
                 let missing = literal_utf16(&units, &[97; 28], Mode::All, [0, 0]);
                 assert_eq!(missing.count, 0);
             }
+        }
+    }
+
+    #[test]
+    fn literal_counts_exact_utf16_units_in_dense_text() {
+        let text = [0x0041, 0x0141, 0xd83d, 0xde00, 0x0041].repeat(2049);
+        for (unit, count) in [(0x0041, 4098), (0x0141, 2049), (0xd83d, 2049), (0, 0)] {
+            let result = literal_utf16(&text, &[unit], Mode::Count, [0, 0]);
+            assert_eq!(result.count, count);
+            assert!(result.ranges.is_empty());
         }
     }
 
