@@ -107,21 +107,58 @@ fn normalized_edits(source: &[u16], cursors: &[[i32; 2]]) -> Option<Vec<Edit>> {
     }).collect()
 }
 
+// Keep scalar validation/normalization identical for normal edits and paste suffixes.
+macro_rules! append_normalized_units {
+    ($value:ident, $data:ident) => {
+        for (i, &unit) in $value.iter().enumerate() {
+            match unit {
+                // Reject lone surrogates instead of introducing invalid text.
+                0xd800..=0xdbff if !$value.get(i + 1).is_some_and(|next| (0xdc00..=0xdfff).contains(next)) => return None,
+                0xdc00..=0xdfff if i == 0 || !(0xd800..=0xdbff).contains(&$value[i - 1]) => return None,
+                10 if i > 0 && $value[i - 1] == 13 => continue,
+                13 | 0x2028 | 0x2029 => $data.push(10),
+                _ => $data.push(unit),
+            }
+        }
+    };
+}
 fn normalize_value(value: &[u16]) -> Option<Vec<u16>> {
     let mut data = Vec::with_capacity(value.len());
-    for (i, &unit) in value.iter().enumerate() {
-        match unit {
-            // An explicit clipboard/IME payload can contain a lone surrogate;
-            // reject the whole operation rather than introducing invalid text.
-            0xd800..=0xdbff if !value.get(i + 1).is_some_and(|next| (0xdc00..=0xdfff).contains(next)) => return None,
-            0xdc00..=0xdfff if i == 0 || !(0xd800..=0xdbff).contains(&value[i - 1]) => return None,
-            10 if i > 0 && value[i - 1] == 13 => continue,
-            13 | 0x2028 | 0x2029 => data.push(10),
-            _ => data.push(unit),
-        }
-    }
+    append_normalized_units!(value, data);
     Some(data)
 }
+// A whole block can be copied verbatim if it contains neither a surrogate
+// nor a newline that requires conversion. The full-block fold allows vectorization.
+#[inline(never)]
+fn ordinary_prefix(value: &[u16]) -> usize {
+    const BLOCK: usize = 64;
+    let mut prefix = 0;
+    while value.len() - prefix >= BLOCK && !value[prefix..prefix + BLOCK].iter().fold(false, |bad, &unit| {
+        bad | matches!(unit, 13 | 0x2028 | 0x2029 | 0xd800..=0xdfff)
+    }) {
+        prefix += BLOCK;
+    }
+    prefix
+}
+// Only clipboard paths pay for the bulk probe; individual keystrokes do not.
+fn normalize_paste(value: &[u16]) -> Option<Vec<u16>> {
+    if value.len() < 128 { return normalize_value(value); }
+    if matches!(value[0], 0xdc00..=0xdfff)
+        || (matches!(value[0], 0xd800..=0xdbff) && !matches!(value[1], 0xdc00..=0xdfff)) {
+        return None;
+    }
+    let prefix = ordinary_prefix(value);
+    if prefix == 0 { return normalize_value(value); }
+    if prefix == value.len() { return Some(value.to_vec()); }
+    let mut data = Vec::with_capacity(value.len());
+    data.extend_from_slice(&value[..prefix]);
+    // The copied prefix cannot end in CR or a high surrogate, so resetting
+    // scalar indexing at the suffix preserves both CRLF and surrogate checks.
+    let suffix = &value[prefix..];
+    append_normalized_units!(suffix, data);
+    Some(data)
+}
+
 
 /// Preflight the exact existing linewise paste distribution without
 /// assembling a potentially huge combined insertion. Includes every
@@ -133,7 +170,7 @@ pub(crate) fn linewise_paste_fits(
         Some([i32::try_from(a).ok()?, i32::try_from(b).ok()?])
     }).collect::<Option<Vec<_>>>()?;
     let mut edits = normalized_edits(source, &cursors)?;
-    let data = normalize_value(value)?;
+    let data = normalize_paste(value)?;
     let n = plan(&mut edits, source.len().try_into().ok()?, &data, cursors.len() > 1, true)?;
     let mut bytes = crate::encoding::utf8_len_utf16(source, newline);
     if bytes > limit { return None; }
@@ -148,7 +185,7 @@ pub(crate) fn linewise_paste_fits(
 
 pub(crate) fn prepare(source: &[u16], cursors: &[[i32; 2]], value: &[u16], paste: bool, linewise: bool) -> Option<Batch> {
     let mut edits = normalized_edits(source, cursors)?;
-    let mut data = normalize_value(value)?;
+    let mut data = if paste { normalize_paste(value)? } else { normalize_value(value)? };
     let n = plan(
         &mut edits,
         source.len().try_into().ok()?,
@@ -279,6 +316,48 @@ unsafe extern "C" fn edit_free(p: *mut Batch) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn bulk_paste_normalization_respects_block_and_threshold_boundaries() {
+        for len in [0, 1, 63, 64, 65, 127, 128, 129, 255, 256, 257, 4096] {
+            let plain = vec![0x4e00; len];
+            assert_eq!(normalize_paste(&plain), Some(plain.clone()));
+            for pos in [0, 62, 63, 64, 65, 126, 127, 128, 255, len.saturating_sub(1)] {
+                if pos >= len { continue; }
+                for unit in [10, 13, 0x2028, 0x2029, 0xd800, 0xdbff, 0xdc00, 0xdfff] {
+                    let mut value = plain.clone();
+                    value[pos] = unit;
+                    assert_eq!(normalize_paste(&value), normalize_value(&value));
+                }
+                if pos + 1 < len {
+                    for pair in [[13, 10], [0xd83d, 0xde00], [0xd83d, 13], [0xdc00, 0xd800]] {
+                        let mut value = plain.clone();
+                        value[pos..pos + 2].copy_from_slice(&pair);
+                        assert_eq!(normalize_paste(&value), normalize_value(&value));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bulk_paste_planner_and_linewise_preflight_preserve_payload() {
+        let mut value = vec![97; 127];
+        value.extend_from_slice(&[13, 10, 0xd83d, 0xde00, 0x2029]);
+        let mut expected = vec![97; 127];
+        expected.extend_from_slice(&[10, 0xd83d, 0xde00, 10]);
+        for paste in [true, false] {
+            let batch = prepare(&[], &[[0, 0]], &value, paste, false).unwrap();
+            assert_eq!(batch.data, expected);
+        }
+        // 127 ASCII bytes + two CRLFs + one four-byte Unicode scalar.
+        assert!(linewise_paste_fits(&[], &[[0, 0]], &value, "CRLF", 135).is_some());
+        assert!(linewise_paste_fits(&[], &[[0, 0]], &value, "CRLF", 134).is_none());
+        value.push(0xdc00);
+        assert!(prepare(&[], &[[0, 0]], &value, true, false).is_none());
+        assert!(linewise_paste_fits(&[], &[[0, 0]], &value, "LF", 1024).is_none());
+    }
+
+
     #[test]
     fn mapped_linewise_paste_budget_matches_dedup_distribution_and_newline() {
         let source: Vec<_> = "a\nb".encode_utf16().collect();
