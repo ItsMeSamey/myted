@@ -2,8 +2,8 @@
 //! The lossy Unicode view has the same UTF-16 width as the retained text.
 use unicode_segmentation::UnicodeSegmentation;
 
-// Test-only exact work accounting: an iterator examines each unit
-// up to and including the matching LF, or reaches the slice's end.
+// Test-only logical boundary-span accounting includes the matching LF
+// or reaches the slice end. Physical block probes are counted separately.
 // Per-thread accounting keeps unrelated parallel tests independent.
 #[cfg(test)]
 std::thread_local! {
@@ -17,21 +17,121 @@ fn record_boundary_scan(units: usize) {
     });
 }
 
+// The logical counter proves batching avoids unrelated spans. The physical
+// counter separately records covered units and comparison count: a matching
+// block is inspected once for any LF and once to locate it.
+#[cfg(test)]
+std::thread_local! {
+    static LINE_BOUNDARY_PROBES: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+#[cfg(test)]
+fn record_boundary_probe(covered: usize, comparisons: usize) {
+    LINE_BOUNDARY_PROBES.with(|c| {
+        let (a, b) = c.get();
+        c.set((a + covered, b + comparisons));
+    });
+}
+
+const LF_FIRST: usize = 256;
+// Bound a repeat scan of a matching block to at most 63 extra comparisons.
+const LF_BLOCK: usize = 63;
+
+// Keep the long scan out of the normal caret path, including in release LTO.
+#[inline(never)]
+fn find_next_lf_long(t: &[u16]) -> Option<usize> {
+    let mut base = 0;
+    while t.len() - base >= LF_BLOCK {
+        let chunk = &t[base..base + LF_BLOCK];
+        if chunk.iter().fold(false, |hit, &v| hit | (v == 10)) {
+            let found = chunk.iter().position(|&v| v == 10);
+            #[cfg(test)]
+            record_boundary_probe(base + LF_BLOCK, base + LF_BLOCK + found.unwrap() + 1);
+            return found.map(|i| base + i);
+        }
+        base += LF_BLOCK;
+    }
+    let found = t[base..].iter().position(|&v| v == 10).map(|i| base + i);
+    #[cfg(test)]
+    {
+        let n = found.map_or(t.len(), |i| i + 1);
+        record_boundary_probe(n, n);
+    }
+    found
+}
+
+#[inline(never)]
+fn find_previous_lf_long(t: &[u16]) -> Option<usize> {
+    let mut end = t.len();
+    while end >= LF_BLOCK {
+        let start = end - LF_BLOCK;
+        let chunk = &t[start..end];
+        if chunk.iter().fold(false, |hit, &v| hit | (v == 10)) {
+            let found = chunk.iter().rposition(|&v| v == 10);
+            #[cfg(test)]
+            record_boundary_probe(t.len() - start, t.len() - start + LF_BLOCK - found.unwrap());
+            return found.map(|i| start + i);
+        }
+        end = start;
+    }
+    let found = t[..end].iter().rposition(|&v| v == 10);
+    #[cfg(test)]
+    {
+        let n = found.map_or(t.len(), |i| t.len() - i);
+        record_boundary_probe(n, n);
+    }
+    found
+}
+
 pub(super) fn start(t: &[u16], p: usize) -> usize {
-    let from = t[..p].iter().rposition(|&v| v == 10).map_or(0, |i| i + 1);
+    let t = &t[..p];
+    let selected = if t.len() <= LF_FIRST {
+        let found = t.iter().rposition(|&v| v == 10);
+        #[cfg(test)]
+        {
+            let n = found.map_or(t.len(), |i| t.len() - i);
+            record_boundary_probe(n, n);
+        }
+        found
+    } else {
+        let base = t.len() - LF_FIRST;
+        let found = t[base..].iter().rposition(|&v| v == 10);
+        #[cfg(test)]
+        {
+            let n = found.map_or(LF_FIRST, |i| LF_FIRST - i);
+            record_boundary_probe(n, n);
+        }
+        found.map(|i| base + i).or_else(|| find_previous_lf_long(&t[..base]))
+    };
+    let from = selected.map_or(0, |i| i + 1);
     #[cfg(test)]
     record_boundary_scan(p - from + usize::from(from > 0));
     from
 }
 pub(super) fn end(t: &[u16], p: usize) -> usize {
-    let to = t[p..]
-        .iter()
-        .position(|&v| v == 10)
-        .map_or(t.len(), |i| p + i);
+    let input = &t[p..];
+    let selected = if input.len() <= LF_FIRST {
+        let found = input.iter().position(|&v| v == 10);
+        #[cfg(test)]
+        {
+            let n = found.map_or(input.len(), |i| i + 1);
+            record_boundary_probe(n, n);
+        }
+        found
+    } else {
+        let found = input[..LF_FIRST].iter().position(|&v| v == 10);
+        #[cfg(test)]
+        {
+            let n = found.map_or(LF_FIRST, |i| i + 1);
+            record_boundary_probe(n, n);
+        }
+        found.or_else(|| find_next_lf_long(&input[LF_FIRST..]).map(|i| LF_FIRST + i))
+    };
+    let to = selected.map_or(t.len(), |i| p + i);
     #[cfg(test)]
     record_boundary_scan(to - p + usize::from(to < t.len()));
     to
 }
+
 
 // Keep admission order in the output slot, but sort query positions once.
 // A logical newline belongs to the preceding line, just as start/end do.
@@ -299,6 +399,37 @@ pub(super) fn erase_targets(
 mod tests {
     use super::*;
     #[test]
+    fn line_boundary_block_scan_matches_scalar_and_bounds_actual_work() {
+        let probes = || LINE_BOUNDARY_PROBES.with(|c| c.replace((0, 0)));
+        let logical = || LINE_BOUNDARY_SCANS.with(|c| c.replace((0, 0)));
+        for len in 0..=512 {
+            let mut text = vec![0x0a00; len];
+            // Include no LF plus one LF at every offset, including block seams.
+            for match_at in 0..=len {
+                if match_at < len { text[match_at] = 10; }
+                for (reverse, expected) in [(false, text.iter().position(|&v| v == 10)),
+                    (true, text.iter().rposition(|&v| v == 10))] {
+                    probes(); logical();
+                    let result = if reverse { start(&text, len) } else { end(&text, 0) };
+                    let expected_result = if reverse { expected.map_or(0, |i| i + 1) }
+                        else { expected.unwrap_or(len) };
+                    assert_eq!(result, expected_result);
+                    let span = expected.map_or(len, |i| if reverse { len - i } else { i + 1 });
+                    let (covered, comparisons) = probes();
+                    assert_eq!(logical(), (1, span));
+                    assert!((span..=span.saturating_add(LF_BLOCK - 1)).contains(&covered));
+                    assert!((covered..=span.saturating_add(LF_BLOCK)).contains(&comparisons));
+                    if span <= LF_FIRST || len < 256 || expected.is_none() {
+                        assert_eq!((covered, comparisons), (span, span));
+                    }
+                }
+                if match_at < len { text[match_at] = 0x0a00; }
+            }
+        }
+    }
+
+
+    #[test]
     fn line_edit_blocks_match_old_boundaries_for_all_ranges() {
         // Empty lines, trailing LF, Unicode pairs and malformed retained
         // code units must not change the raw UTF-16 line-boundary policy.
@@ -341,7 +472,7 @@ mod tests {
         assert_eq!(blocks, old);
         assert_eq!(before, (512, 256 * n));
         assert_eq!(after, (2, n + 255 * 997));
-        eprintln!("LINE_EDIT_BOUNDARY_WORK calls {} -> {}, inspected UTF-16 units {} -> {}",
+        eprintln!("LINE_EDIT_BOUNDARY_WORK calls {} -> {}, logical UTF-16 span units {} -> {}",
                   before.0, after.0, before.1, after.1);
 
         let mut t = vec![97, 10];
