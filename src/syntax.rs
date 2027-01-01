@@ -413,19 +413,25 @@ impl ByteOffsets {
             } else {
                 let mut ends = 0u64;
                 let mut supplementary = 0u64;
-                for j in 0..chunk.len() {
-                    let i = start + j;
-                    // Valid UTF-8 ends a scalar iff the next byte is
-                    // absent or is not a continuation byte.
-                    if bytes.get(i + 1).is_some_and(|b| b & 0xc0 == 0x80) {
-                        continue;
-                    }
-                    let bit = 1u64 << j;
+                // A scalar may start in the preceding block. Move back at most
+                // three continuation bytes, then jump by each full scalar width.
+                let mut i = start;
+                while i > 0 && bytes[i] & 0xc0 == 0x80 { i -= 1; }
+                let limit = start + chunk.len();
+                while i < limit {
+                    let lead = bytes[i];
+                    let width = if lead < 0x80 { 1 }
+                        else if lead < 0xe0 { 2 }
+                        else if lead < 0xf0 { 3 }
+                        else { 4 };
+                    let end = i + width - 1;
+                    if end >= limit { break; }
+                    let bit = 1u64 << (end - start);
                     ends |= bit;
-                    if i >= 3 && bytes[i - 3] >= 0xf0 {
-                        supplementary |= bit;
-                    }
+                    if width == 4 { supplementary |= bit; }
+                    i += width;
                 }
+
                 (ends, supplementary)
             };
             blocks.push(RankBlock { base, ends, supplementary });
@@ -1190,6 +1196,23 @@ mod tests {
         assert!(blocks.capacity() * std::mem::size_of::<RankBlock>()
             <= (sparse.len() + 1) * std::mem::size_of::<usize>() / 20);
     }
+    #[test]
+    fn byte_offsets_dense_mixed_scalars_cross_multiple_rank_blocks() {
+        let scalars = ["é", "ࠀ", "😀", "a", "𐀀", "\u{ffff}", "\0"];
+        for prefix in 0..64 {
+            for &first in &scalars {
+                for &second in &scalars {
+                    let text = format!("{}{first}{second}{}", "a".repeat(prefix),
+                        "é中😀\0𐀀a\u{fffd}".repeat(21));
+                    let mapped = ByteOffsets::new(&text, &|| false).unwrap();
+                    for (byte, expected) in dense_reference(&text).into_iter().enumerate() {
+                        assert_eq!(mapped.get(byte), expected, "prefix {prefix}, byte {byte}");
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn byte_offsets_cancel_ascii_scan_and_unicode_rebuild() {
         use std::cell::Cell;
