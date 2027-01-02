@@ -174,6 +174,19 @@ pub(crate) fn linewise_paste_fits(
     let n = plan(&mut edits, source.len().try_into().ok()?, &data, cursors.len() > 1, true)?;
     let mut bytes = crate::encoding::utf8_len_utf16(source, newline);
     if bytes > limit { return None; }
+    // Only the already admitted replicated whole payload can be measured
+    // once. A distributed plan with n > 1 has a strictly smaller first
+    // chunk (each complete line retains its LF), so retain its original
+    // accounting loop without a second traversal. The all-range check
+    // independently preserves the original insertion and bounds predicates.
+    if n > 1 && data.len() >= 128 && edits[0].offset == 0
+        && usize::try_from(edits[0].len).ok() == Some(data.len())
+        && edits[..n].iter().all(|e| e.start == e.end && e.offset == 0
+            && usize::try_from(e.len).ok() == Some(data.len())) {
+        let width = crate::encoding::utf8_len_utf16(&data, newline);
+        bytes = bytes.checked_add(width.checked_mul(n)?)?;
+        return (bytes <= limit).then_some(());
+    }
     for e in &edits[..n] {
         if e.start != e.end { return None; }
         let part = data.get(e.offset as usize..(e.offset + e.len) as usize)?;
@@ -357,6 +370,128 @@ mod tests {
         assert!(linewise_paste_fits(&[], &[[0, 0]], &value, "LF", 1024).is_none());
     }
 
+
+    fn legacy_linewise_paste_fits(
+        source: &[u16], targets: &[[usize; 2]], value: &[u16], newline: &str, limit: usize,
+    ) -> Option<()> {
+        let cursors = targets.iter().map(|&[a,b]| {
+            Some([i32::try_from(a).ok()?, i32::try_from(b).ok()?])
+        }).collect::<Option<Vec<_>>>()?;
+        let mut edits = normalized_edits(source, &cursors)?;
+        let data = normalize_paste(value)?;
+        let n = plan(&mut edits, source.len().try_into().ok()?, &data, cursors.len() > 1, true)?;
+        let mut bytes = crate::encoding::utf8_len_utf16(source, newline);
+        if bytes > limit { return None; }
+        for e in &edits[..n] {
+            if e.start != e.end { return None; }
+            let part = data.get(e.offset as usize..(e.offset + e.len) as usize)?;
+            bytes = bytes.checked_add(crate::encoding::utf8_len_utf16(part, newline))?;
+            if bytes > limit { return None; }
+        }
+        Some(())
+    }
+
+    fn legacy_linewise_batch(source:&[u16], targets:&[[usize;2]], value:&[u16], newline:&str, limit:usize)->Option<Batch> {
+        legacy_linewise_paste_fits(source,targets,value,newline,limit)?;
+        let cursors=targets.iter().map(|&[a,b]|Some([i32::try_from(a).ok()?,i32::try_from(b).ok()?]))
+            .collect::<Option<Vec<_>>>()?;
+        prepare(source,&cursors,value,cursors.len()>1,true)
+    }
+    fn candidate_linewise_batch(source:&[u16], targets:&[[usize;2]], value:&[u16], newline:&str, limit:usize)->Option<Batch> {
+        linewise_paste_fits(source,targets,value,newline,limit)?;
+        let cursors=targets.iter().map(|&[a,b]|Some([i32::try_from(a).ok()?,i32::try_from(b).ok()?]))
+            .collect::<Option<Vec<_>>>()?;
+        prepare(source,&cursors,value,cursors.len()>1,true)
+    }
+    fn equal_linewise(a: Option<Batch>,b: Option<Batch>) {
+        match (a,b) {
+            (None,None)=>{},
+            (Some(a),Some(b))=>{
+                assert_eq!((a.combined,a.replace_document),(b.combined,b.replace_document));
+                assert_eq!(a.data,b.data);assert_eq!(a.edits.len(),b.edits.len());
+                for (a,b) in a.edits.iter().zip(&b.edits){
+                    assert_eq!((a.start,a.end,a.offset,a.len,a.caret,a.primary),(b.start,b.end,b.offset,b.len,b.caret,b.primary));
+                }
+            },
+            _=>panic!("mapped paste admission differs"),
+        }
+    }
+    #[test]
+    fn mapped_replicated_width_matches_legacy_complete_plan_and_bounds() {
+        let source:Vec<_>="a😀b\nc\nd".encode_utf16().collect();
+        let choices=[[0,0],[1,1],[2,2],[3,3],[5,5],[0,1],[source.len(),source.len()],[source.len()+1,source.len()+1]];
+        let values=[vec![],vec![10],vec![13,10],vec![0xd83d,0xde00,10],vec![0xd800,10],
+                    "a\nb\n".encode_utf16().collect(), "😀\r\n日\u{2029}".repeat(80).encode_utf16().collect()];
+        for n in 0..=3 {
+            for mut key in 0..choices.len().pow(n) {
+                let mut targets=Vec::new();
+                for _ in 0..n {targets.push(choices[key%choices.len()]);key/=choices.len();}
+                for value in &values {
+                    for newline in ["LF","CRLF"] {
+                        for limit in [0,15,32,128,511,1024,usize::MAX] {
+                            equal_linewise(legacy_linewise_batch(&source,&targets,value,newline,limit),
+                                candidate_linewise_batch(&source,&targets,value,newline,limit));
+                        }
+                    }
+                }
+            }
+        }
+        // Whole-document/combined thresholds and exact replicated narrowed
+        // width; include dedup, Unicode and CRLF and rejection just below.
+        let source=vec![b'a' as u16;300_100];
+        for n in [2,31,32,128,129,257] {
+            let targets:Vec<_>=(0..n).rev().map(|i|{let p=1+i*280_000/(n-1);[p,p]}).collect();
+            let value:Vec<_>="😀日\n".repeat(129).encode_utf16().collect();
+            for newline in ["LF","CRLF"] {
+                let width=crate::encoding::utf8_len_utf16(&value,newline);
+                let exact=source.len()+width*n;
+                for limit in [exact-1,exact,exact+1] {
+                    equal_linewise(legacy_linewise_batch(&source,&targets,&value,newline,limit),
+                        candidate_linewise_batch(&source,&targets,&value,newline,limit));
+                }
+            }
+        }
+    }
+    #[test]
+    #[ignore = "matched release benchmark, run separately"]
+    fn mapped_replicated_width_only_matched_benchmark() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        let source:Vec<_>="a😀日\n".repeat(50_000).encode_utf16().collect();
+        let cases=[
+            ("single-tiny",1,1,0,16_000_000,300),
+            ("replicated-32",32,8192,0,16_000_000,10),
+            ("replicated-129",129,4096,0,16_000_000,10),
+            ("distributed-129",129,129,1,16_000_000,30),
+            ("replicated-reject",129,8192,0,1_000_000,10),
+            ("dedup-129",129,4096,2,16_000_000,20),
+        ];
+        for (name,count,size,kind,limit,reps) in cases {
+            let targets:Vec<_>=(0..count).rev().map(|i| {
+                // Every position is a scalar boundary; intentional dedup.
+                let p=5*(if kind==2 {i%4} else {i})*100;
+                [p,p]
+            }).collect();
+            let value:Vec<_>=if kind==1 {"日😀\n".repeat(size).encode_utf16().collect()}
+                else {"日😀".repeat(size).chars().chain(std::iter::once('\n')).collect::<String>().encode_utf16().collect()};
+            equal_linewise(legacy_linewise_batch(&source,&targets,&value,"CRLF",limit),
+                candidate_linewise_batch(&source,&targets,&value,"CRLF",limit));
+            let arm=|candidate|{let at=Instant::now();for _ in 0..reps {
+                let result=if candidate {candidate_linewise_batch(black_box(&source),black_box(&targets),black_box(&value),"CRLF",limit)}
+                    else {legacy_linewise_batch(black_box(&source),black_box(&targets),black_box(&value),"CRLF",limit)};
+                black_box(result);
+            }at.elapsed().as_nanos()};
+            let mut ratios=Vec::new();
+            for trial in 0..9 {
+                let (a,b)=if trial%2==0 {(arm(false),arm(true))}else{let b=arm(true);(arm(false),b)};
+                assert!(a>0&&b>0);
+                println!("MAPPED_PASTE {name} trial={trial} legacy_ns={a} candidate_ns={b} reps={reps}");
+                ratios.push(a as f64/b as f64);
+            }
+            ratios.sort_by(|a,b|a.total_cmp(b));
+            println!("MAPPED_PASTE_MEDIAN {name} speedup={:.6}",ratios[4]);
+        }
+    }
 
     #[test]
     fn mapped_linewise_paste_budget_matches_dedup_distribution_and_newline() {
