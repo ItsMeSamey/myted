@@ -45,6 +45,78 @@ fn expand(
     Ok(())
 }
 
+// Replace All may expand the same replacement for thousands of matches.
+// Parse valid numeric captures once, lazily at the first actual match;
+// leave all unknown/overflowed marker spellings and Unicode bytes literal.
+enum ReplacementPart<'a> {
+    Literal(&'a str),
+    Capture(usize),
+}
+
+enum ReplacementTemplate<'a> {
+    Literal(&'a str),
+    Parts(Vec<ReplacementPart<'a>>),
+}
+
+impl<'a> ReplacementTemplate<'a> {
+    fn new(value: &'a str, group_count: usize) -> Self {
+        let mut parts = Vec::new();
+        let (mut at, mut literal) = (0, 0);
+        while let Some(next) = value[at..].find(['$', '\\']) {
+            let marker = at + next;
+            let end = marker + 1
+                + value[marker + 1..].bytes().take_while(u8::is_ascii_digit).count();
+            if let Ok(n) = value[marker + 1..end].parse::<usize>()
+                && n < group_count
+            {
+                if marker > literal {
+                    parts.push(ReplacementPart::Literal(&value[literal..marker]));
+                }
+                parts.push(ReplacementPart::Capture(n));
+                at = end;
+                literal = end;
+            } else {
+                // Old expand emits the marker literally, then scans the
+                // remaining string. Keep that exact behavior, not a new
+                // escape language (notably \\$1, $$1, $999 and overflow).
+                at = marker + 1;
+            }
+        }
+        if parts.is_empty() {
+            Self::Literal(value)
+        } else {
+            if literal < value.len() {
+                parts.push(ReplacementPart::Literal(&value[literal..]));
+            }
+            Self::Parts(parts)
+        }
+    }
+
+    fn expand(
+        &self,
+        out: &mut String,
+        text: &str,
+        groups: &CaptureLocations,
+    ) -> Result<(), String> {
+        match self {
+            Self::Literal(value) => out.push_str(value),
+            Self::Parts(parts) => {
+                for part in parts {
+                    match part {
+                        ReplacementPart::Literal(value) => out.push_str(value),
+                        ReplacementPart::Capture(n) => {
+                            if let Some((a, b)) = groups.get(*n) {
+                                out.push_str(text.get(a..b).ok_or("Invalid capture boundary")?);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 fn run(
     text: &str,
     pattern: &str,
@@ -75,6 +147,7 @@ fn run(
         .build(&pattern)
         .map_err(|e| e.to_string())?;
     let mut groups = re.capture_locations();
+    let mut replacement = None;
     let (mut at, mut previous, mut offset) = (0, 0, 0);
     let mut fallback = None;
     while let Some(m) = re
@@ -124,7 +197,9 @@ fn run(
         } else if matches!(mode, Mode::ReplaceAll) {
             result.output.push_str(before);
             if regex && flags & 8 == 0 {
-                expand(&mut result.output, value, text, &groups)?;
+                replacement
+                    .get_or_insert_with(|| ReplacementTemplate::new(value, groups.len()))
+                    .expand(&mut result.output, text, &groups)?;
             } else {
                 result.output.push_str(value);
             }
@@ -468,6 +543,141 @@ mod tests {
             assert_eq!(run(text, "^", 1, mode, [3, 3], "").unwrap().ranges, [0, 0]);
         }
     }
+    fn old_replace_all(text: &str, pattern: &str, flags: u32, value: &str) -> Result<(i32, String), String> {
+        if pattern.is_empty() {
+            return Ok((0, String::new()));
+        }
+        let regex = flags & 1 != 0;
+        let mut pattern = if regex { pattern.to_owned() } else { regex::escape(pattern) };
+        if flags & 4 != 0 {
+            pattern = format!(r"\b(?:{pattern})\b");
+        }
+        let re = RegexBuilder::new()
+            .utf(true).ucp(true).multi_line(true).caseless(flags & 2 == 0)
+            .jit_if_available(true).build(&pattern).map_err(|e| e.to_string())?;
+        let mut groups = re.capture_locations();
+        let (mut at, mut previous, mut count) = (0, 0, 0);
+        let mut output = String::new();
+        while let Some(m) = re.captures_read_at(&mut groups, text.as_bytes(), at)
+            .map_err(|e| e.to_string())?
+        {
+            let (a, b) = (m.start(), m.end());
+            let before = text.get(previous..a).ok_or("Invalid match boundary")?;
+            text.get(a..b).ok_or("Invalid match boundary")?;
+            count += 1;
+            output.push_str(before);
+            if regex && flags & 8 == 0 {
+                expand(&mut output, value, text, &groups)?;
+            } else {
+                output.push_str(value);
+            }
+            previous = b;
+            at = if a != b { b } else if let Some(c) = text[b..].chars().next() {
+                b + c.len_utf8()
+            } else { break };
+        }
+        if count > 0 {
+            output.push_str(&text[previous..]);
+        }
+        Ok((count, output))
+    }
+
+    #[test]
+    fn replacement_template_preserves_original_marker_and_capture_semantics() {
+        // Real PCRE2 capture locations, including optional unmatched groups,
+        // zero-width matches and UTF-8 capture boundaries.
+        let text = "aβ12 β 😀aβ0\n";
+        let re = RegexBuilder::new().utf(true).ucp(true)
+            .build(r"(😀)?(a)?(β)(\d*)").unwrap();
+        let mut groups = re.capture_locations();
+        let mut at = 0;
+        let atoms = ["$", "\\", "0", "1", "4", "9", "β", "😀", "x"];
+        while let Some(m) = re.captures_read_at(&mut groups, text.as_bytes(), at).unwrap() {
+            for len in 0..=4 {
+                for mut ix in 0..atoms.len().pow(len) {
+                    let mut value = String::new();
+                    for _ in 0..len {
+                        value.push_str(atoms[ix % atoms.len()]);
+                        ix /= atoms.len();
+                    }
+                    let mut old = String::new();
+                    let mut new = String::new();
+                    let a = expand(&mut old, &value, text, &groups);
+                    let b = ReplacementTemplate::new(&value, groups.len()).expand(&mut new, text, &groups);
+                    assert_eq!((a, old), (b, new), "replacement {value:?}");
+                }
+            }
+            for value in ["$0000000000000000000000001", "$99999999999999999999999999999999999", "🚀\0$01", r"$0-\1-$2-\3-$4", "", "literal only"] {
+                let mut old = String::new();
+                let mut new = String::new();
+                let a = expand(&mut old, value, text, &groups);
+                let b = ReplacementTemplate::new(value, groups.len()).expand(&mut new, text, &groups);
+                assert_eq!((a, old), (b, new), "replacement {value:?}");
+            }
+            at = m.end();
+        }
+        for (text, pattern, value) in [
+            ("a1 bb2\n😀a3", r"(a)?(\w)(\d)", r"$2-\1-$0-$3"),
+            ("😀\nb", "^", r"$0-\0"),
+            ("x", "z", "$1"),
+            ("😀", r"\C", "$0"),
+            ("a", "(", "$0"),
+            ("a1 A2\0", r"(a)(\d)", r"$2-\1"),
+            ("a1", "", "$0"),
+        ] {
+            for flags in [0, 1, 3, 5, 9] {
+                let old = old_replace_all(text, pattern, flags, value);
+                let new = run(text, pattern, flags, Mode::ReplaceAll, [0, 0], value)
+                    .map(|r| (r.count, r.output));
+                assert_eq!(old, new, "{text:?} {pattern:?} {flags} {value:?}");
+            }
+        }
+    }
+
+    // Actual release-mode paired wall only; no adoption based on this source
+    // fixture or synthetic speed alone. Same original regex/capture/outputs.
+    #[test]
+    #[ignore = "explicit matched release benchmark"]
+    fn benchmark_preparsed_replace_all() {
+        use std::{hint::black_box, time::Instant};
+        let dense = "a1 b2 😀a3 β4 ".repeat(8192);
+        let sparse = "plain text without matching digits ".repeat(8192) + "a1";
+        for (label, text, pattern, value) in [
+            ("single", "a1", r"(\w)(\d)", r"$2-\1"),
+            ("sparse", sparse.as_str(), r"(\w)(\d)", r"$2-\1"),
+            ("dense_capture", dense.as_str(), r"(\w)(\d)", r"$2-\1-$0-$2-$1"),
+            ("dense_unicode", dense.as_str(), r"(\w)(\d)", "😀$2β$1-\0-$999999999999999999999"),
+            ("dense_literal", dense.as_str(), r"(\w)(\d)", "replacement literal"),
+            ("none", dense.as_str(), "(never-match)", "$1"),
+        ] {
+            let gold = old_replace_all(text, pattern, 1, value).unwrap();
+            let first = run(text, pattern, 1, Mode::ReplaceAll, [0, 0], value).unwrap();
+            assert_eq!((first.count, first.output), gold);
+            let loops = if label == "single" { 300 } else { 1 };
+            let mut before = Vec::new();
+            let mut after = Vec::new();
+            for trial in 0..9 {
+                for candidate in if trial % 2 == 0 { [false, true] } else { [true, false] } {
+                    let start = Instant::now();
+                    for _ in 0..loops {
+                        let result = if candidate {
+                            run(black_box(text), black_box(pattern), 1, Mode::ReplaceAll, [0, 0], black_box(value))
+                                .map(|r| (r.count, r.output)).unwrap()
+                        } else {
+                            old_replace_all(black_box(text), black_box(pattern), 1, black_box(value)).unwrap()
+                        };
+                        assert_eq!(black_box(&result), &gold);
+                    }
+                    let ns = start.elapsed().as_nanos();
+                    if candidate { after.push(ns); } else { before.push(ns); }
+                }
+            }
+            before.sort_unstable();
+            after.sort_unstable();
+            println!("MYTED_REPLACE_ALL_PAIR {label} matches={} output_bytes={} loops={loops} before_ns={} after_ns={} before_pmax_ns={} after_pmax_ns={}", gold.0, gold.1.len(), before[4], after[4], before[8], after[8]);
+        }
+    }
+
     #[test]
     fn captures_and_literal() {
         let r = run("a1 b2", r"(\w)(\d)", 1, Mode::ReplaceAll, [0, 0], r"$2-\1").unwrap();
