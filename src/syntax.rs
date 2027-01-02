@@ -528,7 +528,14 @@ fn resolve_captures(
     // Move the first sweep cancellation poll ahead of the sort.
     if cancelled() { return None; }
     events.sort_unstable();
-    let mut active = std::collections::BTreeSet::new();
+    // Keep the same (length, capture ordinal) priority, but avoid one
+    // tree-node allocation for each active capture. End events mark the
+    // corresponding ordinal inactive; the heap lazily drops stale tops.
+    // Compact when stale entries would exceed live + 64, so an old long
+    // capture cannot pin arbitrarily many completed entries.
+    let mut active = std::collections::BinaryHeap::<std::cmp::Reverse<(u32, usize)>>::new();
+    let mut live_flags = vec![false; n];
+    let mut live = 0usize;
     let mut out = Vec::new();
     let mut last = 0;
     for (ordinal, (pos, key)) in events.into_iter().enumerate() {
@@ -536,7 +543,10 @@ fn resolve_captures(
             return None;
         }
         if pos > last {
-            if let Some(&(_, j)) = active.first() {
+            while active.peek().is_some_and(|std::cmp::Reverse((_, j))| !live_flags[*j]) {
+                active.pop();
+            }
+            if let Some(&std::cmp::Reverse((_, j))) = active.peek() {
                 let span: SyntaxSpan = ranges[j];
                 out.push(SyntaxSpan::rgb(last, pos - last, span.rgb));
             }
@@ -545,10 +555,17 @@ fn resolve_captures(
         let i = if begin { key - n } else { key };
         let key = (ranges[i].length, i);
         if begin {
-            active.insert(key);
-        } else {
-            active.remove(&key);
+            live_flags[i] = true;
+            live += 1;
+            active.push(std::cmp::Reverse(key));
+        } else if live_flags[i] {
+            live_flags[i] = false;
+            live -= 1;
+            if active.len() > live.saturating_mul(2).saturating_add(64) {
+                active.retain(|std::cmp::Reverse((_, j))| live_flags[*j]);
+            }
         }
+        debug_assert!(active.len() <= live.saturating_mul(2).saturating_add(64));
         last = pos;
     }
     (!cancelled()).then_some(out)
@@ -1678,6 +1695,23 @@ mod packed_query_events_tests {
         assert_eq!(flatten_query_ranges(&duplicate,&||false),Some(vec![
             SyntaxSpan::new(1,1,colors[0]),SyntaxSpan::new(2,1,colors[2]),SyntaxSpan::new(3,1,colors[0])
         ]));
+    }
+
+    #[test]
+    fn bounded_heap_expired_captures_and_zero_length_match_previous_order() {
+        let colors = ["#112233", "#445566", "#778899"];
+        // The short, repeated spans repeatedly win while longer expired
+        // keys can remain below them. Force the stale-compaction path.
+        let mut ranges = vec![(0, 5000, colors[0])];
+        for i in 0..2048 {
+            ranges.push((i, i + 512, colors[i % 3]));
+            ranges.push((i, i + 1, colors[(i + 1) % 3]));
+        }
+        assert_eq!(flatten_query_ranges(&ranges, &|| false), flatten_query_ranges_reference(&ranges, &|| false));
+        // Zero-length is not emitted by the real query, but preserve the
+        // old end-before-begin behavior for the private generic resolver.
+        let zero = [(0, 4, colors[0]), (1, 1, colors[1]), (1, 3, colors[2])];
+        assert_eq!(flatten_query_ranges(&zero, &|| false), flatten_query_ranges_reference(&zero, &|| false));
     }
 
     #[test]
